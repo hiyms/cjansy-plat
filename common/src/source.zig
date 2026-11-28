@@ -26,6 +26,8 @@ pub const FileExtraInfo = source_file.FileExtraInfo;
 pub const PackageNameConstraint = source_file.PackageNameConstraint;
 pub const FileType = source_file.FileType;
 pub const Position = source_line.Position;
+pub const Encoding = source_line.Encoding;
+pub const EncodedPosition = source_line.EncodedPosition;
 pub const LineIndex = source_line.LineIndex;
 
 /// 从磁盘读取单个文件时的内容上限。超过上限的读取返回 `error.StreamTooLong`。
@@ -377,6 +379,24 @@ pub const Source = struct {
         return f.line_index.offsetOf(self.gpa, f.text.items, pos);
     }
 
+    /// 字节位置在指定编码下的行列。UTF-16 换算表在首次以 `utf16` 调用时构建。
+    pub fn encodedPositionOf(self: *Source, id: FileId, encoding: Encoding, offset: u32) Error!EncodedPosition {
+        const f = try self.getOrError(id);
+        return f.line_index.encodedPositionOf(self.gpa, f.text.items, encoding, offset);
+    }
+
+    /// 指定编码的行列对应的字节位置。列超过该行内容长度时返回 `error.InvalidPosition`。
+    pub fn offsetOfEncoded(self: *Source, id: FileId, encoding: Encoding, pos: EncodedPosition) Error!u32 {
+        const f = try self.getOrError(id);
+        return f.line_index.offsetOfEncoded(self.gpa, f.text.items, encoding, pos);
+    }
+
+    /// 指定行的列数，不含末尾换行符。行号越界返回 `error.InvalidLine`。
+    pub fn encodedLineLength(self: *Source, id: FileId, encoding: Encoding, line: u32) Error!u32 {
+        const f = try self.getOrError(id);
+        return f.line_index.encodedLineLength(self.gpa, f.text.items, encoding, line);
+    }
+
     /// 行区间，半开，包含该行末尾的换行符。
     pub fn lineRange(self: *Source, id: FileId, line: u32) Error!TextRange {
         const f = try self.getOrError(id);
@@ -685,6 +705,24 @@ fn createWithEverything(gpa: std.mem.Allocator) !void {
 
     try source.remove(id);
     try std.testing.expectEqual(@as(usize, 0), source.count());
+}
+
+test "UTF-16 行列与编辑联动" {
+    const gpa = std.testing.allocator;
+    var source = Source.init(gpa);
+    defer source.deinit();
+
+    const id = try source.addWorkspace(null, "let 中 = 1\n", .{});
+    try std.testing.expectEqual(@as(u32, 9), try source.encodedLineLength(id, .utf16, 0));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 4 }, try source.encodedPositionOf(id, .utf16, 4));
+    try std.testing.expectEqual(@as(u32, 4), try source.offsetOfEncoded(id, .utf16, .{ .line = 0, .column = 4 }));
+
+    // 在 "中" 之后插入星平面字符，宽表随编辑重建
+    try source.applyEdit(id, .{ .range = .{ .start = 7, .end = 7 }, .new_text = "\u{1f914}" });
+    try std.testing.expectEqual(@as(u32, 11), try source.encodedLineLength(id, .utf16, 0));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 7 }, try source.encodedPositionOf(id, .utf16, 11));
+    try std.testing.expectEqual(@as(u32, 11), try source.offsetOfEncoded(id, .utf16, .{ .line = 0, .column = 7 }));
+    try std.testing.expectError(error.InvalidPosition, source.offsetOfEncoded(id, .utf16, .{ .line = 0, .column = 6 }));
 }
 
 pub const t = Source;

@@ -540,6 +540,21 @@ pub const Database = struct {
         return self.source.offsetOf(file, pos);
     }
 
+    /// 字节位置在指定编码下的行列。UTF-16 换算表在首次以 `utf16` 调用时按需构建。
+    pub fn encodedPositionOf(self: *Database, file: common.FileId, encoding: common.Encoding, offset: u32) PlatformError!common.EncodedPosition {
+        return self.source.encodedPositionOf(file, encoding, offset);
+    }
+
+    /// 指定编码的行列对应的字节位置。列超过该行内容长度时返回 `error.InvalidPosition`。
+    pub fn offsetOfEncoded(self: *Database, file: common.FileId, encoding: common.Encoding, pos: common.EncodedPosition) PlatformError!u32 {
+        return self.source.offsetOfEncoded(file, encoding, pos);
+    }
+
+    /// 指定行的列数，不含末尾换行符。行号越界返回 `error.InvalidLine`。
+    pub fn encodedLineLength(self: *Database, file: common.FileId, encoding: common.Encoding, line: u32) PlatformError!u32 {
+        return self.source.encodedLineLength(file, encoding, line);
+    }
+
     /// 获取指定行的半开字节区间（含末尾换行符）。
     pub fn lineRange(self: *Database, file: common.FileId, line: u32) PlatformError!common.TextRange {
         return self.source.lineRange(file, line);

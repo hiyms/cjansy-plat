@@ -400,28 +400,46 @@ pub const Edit = struct {
 - `Edit` 描述以应用编辑前文本为基准的单次替换，`new_text` 不得指向被编辑文件的内容缓冲。
 - 顶层可通过 `common.TextRange`、`common.Edit` 访问。
 
-### `Position` 与 `LineIndex`
+### `Position`、`Encoding` 与 `LineIndex`
 
 ```zig
 pub const Position = struct {
     line: u32,
     column: u32,
 };
+
+pub const Encoding = enum { utf8, utf16 };
+
+pub const EncodedPosition = struct {
+    line: u32,
+    column: u32,
+};
 ```
 
-行号从 `0` 开始，列号以字节计。顶层可通过 `common.Position`、`common.LineIndex` 访问。
+`Position` 的行号从 `0` 开始，列号以 UTF-8 字节计。`EncodedPosition` 的行号同样从 `0` 开始，列号的单位由调用时传入的 `Encoding` 决定：`utf8` 为一个 UTF-8 字节，`utf16` 为一个 UTF-16 码元。两种位置使用不同类型，避免把字节列传给按 UTF-16 计量的接口。
+
+行只由 `'\n'` 分隔，`'\r'` 保留在行内容中并计入列号。行内容的末尾是末尾换行符之前的位置，`encodedLineLength` 与 `offsetOfEncoded` 的列上界都以该位置为准。
+
+UTF-16 换算使用 `LineIndex` 内按需构建的非 ASCII 码点表：首次以 `utf16` 查询时扫描整份文本，成本为 O(文本长度)；之后的行列转换成本为 O(log 行数 + log 行内非 ASCII 码点数)。表在编辑之后（`invalidate` 或 `Source.applyEdits`）作废，下一次 UTF-16 查询重建。纯 ASCII 文本不分配表条目；内存开销约为每个非 ASCII 码点 8 字节，另加每个含非 ASCII 码点的行 12 字节。从未进行 UTF-16 换算的文件不承担这部分内存。非法 UTF-8 的每个字节各计 1 列，不进入码点表。
+
+位置指向末尾换行符时，`encodedPositionOf` 返回该行的内容长度（换行符本身不计入列）。以 `utf16` 查询时，位置位于多字节码点内部、列超过行内容长度或行号越界，相应方法返回 `error.InvalidPosition`；以 `utf8` 查询时字节位置不受码点边界限制，列超过行内容长度或行号越界时同样返回该错误（行号越界查询行长度返回 `error.InvalidLine`）。`offsetOf` 保留原有上界，允许列达到包含末尾换行符的行区间长度；`offsetOfEncoded` 与 `encodedLineLength` 以行内容末尾为上界。
+
+顶层可通过 `common.Position`、`common.Encoding`、`common.EncodedPosition`、`common.LineIndex` 访问。
 
 `LineIndex` 公开方法：
 
 | 签名 | 说明 |
 | :--- | :--- |
-| `pub fn deinit(self: *LineIndex, gpa: std.mem.Allocator) void` | 释放行首缓存内存。 |
-| `pub fn invalidate(self: *LineIndex, from: u32) void` | 丢弃 `from` 位置及之后的行首缓存。 |
+| `pub fn deinit(self: *LineIndex, gpa: std.mem.Allocator) void` | 释放行首缓存与宽表内存。 |
+| `pub fn invalidate(self: *LineIndex, from: u32) void` | 丢弃 `from` 位置及之后的行首缓存，并使宽表作废。 |
 | `pub fn lineCount(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!u32` | 返回总行数（空文本为 1）。 |
 | `pub fn lineOf(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8, offset: u32) !u32` | 查询字节位置所在行号，越界返回 `error.InvalidPosition`。 |
 | `pub fn lineRange(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8, line: u32) !TextRange` | 返回含末尾换行符的半开行区间，越界返回 `error.InvalidLine`。 |
-| `pub fn positionOf(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8, offset: u32) !Position` | 字节位置转行列。 |
-| `pub fn offsetOf(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8, pos: Position) !u32` | 行列转字节位置。 |
+| `pub fn positionOf(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8, offset: u32) !Position` | 字节位置转行列，列按字节计。 |
+| `pub fn offsetOf(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8, pos: Position) !u32` | 行列转字节位置，列按字节计。 |
+| `pub fn encodedPositionOf(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8, encoding: Encoding, offset: u32) !EncodedPosition` | 字节位置转指定编码的行列；UTF-16 宽表在首次以 `utf16` 调用时构建。 |
+| `pub fn offsetOfEncoded(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8, encoding: Encoding, pos: EncodedPosition) !u32` | 指定编码的行列转字节位置；列超过行内容长度或位于代理对中间时返回 `error.InvalidPosition`。 |
+| `pub fn encodedLineLength(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8, encoding: Encoding, line: u32) !u32` | 返回指定行的列数（不含末尾换行符），行号越界返回 `error.InvalidLine`。 |
 
 ### 文件元信息与 `File`
 
@@ -463,8 +481,11 @@ pub const Position = struct {
 | `pub fn applyEdits(self: *Source, id: FileId, edits: []const Edit) Error!void` | 批量应用按 `start` 升序且不重叠的编辑（失败时原子回滚），成功后递增 `version` 并使受影响行索引失效。 |
 | `pub fn lineCount(self: *Source, id: FileId) Error!u32` | 查询文件总行数。 |
 | `pub fn lineOf(self: *Source, id: FileId, offset: u32) Error!u32` | 查询字节位置所在行号。 |
-| `pub fn positionOf(self: *Source, id: FileId, offset: u32) Error!Position` | 查询字节位置对应的行列。 |
-| `pub fn offsetOf(self: *Source, id: FileId, pos: Position) Error!u32` | 查询行列对应的字节位置。 |
+| `pub fn positionOf(self: *Source, id: FileId, offset: u32) Error!Position` | 查询字节位置对应的行列，列按字节计。 |
+| `pub fn offsetOf(self: *Source, id: FileId, pos: Position) Error!u32` | 查询字节列对应的字节位置。 |
+| `pub fn encodedPositionOf(self: *Source, id: FileId, encoding: Encoding, offset: u32) Error!EncodedPosition` | 查询字节位置在指定编码下的行列。 |
+| `pub fn offsetOfEncoded(self: *Source, id: FileId, encoding: Encoding, pos: EncodedPosition) Error!u32` | 查询指定编码的行列对应的字节位置。 |
+| `pub fn encodedLineLength(self: *Source, id: FileId, encoding: Encoding, line: u32) Error!u32` | 查询指定行的列数，不含末尾换行符。 |
 | `pub fn lineRange(self: *Source, id: FileId, line: u32) Error!TextRange` | 查询指定行的半开字节区间。 |
 
 ---

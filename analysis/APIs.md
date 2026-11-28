@@ -41,3 +41,10 @@
 2. `PackageState` 内部所有声明头、导出表与文档注释句柄分配于 `PackageState.arena`，包结构发生变更或调用 `gcTypes()` 时整包销毁并递增 `DefId.pkg_gen`。
 3. `FileQueryState` 持有三个独立单文件内存池：`ast_hir_arena`、`sema_arena`、`view_arena`。`Database.updateFile` 在源码实际变更时重置单文件内存池，消费端不得跨 `updateFile` 持有借用视图。
 4. 显式传入 `alloc` 的聚合查询（`references`、`completionsAt`、`allDiagnostics`、`ScopeView.collectVisibleSymbols`）返回的外层切片由调用者使用传入的 `alloc` 释放，元素内部文本与诊断消息借用自对应阶段内存池。
+
+## 位置转换
+
+`Database` 提供两套位置转换接口，直接转发到 `common.Source`：
+
+- `positionOf` / `offsetOf`：列以 UTF-8 字节计。
+- `encodedPositionOf` / `offsetOfEncoded` / `encodedLineLength`：列以 `common.Encoding` 指定的单位计（`utf8` 或 `utf16`），供 LSP 边界使用。UTF-16 换算表在首次调用时按需构建，编辑之后下一次调用重建，纯 ASCII 文本不分配表条目。

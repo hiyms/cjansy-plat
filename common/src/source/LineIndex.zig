@@ -4,12 +4,14 @@
 
 //! 行首偏移缓存：把字节偏移映射到行号与列号，并支持编辑之后的增量更新。
 //!
-//! 只把 `'\n'` 当作换行符，`'\r'` 保留在行内容里。列号以字节为单位，
-//! 从行首开始计数。
+//! 只把 `'\n'` 当作换行符，`'\r'` 保留在行内容里。`Position` 的列号以字节为单位，
+//! 从行首开始计数；LSP 使用的 UTF-16 列由 `encodedPositionOf` 与 `offsetOfEncoded`
+//! 通过按需构建的非 ASCII 码点表换算。
 
 const std = @import("std");
 const builtin = @import("builtin");
 const TextRange = @import("Edit.zig").TextRange;
+const utf8 = @import("../utf8.zig");
 
 const newline: u8 = '\n';
 
@@ -88,6 +90,17 @@ const ByteScanner = struct {
 /// 文本位置。行号从 0 开始，列以字节为单位，从行首开始计数。
 pub const Position = struct { line: u32, column: u32 };
 
+/// 列的计量单位，对应 LSP 协商的 `positionEncoding`。
+pub const Encoding = enum {
+    /// 一个 UTF-8 字节算一列。
+    utf8,
+    /// 一个 UTF-16 码元算一列。
+    utf16,
+};
+
+/// 按 `Encoding` 计量的文本位置。行号从 0 开始，列号从行首开始。
+pub const EncodedPosition = struct { line: u32, column: u32 };
+
 /// 行首偏移缓存。
 ///
 /// `starts[0]` 恒为 0，其余每项是某个换行符之后的偏移。前 `scanned` 个字节扫描完毕，
@@ -97,9 +110,46 @@ pub const LineIndex = struct {
     starts: std.ArrayListUnmanaged(u32) = .empty,
     /// 已经扫描过的文本前缀长度。
     scanned: u32 = 0,
+    /// 非 ASCII 码点表，首次进行 UTF-16 换算时构建，编辑之后作废。
+    wide: WideTable = .{},
+
+    /// 含非 ASCII 码点的一行。
+    const WideLine = struct {
+        /// 行号。
+        line: u32,
+        /// 该行第一个码点在 `chars` 中的下标。
+        first: u32,
+        /// 该行的码点数量。
+        count: u32,
+    };
+
+    /// 单个非 ASCII 码点。
+    const WideChar = struct {
+        /// 码点首个字节在文件中的位置。
+        start: u32,
+        /// 该码点起始处的 UTF-16 列，行内从 0 开始，包含此前的 ASCII 字节与非法 UTF-8 字节（每个字节各计 1 列）。
+        utf16_before: u32,
+    };
+
+    /// 字节列与 UTF-16 列换算用的非 ASCII 码点表。
+    ///
+    /// ASCII 字节在两种计量下都占 1 列，因此只需要记录非 ASCII 码点。从未进行
+    /// UTF-16 换算的文件不分配这张表；编辑之后下一次查询重建。
+    const WideTable = struct {
+        /// 含非 ASCII 码点的行，按行号升序。
+        lines: std.ArrayListUnmanaged(WideLine) = .empty,
+        /// 全部非 ASCII 码点，按 (行号, 起始字节) 升序；同一行内 `utf16_before` 严格递增，可按它二分。
+        chars: std.ArrayListUnmanaged(WideChar) = .empty,
+        /// 表构建时对应的文本长度。
+        scanned: u32 = 0,
+        /// 表与当前文本一致时为 true。
+        valid: bool = false,
+    };
 
     pub fn deinit(self: *LineIndex, gpa: std.mem.Allocator) void {
         self.starts.deinit(gpa);
+        self.wide.lines.deinit(gpa);
+        self.wide.chars.deinit(gpa);
         self.* = .{};
     }
 
@@ -122,11 +172,13 @@ pub const LineIndex = struct {
         self.scanned = @intCast(text.len);
     }
 
-    /// 文本在 `from` 处发生编辑之后丢弃失效的行首。
+    /// 文本在 `from` 处发生编辑之后丢弃失效的行首，并使宽表作废。
     ///
     /// `from` 之前的行首仍然成立：它们对应的换行符都在编辑起点之前，编辑改动不到。
-    /// 水位只能回退，因为 `[scanned, from)` 这段字节原本就还没扫描过。
+    /// 水位只能回退，因为 `[scanned, from)` 这段字节原本就还没扫描过。宽表在下一次
+    /// UTF-16 查询时重建。
     pub fn invalidate(self: *LineIndex, from: u32) void {
+        self.wide.valid = false;
         if (self.starts.items.len == 0) return;
         const keep = std.sort.upperBound(u32, self.starts.items, from, compareAsc);
         self.starts.shrinkRetainingCapacity(keep);
@@ -170,8 +222,228 @@ pub const LineIndex = struct {
         return start + pos.column;
     }
 
+    /// 字节位置在指定编码下的行列。
+    ///
+    /// UTF-16 换算所需的表在首次调用时构建，成本为 O(文本长度)；之后的查询为
+    /// O(log 行数 + log 行内非 ASCII 码点数)。位置位于多字节码点内部时返回
+    /// `error.InvalidPosition`。
+    pub fn encodedPositionOf(
+        self: *LineIndex,
+        gpa: std.mem.Allocator,
+        text: []const u8,
+        encoding: Encoding,
+        offset: u32,
+    ) (std.mem.Allocator.Error || error{InvalidPosition})!EncodedPosition {
+        switch (encoding) {
+            .utf8 => {
+                const pos = try self.positionOf(gpa, text, offset);
+                return .{ .line = pos.line, .column = pos.column };
+            },
+            .utf16 => {
+                if (offset > text.len) return error.InvalidPosition;
+                try self.ensureWide(gpa, text);
+                const line = std.sort.upperBound(u32, self.starts.items, offset, compareAsc) - 1;
+                return .{
+                    .line = @intCast(line),
+                    .column = try self.utf16ColumnOf(text, @intCast(line), offset),
+                };
+            },
+        }
+    }
+
+    /// 指定编码的行列对应的字节位置。
+    ///
+    /// 行号越界、列超过该行内容长度（不含末尾换行符）或位置位于 4 字节码点的
+    /// 代理对中间时返回 `error.InvalidPosition`。
+    pub fn offsetOfEncoded(
+        self: *LineIndex,
+        gpa: std.mem.Allocator,
+        text: []const u8,
+        encoding: Encoding,
+        pos: EncodedPosition,
+    ) (std.mem.Allocator.Error || error{InvalidPosition})!u32 {
+        switch (encoding) {
+            .utf8 => {
+                try self.scanTo(gpa, text);
+                if (pos.line >= self.starts.items.len) return error.InvalidPosition;
+                const start = self.starts.items[pos.line];
+                if (pos.column > self.lineContentEnd(pos.line, text) - start) return error.InvalidPosition;
+                return start + pos.column;
+            },
+            .utf16 => {
+                try self.ensureWide(gpa, text);
+                return self.offsetOfUtf16(text, pos);
+            },
+        }
+    }
+
+    /// 指定行的列数，不含末尾换行符。行号越界返回 `error.InvalidLine`。
+    pub fn encodedLineLength(
+        self: *LineIndex,
+        gpa: std.mem.Allocator,
+        text: []const u8,
+        encoding: Encoding,
+        line: u32,
+    ) (std.mem.Allocator.Error || error{InvalidLine})!u32 {
+        try self.scanTo(gpa, text);
+        if (line >= self.starts.items.len) return error.InvalidLine;
+        const content_end = self.lineContentEnd(line, text);
+        return switch (encoding) {
+            .utf8 => content_end - self.starts.items[line],
+            .utf16 => {
+                try self.ensureWide(gpa, text);
+                // content_end 必落在码点边界上：合法 UTF-8 内不含 '\n'，非法字节不入表
+                return self.utf16ColumnOf(text, line, content_end) catch unreachable;
+            },
+        };
+    }
+
+    /// 宽表与 `text` 一致时直接返回，否则重建。
+    fn ensureWide(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!void {
+        if (self.wide.valid and @as(usize, self.wide.scanned) == text.len) return;
+        try self.buildWide(gpa, text);
+    }
+
+    /// 扫描整份文本，重建非 ASCII 码点表。
+    ///
+    /// 构建期间 `valid` 保持为 false，中途分配失败时已写入的条目不会被读取，
+    /// 下次调用从空表重新开始。`starts` 的扫描状态不受影响。
+    fn buildWide(self: *LineIndex, gpa: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!void {
+        self.wide.valid = false;
+        try self.scanTo(gpa, text);
+        self.wide.chars.clearRetainingCapacity();
+        self.wide.lines.clearRetainingCapacity();
+
+        var line: u32 = 0;
+        var column: u32 = 0;
+        var i: usize = 0;
+        while (i < text.len) {
+            const byte = text[i];
+            if (byte == '\n') {
+                line += 1;
+                column = 0;
+                i += 1;
+                continue;
+            }
+            if (byte < 0x80) {
+                column += 1;
+                i += 1;
+                continue;
+            }
+            const decoded = utf8.decodeAt(text, i) orelse {
+                // 非法 UTF-8 的每个字节各计 1 个 UTF-16 码元
+                column += 1;
+                i += 1;
+                continue;
+            };
+            if (self.wide.lines.items.len == 0 or self.wide.lines.items[self.wide.lines.items.len - 1].line != line) {
+                try self.wide.lines.append(gpa, .{
+                    .line = line,
+                    .first = @intCast(self.wide.chars.items.len),
+                    .count = 0,
+                });
+            }
+            try self.wide.chars.append(gpa, .{ .start = @intCast(i), .utf16_before = column });
+            self.wide.lines.items[self.wide.lines.items.len - 1].count += 1;
+            const units = utf16Units(decoded.len);
+            column += units;
+            i += decoded.len;
+        }
+
+        self.wide.scanned = @intCast(text.len);
+        self.wide.valid = true;
+    }
+
+    /// 行号对应的宽表条目，该行没有非 ASCII 码点时返回 `null`。
+    fn wideLineAt(self: *const LineIndex, line: u32) ?WideLine {
+        std.debug.assert(self.wide.valid);
+        const idx = std.sort.upperBound(WideLine, self.wide.lines.items, line, compareWideLine);
+        if (idx == 0) return null;
+        const entry = self.wide.lines.items[idx - 1];
+        return if (entry.line == line) entry else null;
+    }
+
+    /// 行内字节位置对应的 UTF-16 列。
+    ///
+    /// `offset` 必须位于该行区间内。位置位于多字节码点内部时返回
+    /// `error.InvalidPosition`。
+    fn utf16ColumnOf(self: *const LineIndex, text: []const u8, line: u32, offset: u32) error{InvalidPosition}!u32 {
+        std.debug.assert(self.wide.valid);
+        std.debug.assert(line < self.starts.items.len);
+        const line_start = self.starts.items[line];
+        std.debug.assert(offset >= line_start and offset <= self.lineEnd(line, text));
+
+        const entry = self.wideLineAt(line) orelse return offset - line_start;
+        const chars = self.wide.chars.items[entry.first..][0..entry.count];
+        const idx = std.sort.upperBound(WideChar, chars, offset, compareWideStart);
+        if (idx == 0) return offset - line_start;
+
+        const c = chars[idx - 1];
+        const decoded = utf8.decodeAt(text, @intCast(c.start)) orelse return error.InvalidPosition;
+        const byte_len: u32 = decoded.len;
+        if (offset == c.start) return c.utf16_before;
+        if (offset < c.start + byte_len) return error.InvalidPosition;
+        const units = utf16Units(decoded.len);
+        return c.utf16_before + units + (offset - c.start - byte_len);
+    }
+
+    /// UTF-16 列位置对应的字节位置。
+    ///
+    /// 列超过该行内容长度或位置位于 4 字节码点的代理对中间时返回
+    /// `error.InvalidPosition`。
+    fn offsetOfUtf16(self: *const LineIndex, text: []const u8, pos: EncodedPosition) error{InvalidPosition}!u32 {
+        std.debug.assert(self.wide.valid);
+        if (pos.line >= self.starts.items.len) return error.InvalidPosition;
+        const line = pos.line;
+        const line_start = self.starts.items[line];
+        const content_end = self.lineContentEnd(line, text);
+        const line_length = try self.utf16ColumnOf(text, line, content_end);
+        if (pos.column > line_length) return error.InvalidPosition;
+
+        const entry = self.wideLineAt(line) orelse return line_start + pos.column;
+        const chars = self.wide.chars.items[entry.first..][0..entry.count];
+        const idx = std.sort.upperBound(WideChar, chars, pos.column, compareWideBefore);
+        if (idx == 0) return line_start + pos.column;
+
+        const c = chars[idx - 1];
+        const decoded = utf8.decodeAt(text, @intCast(c.start)) orelse return error.InvalidPosition;
+        const byte_len: u32 = decoded.len;
+        const units = utf16Units(decoded.len);
+        if (pos.column < c.utf16_before + units) {
+            if (pos.column == c.utf16_before) return c.start;
+            return error.InvalidPosition;
+        }
+        return c.start + byte_len + (pos.column - c.utf16_before - units);
+    }
+
+    /// 码点占用的 UTF-16 码元数量：4 字节的星平面码点占 2 个，其余占 1 个。
+    inline fn utf16Units(byte_len: u3) u32 {
+        return if (byte_len == 4) 2 else 1;
+    }
+
+    /// `std.sort.upperBound` 的行号比较器。
+    fn compareWideLine(context: u32, item: WideLine) std.math.Order {
+        return std.math.order(context, item.line);
+    }
+
+    /// `std.sort.upperBound` 的码点起始字节比较器。
+    fn compareWideStart(context: u32, item: WideChar) std.math.Order {
+        return std.math.order(context, item.start);
+    }
+
+    /// `std.sort.upperBound` 的 UTF-16 列比较器。
+    fn compareWideBefore(context: u32, item: WideChar) std.math.Order {
+        return std.math.order(context, item.utf16_before);
+    }
+
+    /// 行的内容末尾：行末换行符之前的位置。最后一行取文本长度。
+    fn lineContentEnd(self: *const LineIndex, line: u32, text: []const u8) u32 {
+        const end = self.lineEnd(line, text);
+        return if (end > self.starts.items[line] and text[end - 1] == '\n') end - 1 else end;
+    }
+
     /// 行的终点：下一行的行首，最后一行取文本长度。
-    fn lineEnd(self: *LineIndex, line: u32, text: []const u8) u32 {
+    fn lineEnd(self: *const LineIndex, line: u32, text: []const u8) u32 {
         if (line + 1 < self.starts.items.len) return self.starts.items[line + 1];
         return @intCast(text.len);
     }
@@ -370,4 +642,271 @@ test "末尾追加只扫描新增部分" {
     try std.testing.expectEqual(TextRange{ .start = 2, .end = 4 }, try index.lineRange(gpa, buffer.items, 1));
     try std.testing.expectEqual(TextRange{ .start = 4, .end = 6 }, try index.lineRange(gpa, buffer.items, 2));
     try std.testing.expectEqual(TextRange{ .start = 6, .end = 7 }, try index.lineRange(gpa, buffer.items, 3));
+}
+
+test "UTF-16 列与 ASCII、多字节码点" {
+    const gpa = std.testing.allocator;
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+
+    const text = "a中\u{1f914}b";
+    try std.testing.expectEqual(@as(u32, 5), try index.encodedLineLength(gpa, text, .utf16, 0));
+
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 0 }, try index.encodedPositionOf(gpa, text, .utf16, 0));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 1 }, try index.encodedPositionOf(gpa, text, .utf16, 1));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 2 }, try index.encodedPositionOf(gpa, text, .utf16, 4));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 4 }, try index.encodedPositionOf(gpa, text, .utf16, 8));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 5 }, try index.encodedPositionOf(gpa, text, .utf16, 9));
+
+    // 3 字节与 4 字节码点内部的字节位置都不是合法位置
+    try std.testing.expectError(error.InvalidPosition, index.encodedPositionOf(gpa, text, .utf16, 2));
+    try std.testing.expectError(error.InvalidPosition, index.encodedPositionOf(gpa, text, .utf16, 3));
+    try std.testing.expectError(error.InvalidPosition, index.encodedPositionOf(gpa, text, .utf16, 5));
+    try std.testing.expectError(error.InvalidPosition, index.encodedPositionOf(gpa, text, .utf16, 6));
+    try std.testing.expectError(error.InvalidPosition, index.encodedPositionOf(gpa, text, .utf16, 7));
+
+    try std.testing.expectEqual(@as(u32, 0), try index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 0, .column = 0 }));
+    try std.testing.expectEqual(@as(u32, 1), try index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 0, .column = 1 }));
+    try std.testing.expectEqual(@as(u32, 4), try index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 0, .column = 2 }));
+    try std.testing.expectEqual(@as(u32, 8), try index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 0, .column = 4 }));
+    try std.testing.expectEqual(@as(u32, 9), try index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 0, .column = 5 }));
+
+    // 代理对中间、超过行长度的列与越界行号都非法
+    try std.testing.expectError(error.InvalidPosition, index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 0, .column = 3 }));
+    try std.testing.expectError(error.InvalidPosition, index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 0, .column = 6 }));
+    try std.testing.expectError(error.InvalidPosition, index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 1, .column = 0 }));
+    try std.testing.expectError(error.InvalidPosition, index.encodedPositionOf(gpa, text, .utf16, text.len + 1));
+    try std.testing.expectError(error.InvalidLine, index.encodedLineLength(gpa, text, .utf16, 1));
+}
+
+test "2 字节码点占一个 UTF-16 列" {
+    const gpa = std.testing.allocator;
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+
+    const text = "é中";
+    try std.testing.expectEqual(@as(u32, 2), try index.encodedLineLength(gpa, text, .utf16, 0));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 0 }, try index.encodedPositionOf(gpa, text, .utf16, 0));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 1 }, try index.encodedPositionOf(gpa, text, .utf16, 2));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 2 }, try index.encodedPositionOf(gpa, text, .utf16, 5));
+    try std.testing.expectError(error.InvalidPosition, index.encodedPositionOf(gpa, text, .utf16, 1));
+    try std.testing.expectError(error.InvalidPosition, index.encodedPositionOf(gpa, text, .utf16, 3));
+}
+
+test "纯 ASCII 文本不分配宽表条目" {
+    const gpa = std.testing.allocator;
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+
+    const text = "plain\ntext";
+    try std.testing.expect(!index.wide.valid);
+    const pos = try index.encodedPositionOf(gpa, text, .utf16, 7);
+    try std.testing.expectEqual(EncodedPosition{ .line = 1, .column = 1 }, pos);
+    try std.testing.expect(index.wide.valid);
+    try std.testing.expectEqual(@as(usize, 0), index.wide.lines.items.len);
+    try std.testing.expectEqual(@as(usize, 0), index.wide.chars.items.len);
+}
+
+test "多行宽表定位" {
+    const gpa = std.testing.allocator;
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+
+    const text = "一\nplain\n二\n";
+    try std.testing.expectEqual(@as(u32, 4), try index.lineCount(gpa, text));
+    try std.testing.expectEqual(@as(u32, 1), try index.encodedLineLength(gpa, text, .utf16, 0));
+    try std.testing.expectEqual(@as(u32, 5), try index.encodedLineLength(gpa, text, .utf16, 1));
+    try std.testing.expectEqual(@as(u32, 1), try index.encodedLineLength(gpa, text, .utf16, 2));
+    try std.testing.expectEqual(@as(u32, 0), try index.encodedLineLength(gpa, text, .utf16, 3));
+
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 0 }, try index.encodedPositionOf(gpa, text, .utf16, 0));
+    try std.testing.expectEqual(EncodedPosition{ .line = 1, .column = 0 }, try index.encodedPositionOf(gpa, text, .utf16, 4));
+    try std.testing.expectEqual(EncodedPosition{ .line = 2, .column = 0 }, try index.encodedPositionOf(gpa, text, .utf16, 10));
+    try std.testing.expectEqual(EncodedPosition{ .line = 2, .column = 1 }, try index.encodedPositionOf(gpa, text, .utf16, 13));
+    try std.testing.expectEqual(EncodedPosition{ .line = 3, .column = 0 }, try index.encodedPositionOf(gpa, text, .utf16, 14));
+
+    try std.testing.expectEqual(@as(u32, 4), try index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 1, .column = 0 }));
+    try std.testing.expectEqual(@as(u32, 10), try index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 2, .column = 0 }));
+    try std.testing.expectEqual(@as(u32, 13), try index.offsetOfEncoded(gpa, text, .utf16, .{ .line = 2, .column = 1 }));
+}
+
+test "行内容末尾与各种换行形式" {
+    const gpa = std.testing.allocator;
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u32, 1), try index.lineCount(gpa, ""));
+    try std.testing.expectEqual(@as(u32, 0), try index.encodedLineLength(gpa, "", .utf16, 0));
+
+    index.invalidate(0);
+    try std.testing.expectEqual(@as(u32, 2), try index.lineCount(gpa, "\n"));
+    try std.testing.expectEqual(@as(u32, 0), try index.encodedLineLength(gpa, "\n", .utf16, 0));
+    try std.testing.expectEqual(@as(u32, 0), try index.encodedLineLength(gpa, "\n", .utf16, 1));
+
+    index.invalidate(0);
+    try std.testing.expectEqual(@as(u32, 2), try index.lineCount(gpa, "a\n"));
+    try std.testing.expectEqual(@as(u32, 1), try index.encodedLineLength(gpa, "a\n", .utf16, 0));
+    try std.testing.expectEqual(@as(u32, 0), try index.encodedLineLength(gpa, "a\n", .utf16, 1));
+
+    index.invalidate(0);
+    try std.testing.expectEqual(@as(u32, 1), try index.encodedLineLength(gpa, "a", .utf16, 0));
+
+    index.invalidate(0);
+    try std.testing.expectEqual(@as(u32, 2), try index.lineCount(gpa, "\r\n"));
+    try std.testing.expectEqual(@as(u32, 1), try index.encodedLineLength(gpa, "\r\n", .utf16, 0));
+    try std.testing.expectEqual(@as(u32, 0), try index.encodedLineLength(gpa, "\r\n", .utf16, 1));
+
+    index.invalidate(0);
+    try std.testing.expectEqual(@as(u32, 4), try index.lineCount(gpa, "a\n\n\nb"));
+    try std.testing.expectEqual(@as(u32, 0), try index.encodedLineLength(gpa, "a\n\n\nb", .utf16, 1));
+    try std.testing.expectEqual(@as(u32, 0), try index.encodedLineLength(gpa, "a\n\n\nb", .utf16, 2));
+
+    // CRLF 的 '\r' 属于行内容，列计数包含它
+    const crlf = "ab\r\ncd";
+    index.invalidate(0);
+    try std.testing.expectEqual(@as(u32, 3), try index.encodedLineLength(gpa, crlf, .utf16, 0));
+    try std.testing.expectEqual(@as(u32, 2), try index.encodedLineLength(gpa, crlf, .utf16, 1));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 3 }, try index.encodedPositionOf(gpa, crlf, .utf16, 3));
+    try std.testing.expectEqual(EncodedPosition{ .line = 1, .column = 0 }, try index.encodedPositionOf(gpa, crlf, .utf16, 4));
+    try std.testing.expectError(error.InvalidPosition, index.offsetOfEncoded(gpa, crlf, .utf16, .{ .line = 0, .column = 4 }));
+    try std.testing.expectEqual(@as(u32, 4), try index.offsetOfEncoded(gpa, crlf, .utf16, .{ .line = 1, .column = 0 }));
+}
+
+test "UTF-8 编码的列以行内容末尾为上界" {
+    const gpa = std.testing.allocator;
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+
+    const text = "ab\ncd";
+    try std.testing.expectEqual(@as(u32, 2), try index.encodedLineLength(gpa, text, .utf8, 0));
+    try std.testing.expectEqual(@as(u32, 2), try index.offsetOfEncoded(gpa, text, .utf8, .{ .line = 0, .column = 2 }));
+    try std.testing.expectError(error.InvalidPosition, index.offsetOfEncoded(gpa, text, .utf8, .{ .line = 0, .column = 3 }));
+    try std.testing.expectError(error.InvalidPosition, index.offsetOfEncoded(gpa, text, .utf8, .{ .line = 2, .column = 0 }));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 2 }, try index.encodedPositionOf(gpa, text, .utf8, 2));
+}
+
+/// 对每个码点边界位置校验 UTF-16 位置与字节位置互为逆运算。
+fn expectUtf16RoundTrip(gpa: std.mem.Allocator, index: *LineIndex, text: []const u8) !void {
+    var offset: u32 = 0;
+    while (offset <= text.len) : (offset += 1) {
+        // 多字节码点内部的字节位置不是合法的文本位置
+        if (offset < text.len and (text[offset] & 0xc0) == 0x80) continue;
+        const pos = index.encodedPositionOf(gpa, text, .utf16, offset) catch |err| switch (err) {
+            error.InvalidPosition => continue,
+            else => return err,
+        };
+        try std.testing.expectEqual(offset, try index.offsetOfEncoded(gpa, text, .utf16, pos));
+    }
+}
+
+test "UTF-16 位置与字节位置在码点边界上互为逆运算" {
+    const gpa = std.testing.allocator;
+    const texts = [_][]const u8{
+        "",
+        "plain text",
+        "a中\u{1f914}b\n第二行\n",
+        "é中\u{1f914}\r\nx",
+        "第一行\n\n第三行",
+    };
+
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+    for (texts) |text| {
+        index.invalidate(0);
+        try expectUtf16RoundTrip(gpa, &index, text);
+    }
+}
+
+test "非法 UTF-8 的每个字节各占一个 UTF-16 列" {
+    const gpa = std.testing.allocator;
+    const cases = [_][]const u8{
+        "a\xff中",
+        "a\xe4\xb8",
+        "\xc0\xaf",
+        "\xed\xa0\x80",
+    };
+    const lengths = [_]u32{ 3, 3, 2, 3 };
+
+    for (cases, lengths) |text, expected| {
+        var index: LineIndex = .{};
+        defer index.deinit(gpa);
+        try std.testing.expectEqual(expected, try index.encodedLineLength(gpa, text, .utf16, 0));
+    }
+
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 1 }, try index.encodedPositionOf(gpa, "a\xff中", .utf16, 1));
+    index.invalidate(0);
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 2 }, try index.encodedPositionOf(gpa, "a\xff中", .utf16, 2));
+}
+
+test "invalidate 之后重建宽表" {
+    const gpa = std.testing.allocator;
+    var buffer: std.ArrayListUnmanaged(u8) = .empty;
+    defer buffer.deinit(gpa);
+    try buffer.appendSlice(gpa, "abc中def");
+
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 7), try index.encodedLineLength(gpa, buffer.items, .utf16, 0));
+
+    // 在 "中" 之前插入 "猫"
+    try buffer.insertSlice(gpa, 3, "猫");
+    index.invalidate(3);
+    try std.testing.expectEqual(@as(u32, 8), try index.encodedLineLength(gpa, buffer.items, .utf16, 0));
+    try std.testing.expectEqual(@as(u32, 3), try index.offsetOfEncoded(gpa, buffer.items, .utf16, .{ .line = 0, .column = 3 }));
+    try std.testing.expectEqual(@as(u32, 6), try index.offsetOfEncoded(gpa, buffer.items, .utf16, .{ .line = 0, .column = 4 }));
+    try std.testing.expectEqual(@as(u32, 9), try index.offsetOfEncoded(gpa, buffer.items, .utf16, .{ .line = 0, .column = 5 }));
+
+    var fresh: LineIndex = .{};
+    defer fresh.deinit(gpa);
+    try std.testing.expectEqual(try fresh.encodedLineLength(gpa, buffer.items, .utf16, 0), try index.encodedLineLength(gpa, buffer.items, .utf16, 0));
+}
+
+test "宽表在文本增长之后重建" {
+    const gpa = std.testing.allocator;
+    var buffer: std.ArrayListUnmanaged(u8) = .empty;
+    defer buffer.deinit(gpa);
+    try buffer.appendSlice(gpa, "a中");
+
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 2), try index.encodedLineLength(gpa, buffer.items, .utf16, 0));
+
+    try buffer.appendSlice(gpa, "\u{1f914}");
+    try std.testing.expectEqual(@as(u32, 4), try index.encodedLineLength(gpa, buffer.items, .utf16, 0));
+    try std.testing.expectEqual(@as(u32, 4), try index.offsetOfEncoded(gpa, buffer.items, .utf16, .{ .line = 0, .column = 2 }));
+}
+
+test "宽表分配失败之后可以重试" {
+    const gpa = std.testing.allocator;
+    const text = "a中\u{1f914}\nb";
+
+    // 0 命中 starts 容量预留，1 命中 wide.lines.append，2 命中 wide.chars.append
+    var fail_index: usize = 0;
+    while (fail_index <= 2) : (fail_index += 1) {
+        var index: LineIndex = .{};
+        defer index.deinit(gpa);
+
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, index.encodedLineLength(failing.allocator(), text, .utf16, 0));
+
+        try std.testing.expectEqual(@as(u32, 4), try index.encodedLineLength(gpa, text, .utf16, 0));
+        try std.testing.expectEqual(@as(u32, 1), try index.encodedLineLength(gpa, text, .utf16, 1));
+    }
+}
+
+test "UTF-16 表在任意分配失败点上不泄漏" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, buildWideAll, .{});
+}
+
+/// 在全部分配失败点上验证 UTF-16 宽表的构建与查询。
+fn buildWideAll(gpa: std.mem.Allocator) !void {
+    var index: LineIndex = .{};
+    defer index.deinit(gpa);
+
+    const text = "a中\u{1f914}\nb\n";
+    try std.testing.expectEqual(@as(u32, 4), try index.encodedLineLength(gpa, text, .utf16, 0));
+    try std.testing.expectEqual(@as(u32, 1), try index.encodedLineLength(gpa, text, .utf16, 1));
+    try std.testing.expectEqual(EncodedPosition{ .line = 0, .column = 1 }, try index.encodedPositionOf(gpa, text, .utf16, 1));
 }

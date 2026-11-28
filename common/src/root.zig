@@ -44,6 +44,8 @@ pub const FileType = source.FileType;
 pub const Edit = source.Edit;
 pub const TextRange = source.TextRange;
 pub const Position = source.Position;
+pub const Encoding = source.Encoding;
+pub const EncodedPosition = source.EncodedPosition;
 pub const LineIndex = source.LineIndex;
 
 pub const Severity = diagnostic.Severity;

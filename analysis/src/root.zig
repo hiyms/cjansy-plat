@@ -948,3 +948,18 @@ test "审查回归：规范违例必产诊断且环路诊断不误伤非递归�
     }
     try std.testing.expectEqual(@as(usize, 2), cyc_diag_count);
 }
+
+test "Database 位置编码转发" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src = "let 中 = \u{1f914}\n";
+    const f = try db.addWorkspaceFile("/wide/position.cj", src, .{});
+
+    try std.testing.expectEqual(@as(u32, 10), try db.encodedLineLength(f, .utf16, 0));
+    try std.testing.expectEqual(common.EncodedPosition{ .line = 0, .column = 4 }, try db.encodedPositionOf(f, .utf16, 4));
+    try std.testing.expectEqual(@as(u32, 4), try db.offsetOfEncoded(f, .utf16, .{ .line = 0, .column = 4 }));
+    try std.testing.expectEqual(common.EncodedPosition{ .line = 0, .column = 8 }, try db.encodedPositionOf(f, .utf16, 10));
+    try std.testing.expectEqual(common.EncodedPosition{ .line = 0, .column = 10 }, try db.encodedPositionOf(f, .utf16, 14));
+}
