@@ -22,6 +22,7 @@ const syntax_node_mod = @import("../view/SyntaxNode.zig");
 const symbol_view_mod = @import("../view/SymbolView.zig");
 const scope_view_mod = @import("../view/ScopeView.zig");
 const queries_mod = @import("../view/Queries.zig");
+const when_config_mod = @import("../platform/WhenConfig.zig");
 
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
 const CallableRef = ids.CallableRef;
@@ -51,6 +52,50 @@ const TypeId = ids.TypeId;
 const TypeInterner = type_interner_mod.TypeInterner;
 const TypeView = symbol_view_mod.TypeView;
 
+/// `std.core` 顶层类型名对应的 `KnownDefs` 字段选择器（字段名与 `KnownDefs` 保持一致以支持反射赋值）。
+const KnownDefsField = enum {
+    any_iface,
+    ctype_iface,
+    object_class,
+    string_struct,
+    array_struct,
+    option_enum,
+    range_struct,
+    iterable_iface,
+    iterator_iface,
+    to_string_iface,
+    equatable_iface,
+    comparable_iface,
+    countable_iface,
+    resource_iface,
+    exception_class,
+    error_class,
+    thread_context_iface,
+    future_class,
+};
+
+/// `std.core` 顶层类型名到 `KnownDefs` 字段的绑定表（按类型名独立查找，不与其它标准库包混入同一条条件链）。
+const std_core_known_field_by_name = std.StaticStringMap(KnownDefsField).initComptime(.{
+    .{ "Any", .any_iface },
+    .{ "CType", .ctype_iface },
+    .{ "Object", .object_class },
+    .{ "String", .string_struct },
+    .{ "Array", .array_struct },
+    .{ "Option", .option_enum },
+    .{ "Range", .range_struct },
+    .{ "Iterable", .iterable_iface },
+    .{ "Iterator", .iterator_iface },
+    .{ "ToString", .to_string_iface },
+    .{ "Equatable", .equatable_iface },
+    .{ "Comparable", .comparable_iface },
+    .{ "Countable", .countable_iface },
+    .{ "Resource", .resource_iface },
+    .{ "Exception", .exception_class },
+    .{ "Error", .error_class },
+    .{ "ThreadContext", .thread_context_iface },
+    .{ "Future", .future_class },
+});
+
 /// 跨项按需推导三色状态机，截断未标注类型的直接递归与相互递归环路。
 pub const InferState = union(enum) {
     uncomputed,
@@ -68,6 +113,8 @@ pub const InferredDep = struct {
 /// `Database` 初始化配置。
 pub const DatabaseConfig = struct {
     target: TargetConfig = .{},
+    /// `@When` 条件编译求值配置：默认取值与逐文件覆盖。
+    when: when_config_mod.Config = .{},
     default_pkg_name: []const u8 = "default",
     /// 外部预编译标准库索引加载器；在 `Database.init` 阶段一次性挂载 `std.core` 并固定 `KnownDefs`。
     preload_provider: ?PackageIndexProvider = null,
@@ -95,6 +142,8 @@ pub const Database = struct {
     /// 正在构建中的包集合与临时状态指针（用于检测跨包循环依赖并避免本包声明头消解重入 `buildPackageState`）。
     building_pkgs: std.AutoHashMapUnmanaged(PackageId, void) = .empty,
     building_pkg_states: std.AutoHashMapUnmanaged(PackageId, *PackageState) = .empty,
+    /// 是否已有归属 `std.core` 的源文件（引导包存在时用于延迟切换为源码构建的包）。
+    std_core_source_pending: bool = false,
 
     /// 跨文件省略返回类型与省略绑定类型的记忆化推导缓存（键含 `DefId.pkg_gen`）。
     inferred_ret_cache: std.AutoHashMapUnmanaged(DefId, InferState) = .empty,
@@ -185,18 +234,16 @@ pub const Database = struct {
         try preload_mod.bootstrapBuiltinCore(self);
     }
 
-    /// 从已加载的 `std.core` 或 `std.sync` 预编译包中按标准名称绑定 `types.known` 句柄。
+    /// 从已加载的标准库预编译包中按“包路径 + 类型名”独立绑定 `types.known` 句柄：
+    /// `std.core` 顶层类型按名称表写入对应字段并展开 `Option` 构造器；`std.sync.Lock` 与 `std.ast.Tokens`
+    /// 各自按包路径单独查找，仅在尚未绑定时写入。
     fn bindKnownDefsFromPackage(self: *Database, ps: *const PackageState) void {
-        const info = self.pkg_interner.getPackage(ps.pkg_id);
-        if (info.segments.len == 2 and
-            std.mem.eql(u8, self.strings.get(info.segments[0]), "std") and
-            std.mem.eql(u8, self.strings.get(info.segments[1]), "core"))
-        {
+        if (self.packagePathIs(ps.pkg_id, &.{ "std", "core" })) {
             self.types.known.std_core_pkg = ps.pkg_id;
             for (ps.defs) |de| {
                 if (de.owner != null) continue;
-                const nm = self.strings.get(de.name);
-                if (std.mem.eql(u8, nm, "Any")) self.types.known.any_iface = de.id else if (std.mem.eql(u8, nm, "CType")) self.types.known.ctype_iface = de.id else if (std.mem.eql(u8, nm, "Object")) self.types.known.object_class = de.id else if (std.mem.eql(u8, nm, "String")) self.types.known.string_struct = de.id else if (std.mem.eql(u8, nm, "Array")) self.types.known.array_struct = de.id else if (std.mem.eql(u8, nm, "Option")) self.types.known.option_enum = de.id else if (std.mem.eql(u8, nm, "Range")) self.types.known.range_struct = de.id else if (std.mem.eql(u8, nm, "Iterable")) self.types.known.iterable_iface = de.id else if (std.mem.eql(u8, nm, "Iterator")) self.types.known.iterator_iface = de.id else if (std.mem.eql(u8, nm, "ToString")) self.types.known.to_string_iface = de.id else if (std.mem.eql(u8, nm, "Equatable")) self.types.known.equatable_iface = de.id else if (std.mem.eql(u8, nm, "Comparable")) self.types.known.comparable_iface = de.id else if (std.mem.eql(u8, nm, "Countable")) self.types.known.countable_iface = de.id else if (std.mem.eql(u8, nm, "Resource")) self.types.known.resource_iface = de.id else if (std.mem.eql(u8, nm, "Exception")) self.types.known.exception_class = de.id else if (std.mem.eql(u8, nm, "Error")) self.types.known.error_class = de.id else if (std.mem.eql(u8, nm, "ThreadContext")) self.types.known.thread_context_iface = de.id else if (std.mem.eql(u8, nm, "Future")) self.types.known.future_class = de.id;
+                const field = std_core_known_field_by_name.get(self.strings.get(de.name)) orelse continue;
+                self.setKnownField(field, de.id);
             }
             if (self.types.known.option_enum) |opt_def| {
                 if (ps.getDef(opt_def.idx)) |oe| {
@@ -209,17 +256,48 @@ pub const Database = struct {
                     }
                 }
             }
-        } else if (info.segments.len == 2 and
-            std.mem.eql(u8, self.strings.get(info.segments[0]), "std") and
-            std.mem.eql(u8, self.strings.get(info.segments[1]), "sync") and
-            self.types.known.lock_iface == null)
-        {
-            for (ps.defs) |de| {
-                if (de.owner == null and std.mem.eql(u8, self.strings.get(de.name), "Lock")) {
-                    self.types.known.lock_iface = de.id;
-                    break;
-                }
-            }
+            return;
+        }
+        if (self.packagePathIs(ps.pkg_id, &.{ "std", "sync" })) {
+            self.bindFirstTopLevelDefNamed(ps, "Lock", &self.types.known.lock_iface);
+        } else if (self.packagePathIs(ps.pkg_id, &.{ "std", "ast" })) {
+            self.bindFirstTopLevelDefNamed(ps, "Tokens", &self.types.known.tokens_struct);
+        }
+    }
+
+    /// 清空 `std.core` 来源的 `KnownDefs` 句柄，保留其它标准库预编译包（如 `std.sync`、`std.ast`）绑定。
+    fn clearStdCoreKnownDefs(self: *Database) void {
+        self.types.known.std_core_pkg = null;
+        self.types.known.option_some = null;
+        self.types.known.option_none = null;
+        for (std_core_known_field_by_name.values()) |field| self.setKnownField(field, null);
+    }
+
+    /// 判断包路径是否与 `path` 从根到叶逐段完全一致。
+    fn packagePathIs(self: *const Database, pkg: PackageId, path: []const []const u8) bool {
+        const info = self.pkg_interner.getPackage(pkg);
+        if (info.segments.len != path.len) return false;
+        for (info.segments, path) |seg, expected| {
+            if (!std.mem.eql(u8, self.strings.get(seg), expected)) return false;
+        }
+        return true;
+    }
+
+    /// 按字段选择器写入 `KnownDefs` 中的标准库声明句柄（`null` 表示清空该句柄）。
+    fn setKnownField(self: *Database, field: KnownDefsField, value: ?DefId) void {
+        switch (field) {
+            inline else => |f| @field(self.types.known, @tagName(f)) = value,
+        }
+    }
+
+    /// 在包顶层非成员声明中查找首个指定名称并写入 `target`；`target` 已有句柄时不覆盖。
+    fn bindFirstTopLevelDefNamed(self: *Database, ps: *const PackageState, name: []const u8, target: *?DefId) void {
+        if (target.* != null) return;
+        for (ps.defs) |de| {
+            if (de.owner != null) continue;
+            if (!std.mem.eql(u8, self.strings.get(de.name), name)) continue;
+            target.* = de.id;
+            return;
         }
     }
 
@@ -321,6 +399,9 @@ pub const Database = struct {
 
         const pkg = try self.packageOfFile(fid);
         fs.last_pkg = pkg;
+        if (self.types.known.std_core_pkg) |core_pkg| {
+            if (pkg == core_pkg) self.std_core_source_pending = true;
+        }
         const st = try self.parse(fid);
         const lowered = try self.lower(fid);
         fs.last_decl_fp = file_state_mod.computeDeclFingerprint(st, lowered);
@@ -396,6 +477,9 @@ pub const Database = struct {
 
         fs.last_pkg = new_pkg;
         fs.last_decl_fp = new_fp;
+        if (self.types.known.std_core_pkg) |core_pkg| {
+            if (new_pkg == core_pkg) self.std_core_source_pending = true;
+        }
 
         const same_pkg = old_pkg != null and old_pkg.? == new_pkg;
         const same_fp = old_fp != null and old_fp.? == new_fp;
@@ -643,10 +727,23 @@ pub const Database = struct {
     }
 
     /// 构建或获取包级世代状态 `PackageState`（支持经 `preload_provider` 懒加载预编译包）；
+    /// 内置引导 `std.core` 存在源码时切换为源码构建的包并重新绑定核心声明句柄。
     /// 返回指针借用自 `Database.packages`，在该包重建前有效，调用者不得释放。
     pub fn packageState(self: *Database, pkg: PackageId) PlatformError!*const PackageState {
-        if (self.packages.get(pkg)) |ps| return ps;
+        if (self.packages.get(pkg)) |ps| {
+            if (ps.is_bootstrap and self.std_core_source_pending) return self.replaceBootstrapFromSource(pkg, ps);
+            return ps;
+        }
         if (self.building_pkg_states.get(pkg)) |ps| return ps;
+
+        // 构建其他包前先完成引导 `std.core` 的源码替换，避免其释放的引导声明句柄残留在 types.known 中
+        if (self.types.known.std_core_pkg) |core_pkg| {
+            if (core_pkg != pkg) {
+                if (self.packages.get(core_pkg)) |core_ps| {
+                    if (core_ps.is_bootstrap and self.std_core_source_pending) _ = try self.packageState(core_pkg);
+                }
+            }
+        }
 
         // 优先尝试从外部预编译索引懒加载
         if (self.config.preload_provider) |prov| {
@@ -669,8 +766,44 @@ pub const Database = struct {
             ps.deinit();
             self.gpa.destroy(ps);
         }
+        self.bindKnownDefsFromPackage(ps);
         try self.packages.put(self.gpa, pkg, ps);
         return ps;
+    }
+
+    /// 用源码构建的包替换内置引导 `std.core`：失效下游包与文件语义层、释放引导状态、
+    /// 在原类型池上从源码重建包并重新绑定核心声明句柄（不重置类型池，避免其它预编译包头部持有的 `TypeId` 失效）。
+    fn replaceBootstrapFromSource(self: *Database, pkg: PackageId, bootstrap: *PackageState) PlatformError!*const PackageState {
+        if (!try self.hasSourceFilesFor(pkg)) {
+            self.std_core_source_pending = false;
+            return bootstrap;
+        }
+        try self.invalidatePackageTransitive(pkg);
+        _ = self.packages.fetchRemove(pkg);
+        bootstrap.deinit();
+        self.gpa.destroy(bootstrap);
+
+        // 仅清空 std.core 来源的已知声明句柄并沿用原类型池，其它预编译包绑定的句柄保持不变。
+        self.clearStdCoreKnownDefs();
+
+        const ps = try package_mod.buildPackageState(self, pkg);
+        errdefer {
+            ps.deinit();
+            self.gpa.destroy(ps);
+        }
+        self.bindKnownDefsFromPackage(ps);
+        try self.packages.put(self.gpa, pkg, ps);
+        self.revision +%= 1;
+        return ps;
+    }
+
+    /// 判定是否有源文件归属指定包（引导包被源码替换的判定依据）。
+    fn hasSourceFilesFor(self: *Database, pkg: PackageId) PlatformError!bool {
+        var it = self.source.iterator();
+        while (it.next()) |entry| {
+            if ((try self.packageOfFile(entry.id)) == pkg) return true;
+        }
+        return false;
     }
 
     /// 获取单文件词法早绑定产物 `FileResolveData`；返回指针借用自 `FileQueryState.sema_arena`，调用者不得释放。
@@ -689,6 +822,25 @@ pub const Database = struct {
         const ps = try self.packageState(def.pkg);
         if (ps.generation != def.pkg_gen) return error.InvalidDefId;
         return ps.getDef(def.idx) orelse error.InvalidDefId;
+    }
+
+    /// 若 `def` 为枚举声明或最终展开为枚举的类型别名，返回对应枚举声明 `DefId`；否则返回 `null`。
+    pub fn enumDeclOf(self: *Database, def: DefId) PlatformError!?DefId {
+        var cur = def;
+        var depth: u8 = 0;
+        while (depth < 8) : (depth += 1) {
+            const entry = try self.getDef(cur);
+            switch (entry.kind) {
+                .enum_ => return cur,
+                .type_alias => {
+                    const target = try self.typeAliasTargetOf(cur);
+                    if (self.types.get(target) != .nominal) return null;
+                    cur = self.types.get(target).nominal.def;
+                },
+                else => return null,
+            }
+        }
+        return null;
     }
 
     /// 获取名义类型的继承、泛型约束与文档注释头 `NominalHeader`；借用自所属 `PackageState.arena`，调用者不得释放。
@@ -814,7 +966,7 @@ pub const Database = struct {
     }
 
     /// 查询语义类型 `ty` 对应的文档注释正文（名义类型与 `ClassThisTy` 读取 `NominalHeader.doc`，
-    /// 基础类型、`VArray` 与 `CPointer` 读取 `TypeInterner.builtinDocOf`）。
+    /// 基础类型、`VArray`、`CPointer` 与 `RawArray` 读取 `TypeInterner.builtinDocOf`）。
     /// 返回切片借用自 `StringInterner`，调用者不得释放；无文档注释返回 `null`。
     pub fn typeDocOf(self: *Database, ty: TypeId) PlatformError!?[]const u8 {
         switch (self.types.get(ty)) {
@@ -940,3 +1092,162 @@ pub const Database = struct {
         return queries_mod.allDiagnostics(self, alloc, file);
     }
 };
+
+/// 测试用预编译包索引加载器：仅提供根包 `dep`，用于验证源码替换引导 `std.core` 时其它预编译包的类型句柄稳定性。
+const MockPreloadProvider = struct {
+    /// 预编译加载器虚表。
+    const vtable: PackageIndexProvider.VTable = .{
+        .hasPackage = hasPackage,
+        .loadPackage = loadPackage,
+        .listSubpackages = listSubpackages,
+        .searchExportedSymbols = searchExportedSymbols,
+        .materializeHeaderSource = materializeHeaderSource,
+    };
+
+    /// 判定目标包是否为测试预编译包 `dep`。
+    fn isMockPackage(db: *Database, pkg: PackageId) bool {
+        const info = db.pkg_interner.getPackage(pkg);
+        return info.segments.len == 1 and std.mem.eql(u8, db.strings.get(info.segments[0]), "dep");
+    }
+
+    /// 查询测试预编译包是否存在（仅 `dep` 为 true，`std.core` 退回内置引导包）。
+    fn hasPackage(_: *anyopaque, db: *Database, pkg: PackageId) bool {
+        return isMockPackage(db, pkg);
+    }
+
+    /// 反序列化测试预编译包 `dep`：建立 `Base` 与带 `Base` 父接口的 `Derived` 两个名义声明头。
+    fn loadPackage(_: *anyopaque, db: *Database, pkg: PackageId) PlatformError!?*PackageState {
+        if (!isMockPackage(db, pkg)) return null;
+
+        const info = db.pkg_interner.getPackage(pkg);
+        const state = try db.gpa.create(PackageState);
+        errdefer db.gpa.destroy(state);
+        state.* = .{
+            .pkg_id = pkg,
+            .module_id = info.module_id,
+            .pkg_vis = .public,
+            .is_preloaded = true,
+            .generation = 1,
+            .arena = .init(db.gpa),
+        };
+        errdefer state.deinit();
+        const a = state.arena.allocator();
+
+        const base_def: DefId = .{ .pkg = pkg, .pkg_gen = state.generation, .idx = 0 };
+        const derived_def: DefId = .{ .pkg = pkg, .pkg_gen = state.generation, .idx = 1 };
+        const base_name = try db.strings.intern("Base");
+        const derived_name = try db.strings.intern("Derived");
+        const defs = try a.alloc(DefEntry, 2);
+        defs[0] = .{
+            .id = base_def,
+            .kind = .interface_,
+            .name = base_name,
+            .declared_vis = .public,
+            .effective_vis = .public,
+            .is_header_decl = true,
+        };
+        defs[1] = .{
+            .id = derived_def,
+            .kind = .struct_,
+            .name = derived_name,
+            .declared_vis = .public,
+            .effective_vis = .public,
+            .is_header_decl = true,
+        };
+        state.defs = defs;
+
+        const base_ty = try db.types.intern(.{ .nominal = .{ .def = base_def, .args = ids.TypeListId.empty } });
+        const base_header = try a.create(NominalHeader);
+        base_header.* = .{
+            .def = base_def,
+            .type_params = &.{},
+            .supertypes = &.{},
+            .where_bounds = &.{},
+        };
+        try state.nominal_headers.put(a, base_def.idx, base_header);
+        const derived_header = try a.create(NominalHeader);
+        derived_header.* = .{
+            .def = derived_def,
+            .type_params = &.{},
+            .supertypes = try a.dupe(TypeId, &.{base_ty}),
+            .where_bounds = &.{},
+        };
+        try state.nominal_headers.put(a, derived_def.idx, derived_header);
+
+        try state.top_exports.put(a, base_name, try a.dupe(pkg_state_mod.ExportEntry, &.{.{
+            .def = base_def,
+            .exported_name = base_name,
+            .vis = .public,
+            .is_reexport = false,
+            .source_file = null,
+        }}));
+        try state.top_exports.put(a, derived_name, try a.dupe(pkg_state_mod.ExportEntry, &.{.{
+            .def = derived_def,
+            .exported_name = derived_name,
+            .vis = .public,
+            .is_reexport = false,
+            .source_file = null,
+        }}));
+        return state;
+    }
+
+    /// 测试预编译包无子包，返回调用者分配的空切片。
+    fn listSubpackages(_: *anyopaque, _: *Database, _: ?PackageId, alloc: std.mem.Allocator) PlatformError![]PackageId {
+        return alloc.alloc(PackageId, 0);
+    }
+
+    /// 测试预编译包无符号检索结果，返回调用者分配的空切片。
+    fn searchExportedSymbols(_: *anyopaque, _: *Database, _: []const u8, alloc: std.mem.Allocator) PlatformError![]preload_mod.PreloadSymbolMatch {
+        return alloc.alloc(preload_mod.PreloadSymbolMatch, 0);
+    }
+
+    /// 测试预编译包不生成头文件跳转位置。
+    fn materializeHeaderSource(_: *anyopaque, _: *Database, _: DefId) PlatformError!?Location {
+        return null;
+    }
+};
+
+test "源码替换引导 std.core 不使其它预编译包的类型句柄失效" {
+    const gpa = std.testing.allocator;
+    var provider: MockPreloadProvider = .{};
+    var db = try Database.init(gpa, .{
+        .preload_provider = .{ .ptr = &provider, .vtable = &MockPreloadProvider.vtable },
+    });
+    defer db.deinit();
+
+    // 1. 懒加载测试预编译包，记录 Derived 头部持有的父接口 TypeId
+    const s_dep = try db.strings.intern("dep");
+    const dep_pkg = try db.pkg_interner.internPackage(null, &.{s_dep});
+    const dep_ps = try db.packageState(dep_pkg);
+    try std.testing.expect(dep_ps.is_preloaded);
+    try std.testing.expectEqual(@as(usize, 2), dep_ps.defs.len);
+    const base_def = dep_ps.defs[0].id;
+    const derived_def = dep_ps.defs[1].id;
+    const base_ty = (try db.nominalHeaderOf(derived_def)).supertypes[0];
+    try std.testing.expect(db.types.get(base_ty) == .nominal);
+    try std.testing.expect(DefId.eql(db.types.get(base_ty).nominal.def, base_def));
+
+    // 2. 加入 std.core 源文件并触发引导包替换（内部重建 std.core 的 PackageState）
+    const core_src =
+        \\package std.core
+        \\
+        \\public interface Any {}
+    ;
+    const f = try db.addWorkspaceFile("/std/core/core.cj", core_src, .{});
+    const s_std = try db.strings.intern("std");
+    const s_core = try db.strings.intern("core");
+    const core_pkg = try db.pkg_interner.internPackage(null, &.{ s_std, s_core });
+    try std.testing.expectEqual(core_pkg, try db.packageOfFile(f));
+    const core_ps = try db.packageState(core_pkg);
+    try std.testing.expect(!core_ps.is_bootstrap);
+
+    // 3. 预编译包状态未被失效，其头部持有的 TypeId 仍解析为原名义类型
+    const dep_ps_after = try db.packageState(dep_pkg);
+    try std.testing.expect(dep_ps_after == dep_ps);
+    const derived_header = try db.nominalHeaderOf(derived_def);
+    const base_ty_after = derived_header.supertypes[0];
+    try std.testing.expect(base_ty_after.index() < db.types.count());
+    const base_data = db.types.get(base_ty_after);
+    try std.testing.expect(base_data == .nominal);
+    try std.testing.expect(DefId.eql(base_data.nominal.def, base_def));
+}

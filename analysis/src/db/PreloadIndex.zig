@@ -100,6 +100,7 @@ pub fn bootstrapBuiltinCore(db: *Database) PlatformError!void {
         .module_id = pkg_info.module_id,
         .pkg_vis = .public,
         .is_preloaded = true,
+        .is_bootstrap = true,
         .generation = 1,
         .arena = .init(db.gpa),
     };
@@ -188,6 +189,7 @@ pub fn bootstrapBuiltinCore(db: *Database) PlatformError!void {
     }
     db.types.setVArrayDoc(try db.strings.intern("固定长度值数组类型 VArray<T, $N>。"));
     db.types.setCPointerDoc(try db.strings.intern("C 互操作指针类型 CPointer<T>。"));
+    db.types.setRawArrayDoc(try db.strings.intern("连续内存原始数组类型 RawArray<T>。"));
 
     // 注册 std.core 核心名义类型
     const any_def = try addNominal(db, a, &defs_buf, state, .interface_, "Any", "仓颉所有类型默认实现的顶层接口。", &.{}, &.{});

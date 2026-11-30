@@ -10,6 +10,7 @@ const ids = @import("../ids.zig");
 const pkg_state_mod = @import("../db/PackageState.zig");
 
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
+const BuiltinExtendTarget = pkg_state_mod.BuiltinExtendTarget;
 const DefId = ids.DefId;
 const ExportEntry = pkg_state_mod.ExportEntry;
 const InternedId = ids.InternedId;
@@ -22,6 +23,7 @@ const ScopeId = ids.ScopeId;
 const SymbolKind = ids.SymbolKind;
 const SymbolRef = ids.SymbolRef;
 const TypeId = ids.TypeId;
+const TypeListId = ids.TypeListId;
 
 /// 九级词法作用域种类与重载分级 `scope_level` 约定：
 /// - `std_core_prelude` / `file_glob_import` / `file_explicit_import`：普通导入 `scope_level = -1`
@@ -57,6 +59,8 @@ pub const LocalSymbol = struct {
     /// 局部 `func` 在自身函数体内可见以支持单函数自递归，禁止局部函数之间相互递归。
     visible_from: u32,
     is_mut: bool,
+    /// 声明为 `let` 且未带初始化表达式；允许在控制流各分支中执行一次普通赋值完成初始化。
+    is_uninitialized_let: bool = false,
     /// 非函数局部绑定的显式类型注解（省略时为 `null`，由 `typeck` 推导）。
     annotated_ty: ?TypeId = null,
     /// 局部 `func` 对应的头部签名索引（非函数为 `null`，指向 `FileResolveData.local_callables`）。
@@ -107,6 +111,10 @@ pub const EarlyCandidate = struct {
     ref: SymbolRef,
     scope_level: i32,
     is_reexport: bool,
+    /// 成员所属容器声明的泛型形参（`class`/`struct`/`enum`/`interface`/`extend`）；为空时不参与成员类型替换。
+    member_type_params: []const ids.TypeParamRef = &.{},
+    /// 成员所属容器在当前接收者类型下的实际类型实参；为空时不参与成员类型替换。
+    member_type_args: TypeListId = .empty,
 };
 
 /// 早绑定阶段为无限定调用或路径首段记录的重载候选集合。
@@ -118,6 +126,7 @@ pub const EarlyOverloadSet = struct {
 pub const VisibleExtendIndex = struct {
     by_nominal: std.AutoHashMapUnmanaged(DefId, []const DefId) = .empty,
     by_prim: [@typeInfo(PrimKind).@"enum".field_names.len][]const DefId = @splat(&.{}),
+    by_builtin: [@typeInfo(BuiltinExtendTarget).@"enum".field_names.len][]const DefId = @splat(&.{}),
 
     /// 获取目标名义类型在当前文件可见的全部 `extend` 句柄切片；借用自 `FileQueryState.sema_arena`，调用者不得释放。
     pub inline fn getForNominal(self: *const VisibleExtendIndex, def: DefId) []const DefId {
@@ -127,6 +136,11 @@ pub const VisibleExtendIndex = struct {
     /// 获取目标基础类型在当前文件可见的全部 `extend` 句柄切片；借用自 `FileQueryState.sema_arena`，调用者不得释放。
     pub inline fn getForPrim(self: *const VisibleExtendIndex, prim: PrimKind) []const DefId {
         return self.by_prim[@backingInt(prim)];
+    }
+
+    /// 获取目标内建泛型类型在当前文件可见的全部 `extend` 句柄切片；借用自 `FileQueryState.sema_arena`，调用者不得释放。
+    pub inline fn getForBuiltin(self: *const VisibleExtendIndex, target: BuiltinExtendTarget) []const DefId {
+        return self.by_builtin[@backingInt(target)];
     }
 };
 

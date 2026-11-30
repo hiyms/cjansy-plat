@@ -13,6 +13,7 @@ const file_state_mod = @import("../db/FileState.zig");
 const pkg_state_mod = @import("../db/PackageState.zig");
 const db_mod = @import("../db/Database.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
+const when_mod = @import("../platform/When.zig");
 const access_mod = @import("access.zig");
 const subtype_mod = @import("../typeck/subtype.zig");
 const literal_mod = @import("../typeck/literal.zig");
@@ -56,7 +57,8 @@ pub const TypeResolveEnv = struct {
     glob_import_pkgs: []const PackageId,
     /// 当前封闭名义类型或 `extend`（用于消解 `This`）。
     enclosing_this: ?DefId = null,
-    /// 从内向外排列的可见泛型形参表（每层包含形参名与对应 `TypeParamRef`）。
+    /// 从外向内排列的可见泛型形参表（封闭宿主容器在前、声明自身在后；每层包含形参名与对应 `TypeParamRef`，
+    /// 查找时逆序自内向外匹配）。
     type_param_scopes: []const TypeParamScope = &.{},
     /// 包构建期间用于按需求值前向引用同包 `type_alias` 的回调上下文（包外或常规查询时为 `null`）。
     local_alias_ctx: ?*anyopaque = null,
@@ -158,14 +160,16 @@ pub const FlatImport = struct {
 /// 递归展平单条 `ImportItem`（展开 `ImportKind.group` 并继承外层 `modifier` 与 `org`）。
 /// 返回结果追加至调用者传入的 `out` 列表，内部 `prefix` 切片分配于 `arena`。
 pub fn flattenImportItem(
-    db: *Database,
+    ctx: when_mod.Context,
     arena: std.mem.Allocator,
     imp: common.ImportItem,
     parent_mod: ?common.Modifier,
     parent_org: ?InternedId,
     parent_prefix: []const InternedId,
     out: *std.ArrayListUnmanaged(FlatImport),
-) std.mem.Allocator.Error!void {
+) PlatformError!void {
+    const db = ctx.db;
+    if (!try when_mod.isAnnotationsActive(ctx, imp.annotations)) return;
     const eff_mod = imp.modifier orelse parent_mod;
     const eff_org = if (imp.org) |o| try db.strings.intern(o.text) else parent_org;
     const combined = try arena.alloc(InternedId, parent_prefix.len + imp.prefix.len);
@@ -207,7 +211,7 @@ pub fn flattenImportItem(
         },
         .group => |items| {
             for (items) |sub| {
-                try flattenImportItem(db, arena, sub, eff_mod, eff_org, combined, out);
+                try flattenImportItem(ctx, arena, sub, eff_mod, eff_org, combined, out);
             }
         },
     }
@@ -395,6 +399,16 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
     var deps_set: std.AutoHashMapUnmanaged(PackageId, void) = .empty;
     var deps_list: std.ArrayListUnmanaged(PackageId) = .empty;
 
+    // 隐式 `std.core` 预导入同样是本包的直接依赖，引导包被源码包替换时下游包随之失效
+    if (db.config.target.implicit_prelude) {
+        if (db.types.known.std_core_pkg) |core_pkg| {
+            if (core_pkg != pkg) {
+                try deps_set.put(a, core_pkg, {});
+                try deps_list.append(a, core_pkg);
+            }
+        }
+    }
+
     // 暂存每个文件展平后的导入表，供步骤 4 消解包级声明头使用
     var file_imports: std.AutoHashMapUnmanaged(common.FileId, FileImportBundle) = .empty;
 
@@ -415,7 +429,7 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
 
         var flat_imps: std.ArrayListUnmanaged(FlatImport) = .empty;
         for (lowered.hir_file.imports) |imp| {
-            try flattenImportItem(db, a, imp, null, null, &.{}, &flat_imps);
+            try flattenImportItem(.{ .db = db, .file = fid, .arena = a }, a, imp, null, null, &.{}, &flat_imps);
         }
 
         var explicit_acc: std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(ExportEntry)) = .empty;
@@ -513,17 +527,22 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
             const bind_name = if (fi.kind == .alias) fi.alias_name else fi.target_name;
             var resolved_member = false;
             var import_diag_emitted = false;
-            if (parent_pkg_opt) |tgt_pkg| {
-                if (tgt_pkg == pkg) {
-                    try diags.append(a, .{
-                        .file = fid,
-                        .range = fi.range,
-                        .severity = .err,
-                        .source = .name_res,
-                        .message = "禁止使用 import 导入当前包中的成员",
-                    });
-                    continue;
+            // 当前包前缀命中时，完整路径若指向当前包的子包则按包导入处理
+            const member_pkg: ?PackageId = if (parent_pkg_opt) |tgt_pkg| blk: {
+                if (tgt_pkg != pkg) break :blk tgt_pkg;
+                if (as_pkg_opt) |sub_pkg| {
+                    if (sub_pkg != pkg) break :blk null;
                 }
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = fi.range,
+                    .severity = .err,
+                    .source = .name_res,
+                    .message = "禁止使用 import 导入当前包中的成员",
+                });
+                continue;
+            } else null;
+            if (member_pkg) |tgt_pkg| {
                 if (!deps_set.contains(tgt_pkg)) {
                     try deps_set.put(a, tgt_pkg, {});
                     try deps_list.append(a, tgt_pkg);
@@ -672,6 +691,45 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
         try file_imports.put(a, fid, bundle);
     }
 
+    // 汇总各文件导入的枚举类型构造器：与编译器 `BuildImportedEnumConstructorMap` 一致，包内任一文件导入的枚举
+    // 其构造器对整个包可见（显式导入枚举类型或通配符导入含枚举构造器的包）。
+    {
+        var imported_acc: std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)) = .empty;
+        defer {
+            var acc_it = imported_acc.valueIterator();
+            while (acc_it.next()) |ctor_list| ctor_list.deinit(a);
+            imported_acc.deinit(a);
+        }
+        var bundle_it = file_imports.valueIterator();
+        while (bundle_it.next()) |bundle| {
+            var exp_it = bundle.explicit.valueIterator();
+            while (exp_it.next()) |entries| {
+                for (entries.*) |exp| {
+                    const enum_def = (try db.enumDeclOf(exp.def)) orelse continue;
+                    const enum_entry = db.getDef(enum_def) catch continue;
+                    for (enum_entry.members) |m_def| {
+                        const me = db.getDef(m_def) catch continue;
+                        if (me.kind != .enum_variant) continue;
+                        try appendImportedEnumCtor(a, &imported_acc, me.name, m_def);
+                    }
+                }
+            }
+            for (bundle.globs.items) |gp| {
+                const gp_state = db.packageState(gp) catch continue;
+                var ctor_it = gp_state.enum_ctors.iterator();
+                while (ctor_it.next()) |kv| {
+                    for (kv.value_ptr.*) |ctor_def| {
+                        try appendImportedEnumCtor(a, &imported_acc, kv.key_ptr.*, ctor_def);
+                    }
+                }
+            }
+        }
+        var imported_it = imported_acc.iterator();
+        while (imported_it.next()) |kv| {
+            try state.imported_enum_ctors.put(a, kv.key_ptr.*, try a.dupe(DefId, kv.value_ptr.items));
+        }
+    }
+
     // 写回合并重导出后的顶层符号表、枚举构造器表与成员反向索引
     {
         var exp_it = top_export_lists.iterator();
@@ -726,6 +784,7 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
     }
 
     state.extends = try extends_buf.toOwnedSlice(a);
+    try capExtendMemberVisibility(db, state.extends, defs_buf.items);
 
     // 5. 校验本包名义类型的继承合法性与循环继承
     try validateNominalInheritance(db, a, state, &diags);
@@ -740,6 +799,21 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
 }
 
 /// 尝试将导入路径解析为已知工作区包或预编译索引包 `PackageId`。
+/// 将导入枚举类型的单个构造器去重追加到包级导入构造器累加表。
+fn appendImportedEnumCtor(
+    a: std.mem.Allocator,
+    acc: *std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)),
+    name: InternedId,
+    ctor_def: DefId,
+) std.mem.Allocator.Error!void {
+    const gop = try acc.getOrPut(a, name);
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    for (gop.value_ptr.items) |existing| {
+        if (DefId.eql(existing, ctor_def)) return;
+    }
+    try gop.value_ptr.append(a, ctor_def);
+}
+
 pub fn resolveImportPackage(
     db: *Database,
     org: ?InternedId,
@@ -782,6 +856,7 @@ fn registerTopItem(
     enum_ctors: *std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)),
     member_owners: *std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)),
 ) PlatformError!void {
+    if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a }, item)) return;
     switch (item.*) {
         .macro_expand => |me| {
             if (me.wrapped) |w| {
@@ -875,6 +950,7 @@ fn registerTopItem(
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
             var all_members: std.ArrayListUnmanaged(DefId) = .empty;
             for (e.variants, 0..) |*v, v_idx| {
+                if (!try when_mod.isVariantActive(.{ .db = db, .file = fid, .arena = a }, v)) continue;
                 if (unwrapEnumCtor(v)) |ctor| {
                     const v_name = try db.strings.intern(ctor.name.text);
                     const v_doc = try extractDocAtRange(db, st, ctor.range);
@@ -946,6 +1022,8 @@ fn registerTopItem(
             const name_id = try db.strings.intern(fn_name_raw);
             const tps = try internNames(db, a, f.type_params);
             const doc = try extractDocAtRange(db, st, f.range);
+            var flags = DefFlags.fromModifiers(f.modifiers, f.body != null, f.is_variadic);
+            flags.is_c = hasAnnotationNamed(f.annotations, "C");
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .func_,
@@ -955,7 +1033,7 @@ fn registerTopItem(
                 .declared_vis = vis,
                 .effective_vis = vis,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(f.modifiers, f.body != null, f.is_variadic),
+                .flags = flags,
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
             });
@@ -985,6 +1063,7 @@ fn registerTopItem(
         },
         .foreign => |fg| {
             for (fg.members, 0..) |*mem, m_idx| {
+                if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a }, mem)) continue;
                 if (mem.* == .func) {
                     const f = mem.func;
                     const fn_name_raw = switch (f.name) {
@@ -1051,6 +1130,7 @@ fn registerContainerMembers(
 ) PlatformError![]const DefId {
     var out: std.ArrayListUnmanaged(DefId) = .empty;
     for (members, 0..) |*mem, m_idx| {
+        if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a }, mem)) continue;
         const default_vis: Visibility = if (is_interface) .public else .internal;
         switch (mem.*) {
             .func => |f| {
@@ -1142,6 +1222,7 @@ fn registerContainerMembers(
 
                 // 主构造器带 let/var 绑定的参数自动注册为所属容器的成员字段
                 for (pc.params, 0..) |param, p_idx| {
+                    if (!try when_mod.isParamActive(.{ .db = db, .file = fid, .arena = a }, &param)) continue;
                     if (unwrapHirParam(param)) |hp| {
                         if (hp.binding) |bk| {
                             if (hp.name) |pn| {
@@ -1309,6 +1390,25 @@ fn registerBindingPatternDefs(
     }
 }
 
+/// 按被扩展目标类型的有效可见性封顶本包 `extend` 成员的 `effective_vis`：
+/// `.nominal` 目标使用目标声明的 `effective_vis`，`.prim`/`.builtin` 目标保持成员原有效值。
+fn capExtendMemberVisibility(db: *Database, extends: []const ExtendEntry, defs: []DefEntry) PlatformError!void {
+    for (extends) |ext| {
+        const target_def = switch (ext.target_kind) {
+            .nominal => |d| d,
+            .prim, .builtin => continue,
+        };
+        if (ext.def.idx >= defs.len) continue;
+        const target_entry = db.getDef(target_def) catch continue;
+        const ext_entry = &defs[ext.def.idx];
+        for (ext_entry.members) |m_def| {
+            if (m_def.pkg != ext.def.pkg or m_def.idx >= defs.len) continue;
+            const member = &defs[m_def.idx];
+            member.effective_vis = Visibility.min(member.effective_vis, target_entry.effective_vis);
+        }
+    }
+}
+
 /// 为单个 `DefEntry` 消解其声明头（`NominalHeader`、`TypeAliasHeader`、`CallableHeaderSig`、`prop_types`、`explicit_var_types`、`ExtendEntry`）。
 fn buildHeaderForDef(
     db: *Database,
@@ -1326,15 +1426,9 @@ fn buildHeaderForDef(
     const origin = entry.origin orelse return;
     const fid = origin.fileId();
 
-    // 构造最多两层泛型形参查找作用域（声明自身 + 封闭宿主容器）
+    // 构造最多两层泛型形参查找作用域，顺序由外到内（封闭宿主容器在前，声明自身在后）
     var scope_buf: [2]TypeParamScope = undefined;
     var scope_len: usize = 0;
-
-    const self_refs = try makeTypeParamRefs(a, .{ .def = entry.id }, entry.type_param_names.len);
-    if (entry.type_param_names.len > 0) {
-        scope_buf[scope_len] = .{ .names = entry.type_param_names, .refs = self_refs };
-        scope_len += 1;
-    }
 
     var owner_refs: []const TypeParamRef = &.{};
     if (entry.owner) |owner_def| {
@@ -1345,6 +1439,12 @@ fn buildHeaderForDef(
                 scope_len += 1;
             }
         }
+    }
+
+    const self_refs = try makeTypeParamRefs(a, .{ .def = entry.id }, entry.type_param_names.len);
+    if (entry.type_param_names.len > 0) {
+        scope_buf[scope_len] = .{ .names = entry.type_param_names, .refs = self_refs };
+        scope_len += 1;
     }
 
     const enclosing_this: ?DefId = switch (entry.kind) {
@@ -1410,6 +1510,7 @@ fn buildHeaderForDef(
                         .supertypes = supers,
                         .where_bounds = try resolveWhereBounds(&env, a, s.where_clause),
                         .doc = entry.doc,
+                        .is_c_type = hasAnnotationNamed(s.annotations, "C"),
                     };
                     try state.nominal_headers.put(a, entry.id.idx, nh);
                 },
@@ -1479,6 +1580,10 @@ fn buildHeaderForDef(
                             break :blk if (te.kind == .interface_) null else .{ .nominal = n.def };
                         },
                         .prim => |p| .{ .prim = p },
+                        .cpointer => .{ .builtin = .cpointer },
+                        .raw_array => .{ .builtin = .raw_array },
+                        .varray => .{ .builtin = .varray },
+                        .func => |f| if (f.is_cfunc) .{ .builtin = .cfunc } else null,
                         else => null,
                     };
                     if (target_kind) |tk| {
@@ -1536,6 +1641,25 @@ fn buildHeaderForDef(
                             .prim => {
                                 is_exported = (!is_direct) or (db.types.known.std_core_pkg == state.pkg_id);
                             },
+                            .builtin => {
+                                is_exported = (!is_direct) or (db.types.known.std_core_pkg == state.pkg_id);
+                            },
+                        }
+
+                        // 被扩展类型位于包外时，扩展导出级别同时受所实现接口的最大可见性封顶
+                        const target_external = switch (tk) {
+                            .nominal => |tdef| tdef.pkg != state.pkg_id,
+                            else => true,
+                        };
+                        if (target_external) {
+                            var iface_vis: ?Visibility = null;
+                            for (ifaces) |iface_ty| {
+                                if (db.types.get(iface_ty) != .nominal) continue;
+                                const iface_def = db.types.get(iface_ty).nominal.def;
+                                const ie = db.getDef(iface_def) catch continue;
+                                iface_vis = if (iface_vis) |v| v.max(ie.effective_vis) else ie.effective_vis;
+                            }
+                            if (iface_vis) |iv| export_vis = Visibility.min(export_vis, iv);
                         }
 
                         // 记录成员与实现接口的对应关系
@@ -1863,6 +1987,7 @@ pub const TypeResolveResult = union(enum) {
     err_silent,
     this_outside_type,
     invalid_varray_size,
+    invalid_raw_array_args,
     invalid_cpointer_args,
     invalid_cfunc_args,
     unexpected_type_args,
@@ -1885,6 +2010,7 @@ pub const TypeResolveResult = union(enum) {
             .ok, .err_silent => null,
             .this_outside_type => "This 类型只能出现在类型或 extend 声明内部",
             .invalid_varray_size => "VArray 长度必须为合法非负整数",
+            .invalid_raw_array_args => "RawArray 必须恰好包含 1 个类型实参",
             .invalid_cpointer_args => "CPointer 必须恰好包含 1 个类型实参",
             .invalid_cfunc_args => "CFunc 必须恰好包含 1 个函数类型实参",
             .unexpected_type_args => "非泛型类型不允许提供类型实参",
@@ -1947,6 +2073,7 @@ pub fn resolveCallableParams(
 ) PlatformError![]const CallableParamSig {
     var out: std.ArrayListUnmanaged(CallableParamSig) = .empty;
     for (params) |param| {
+        if (!try when_mod.isParamActive(.{ .db = env.db, .file = fid, .arena = a }, &param)) continue;
         if (unwrapHirParam(param)) |hp| {
             const name_id = if (hp.name) |n| try env.db.strings.intern(n.text) else null;
             const pty = if (hp.ty) |t|
@@ -2002,7 +2129,7 @@ pub fn resolveHirTypeInEnv(env: *const TypeResolveEnv, ht: *const common.HirType
             TypeInterner.err_ty,
         .option => |opt| blk: {
             const inner = try resolveHirTypeInEnv(env, opt.inner);
-            break :blk if (inner == TypeInterner.err_ty) TypeInterner.err_ty else try env.db.types.internOption(inner);
+            break :blk try resolveOptionSugar(env, inner);
         },
         .tuple => |tup| blk: {
             const elems = try env.db.gpa.alloc(TypeId, tup.elements.len);
@@ -2042,6 +2169,20 @@ pub fn resolveHirTypeInEnv(env: *const TypeResolveEnv, ht: *const common.HirType
     };
 }
 
+/// 消解 `?T` 语法糖为 `Option<T>`：`KnownDefs` 已绑定时直用 `option_enum` 锚点；
+/// 源码构建 `std.core` 期间锚点尚未绑定，此时按名称在当前环境中查找 `Option` 声明，
+/// 否则 `std.core` 自身的 `?T` 声明会被消解为错误类型。
+fn resolveOptionSugar(env: *const TypeResolveEnv, inner: TypeId) PlatformError!TypeId {
+    if (inner == TypeInterner.err_ty) return TypeInterner.err_ty;
+    const args = try env.db.types.internList(&.{inner});
+    const opt_def = env.db.types.known.option_enum orelse blk: {
+        const opt_name = try env.db.strings.intern("Option");
+        const lookup = try lookupTypeDefDetailedInEnv(env, opt_name);
+        break :blk lookup.def orelse return TypeInterner.err_ty;
+    };
+    return env.db.types.intern(.{ .nominal = .{ .def = opt_def, .args = args } });
+}
+
 /// 单层路径类型消解（调用方先消解末段类型实参 `resolved_args`），返回带精确失败原因的 `TypeResolveResult`。
 pub fn resolvePathTypeSingleLayer(
     env: *const TypeResolveEnv,
@@ -2061,6 +2202,11 @@ pub fn resolvePathTypeSingleLayer(
             if (resolved_args.len != 1) return .invalid_cpointer_args;
             if (resolved_args[0] == TypeInterner.err_ty) return .err_silent;
             return .{ .ok = try env.db.types.intern(.{ .cpointer = resolved_args[0] }) };
+        }
+        if (std.mem.eql(u8, first.name.text, "RawArray")) {
+            if (resolved_args.len != 1) return .invalid_raw_array_args;
+            if (resolved_args[0] == TypeInterner.err_ty) return .err_silent;
+            return .{ .ok = try env.db.types.internRawArray(resolved_args[0]) };
         }
         if (std.mem.eql(u8, first.name.text, "CFunc")) {
             if (resolved_args.len != 1) return .invalid_cfunc_args;
@@ -2082,7 +2228,10 @@ pub fn resolvePathTypeSingleLayer(
 
     // 2. 单段：优先查找泛型形参
     if (p.segments.len == 1) {
-        for (env.type_param_scopes) |tps| {
+        var si = env.type_param_scopes.len;
+        while (si > 0) {
+            si -= 1;
+            const tps = env.type_param_scopes[si];
             for (tps.names, 0..) |nm, idx| {
                 if (nm == first_id) {
                     if (resolved_args.len > 0) return .unexpected_type_args;
@@ -2364,6 +2513,16 @@ pub fn unwrapEnumCtor(variant: *const common.EnumVariant) ?*const common.EnumCon
         cur = cur.macro_call.constructor orelse return null;
     }
     return &cur.constructor;
+}
+
+/// 判定注解列表中是否存在名称（取 `path` 最后一段）为 `name` 的注解。
+/// 指针内存约定：`annotations` 仅作只读借用，不转移所有权。
+fn hasAnnotationNamed(annotations: []const common.Annotation, name: []const u8) bool {
+    for (annotations) |annotation| {
+        if (annotation.path.len == 0) continue;
+        if (std.mem.eql(u8, annotation.path[annotation.path.len - 1].text, name)) return true;
+    }
+    return false;
 }
 
 /// 从容器顶层 `HirItem` 按下标获取第 `member_idx` 个成员；返回指针借用自入参 `top` 所属内存池，调用者不得释放。

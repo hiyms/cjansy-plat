@@ -8,11 +8,13 @@ const std = @import("std");
 const common = @import("common");
 const ids = @import("../ids.zig");
 const file_state_mod = @import("../db/FileState.zig");
+const pkg_state_mod = @import("../db/PackageState.zig");
 const db_mod = @import("../db/Database.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const access_mod = @import("../resolve/access.zig");
 
 const Database = db_mod.Database;
+const BuiltinExtendTarget = pkg_state_mod.BuiltinExtendTarget;
 const DefId = ids.DefId;
 const PlatformError = file_state_mod.PlatformError;
 const PrimKind = ids.PrimKind;
@@ -41,18 +43,46 @@ pub fn isClassLike(db: *Database, ty: TypeId) PlatformError!bool {
     };
 }
 
-/// 判定 `ty` 是否满足仓颉 `CType` 约束（数值类型、`Bool`、`Unit`、`CString`、`CPointer<T>`、`CFunc` 及 `@C` 结构体）。
+/// 判定 `ty` 是否满足仓颉 `CType` 约束（数值类型、`Bool`、`Unit`、`CString`、`CPointer<T>`、`CFunc`、上界含 `CType` 的泛型形参及 `@C` 结构体）。
 pub fn isCType(db: *Database, ty: TypeId) PlatformError!bool {
+    return isCTypeDepth(db, ty, 0);
+}
+
+/// 将 `This` 类型（`ClassThisTy`）归一化为“所属声明以其自身类型形参实例化”的名义类型。
+pub fn classThisAsNominal(db: *Database, def: DefId) PlatformError!TypeId {
+    const targs_id: TypeListId = if (db.nominalHeaderOf(def)) |nh| blk: {
+        if (nh.type_params.len == 0) break :blk TypeListId.empty;
+        const buf = try db.gpa.alloc(TypeId, nh.type_params.len);
+        defer db.gpa.free(buf);
+        for (nh.type_params, 0..) |tp, i| buf[i] = try db.types.intern(.{ .type_param = tp });
+        break :blk try db.types.internList(buf);
+    } else |_| TypeListId.empty;
+    return db.types.intern(.{ .nominal = .{ .def = def, .args = targs_id } });
+}
+
+/// 带递归深度保护的 `CType` 约束判定实现（泛型形参上界可能嵌套引用其他泛型形参）。
+fn isCTypeDepth(db: *Database, ty: TypeId, depth: u32) PlatformError!bool {
+    if (depth > 16) return false;
     return switch (db.types.get(ty)) {
         .prim => |p| p.isNumeric() or p == .bool_ or p == .unit or p == .cstring,
         .cpointer => true,
         .func => |f| f.is_cfunc,
-        .varray => |v| try isCType(db, v.elem),
+        .varray => |v| try isCTypeDepth(db, v.elem, depth + 1),
+        .type_param => |tp| blk: {
+            const bounds = try getTypeParamUpperBounds(db, db.gpa, tp);
+            defer db.gpa.free(bounds);
+            for (bounds) |b| {
+                if (try isCTypeDepth(db, b, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
         .nominal => |n| blk: {
             if (db.types.known.ctype_iface) |ct| {
                 if (DefId.eql(n.def, ct)) break :blk true;
             }
-            break :blk false;
+            // `@C` 修饰的 `struct` 与 `CFunc` 同为 `CType` 约束的复杂类型成员
+            const nh = db.nominalHeaderOf(n.def) catch break :blk false;
+            break :blk nh.is_c_type;
         },
         else => false,
     };
@@ -161,15 +191,15 @@ fn isSubtypeDepth(
     // 6. ClassThisTy 退化为其所属名义类型（保留泛型形参列表）再继续检查
     if (sub_data == .class_this) {
         if (sup_data == .class_this and DefId.eql(sub_data.class_this, sup_data.class_this)) return true;
-        const targs_id: TypeListId = if (db.nominalHeaderOf(sub_data.class_this)) |nh| blk: {
-            if (nh.type_params.len == 0) break :blk TypeListId.empty;
-            const buf = try db.gpa.alloc(TypeId, nh.type_params.len);
-            defer db.gpa.free(buf);
-            for (nh.type_params, 0..) |tp, i| buf[i] = try db.types.intern(.{ .type_param = tp });
-            break :blk try db.types.internList(buf);
-        } else |_| TypeListId.empty;
-        const as_nom = try db.types.intern(.{ .nominal = .{ .def = sub_data.class_this, .args = targs_id } });
+        const as_nom = try classThisAsNominal(db, sub_data.class_this);
         return isSubtypeDepth(db, file, as_nom, sup, opts, depth + 1);
+    }
+
+    // 6b. 目标为 ClassThisTy：`This` 不变地等同“所属声明以其自身形参实例化”的名义类型，
+    // 仅当实参完全一致时成立（子类实例不能当作父类声明的 `This`）。
+    if (sup_data == .class_this) {
+        const sup_as_nom = try classThisAsNominal(db, sup_data.class_this);
+        return isTypeEqual(db, file, sub, sup_as_nom);
     }
 
     // 7. 复合结构子类型判定（Tuple 协变、Func 逆变/协变、VArray 与 CPointer 严格不变）
@@ -181,30 +211,39 @@ fn isSubtypeDepth(
             if (s_elems.len != t_elems.len) return false;
             const no_box: SubtypeOptions = .{ .implicit_boxed = false, .allow_option_box = false };
             for (s_elems, t_elems) |se, te| {
-                if (!try isSubtypeDepth(db, file, se, te, no_box, depth + 1)) return false;
+                // 元组元素逐位按无装箱子类型检查；`IdealInt`/`IdealFloat` 到基础类型的子类型
+                // 已在 `isSubtypeDepth` 第 5 步处理，字面量自身的目标类型范围由字面量节点校验。
+                if (try isSubtypeDepth(db, file, se, te, no_box, depth + 1)) continue;
+                return false;
             }
             return true;
         },
         .func => |sf| {
-            if (sup_data != .func) return false;
-            const tf = sup_data.func;
-            if (sf.is_cfunc != tf.is_cfunc) return false;
-            const s_params = db.types.getList(sf.params);
-            const t_params = db.types.getList(tf.params);
-            if (s_params.len != t_params.len) return false;
-            const no_box: SubtypeOptions = .{ .implicit_boxed = false, .allow_option_box = false };
-            for (s_params, t_params) |sp, tp| {
-                if (!try isSubtypeDepth(db, file, tp, sp, no_box, depth + 1)) return false;
+            if (sup_data == .func) {
+                const tf = sup_data.func;
+                if (sf.is_cfunc != tf.is_cfunc) return false;
+                const s_params = db.types.getList(sf.params);
+                const t_params = db.types.getList(tf.params);
+                if (s_params.len != t_params.len) return false;
+                const no_box: SubtypeOptions = .{ .implicit_boxed = false, .allow_option_box = false };
+                for (s_params, t_params) |sp, tp| {
+                    if (!try isSubtypeDepth(db, file, tp, sp, no_box, depth + 1)) return false;
+                }
+                return isSubtypeDepth(db, file, sf.ret, tf.ret, no_box, depth + 1);
             }
-            return isSubtypeDepth(db, file, sf.ret, tf.ret, no_box, depth + 1);
+            // CFunc 可经可见 extend 实现接口，普通函数类型不参与扩展
+            if (!sf.is_cfunc) return false;
         },
         .varray => |sv| {
-            if (sup_data != .varray) return false;
-            return sv.len == sup_data.varray.len and try isTypeEqual(db, file, sv.elem, sup_data.varray.elem);
+            if (sup_data == .varray) {
+                return sv.len == sup_data.varray.len and try isTypeEqual(db, file, sv.elem, sup_data.varray.elem);
+            }
         },
         .cpointer => |sc| {
-            if (sup_data != .cpointer) return false;
-            return isTypeEqual(db, file, sc, sup_data.cpointer);
+            if (sup_data == .cpointer) return isTypeEqual(db, file, sc, sup_data.cpointer);
+        },
+        .raw_array => |sr| {
+            if (sup_data == .raw_array) return isTypeEqual(db, file, sr, sup_data.raw_array);
         },
         .type_param => |tp_ref| {
             // 沿泛型形参上界传递检查
@@ -252,6 +291,17 @@ pub fn isTypeEqual(db: *Database, file: common.FileId, a: TypeId, b: TypeId) Pla
     return (try isSubtype(db, file, a, b, no_box)) and (try isSubtype(db, file, b, a, no_box));
 }
 
+/// 判定语义类型是否属于内建泛型扩展目标（`CPointer`、`RawArray`、`VArray` 与 `CFunc`），返回对应分类键。
+pub fn builtinExtendTargetOf(db: *Database, ty: TypeId) ?BuiltinExtendTarget {
+    return switch (db.types.get(ty)) {
+        .cpointer => .cpointer,
+        .raw_array => .raw_array,
+        .varray => .varray,
+        .func => |f| if (f.is_cfunc) BuiltinExtendTarget.cfunc else null,
+        else => null,
+    };
+}
+
 /// 收集类型 `ty` 在当前文件 `file` 视角下的所有直接父类型（含名义继承头与可见 `extend` 实现的接口，已执行泛型参数替换）。
 /// 返回列表由调用者传入的 `alloc` 分配，结束后须由调用者调用 `deinit(alloc)` 释放。
 pub fn collectDirectSupertypes(
@@ -279,20 +329,17 @@ pub fn collectDirectSupertypes(
                 for (exts) |ext_def| {
                     const ext_pkg = db.packageState(ext_def.pkg) catch continue;
                     const rel = db.pkg_interner.relation(rd.pkg_id, ext_def.pkg);
-                    for (ext_pkg.extends) |ext| {
-                        if (!DefId.eql(ext.def, ext_def)) continue;
-                        if (rel != .same_package) {
-                            if (!ext.is_exported or !access_mod.isVisibleInRelation(ext.export_vis, rel)) break;
+                    const ext = ext_pkg.findExtend(ext_def) orelse continue;
+                    if (rel != .same_package) {
+                        if (!access_mod.isExtendExported(db, ext.*) or !access_mod.isVisibleInRelation(ext.export_vis, rel)) continue;
+                    }
+                    const matched = try matchExtendTarget(db, alloc, file, ty, ext.*);
+                    if (matched) |m_args| {
+                        defer alloc.free(m_args);
+                        for (ext.implemented_interfaces) |iface| {
+                            const inst = try substituteNominalParams(db, iface, ext.type_params, m_args);
+                            try out.append(alloc, inst);
                         }
-                        const matched = try matchExtendTarget(db, alloc, file, ty, ext);
-                        if (matched) |m_args| {
-                            defer alloc.free(m_args);
-                            for (ext.implemented_interfaces) |iface| {
-                                const inst = try substituteNominalParams(db, iface, ext.type_params, m_args);
-                                try out.append(alloc, inst);
-                            }
-                        }
-                        break;
                     }
                 }
             }
@@ -303,15 +350,34 @@ pub fn collectDirectSupertypes(
                 for (exts) |ext_def| {
                     const ext_pkg = db.packageState(ext_def.pkg) catch continue;
                     const rel = db.pkg_interner.relation(rd.pkg_id, ext_def.pkg);
-                    for (ext_pkg.extends) |ext| {
-                        if (!DefId.eql(ext.def, ext_def)) continue;
-                        if (rel != .same_package) {
-                            if (!ext.is_exported or !access_mod.isVisibleInRelation(ext.export_vis, rel)) break;
-                        }
+                    const ext = ext_pkg.findExtend(ext_def) orelse continue;
+                    if (rel != .same_package) {
+                        if (!access_mod.isExtendExported(db, ext.*) or !access_mod.isVisibleInRelation(ext.export_vis, rel)) continue;
+                    }
+                    for (ext.implemented_interfaces) |iface| {
+                        try out.append(alloc, iface);
+                    }
+                }
+            }
+        },
+        .cpointer, .raw_array, .varray, .func => {
+            const target = builtinExtendTargetOf(db, ty) orelse return out;
+            if (resolve_data) |rd| {
+                const exts = rd.visible_extends.getForBuiltin(target);
+                for (exts) |ext_def| {
+                    const ext_pkg = db.packageState(ext_def.pkg) catch continue;
+                    const rel = db.pkg_interner.relation(rd.pkg_id, ext_def.pkg);
+                    const ext = ext_pkg.findExtend(ext_def) orelse continue;
+                    if (rel != .same_package) {
+                        if (!access_mod.isExtendExported(db, ext.*) or !access_mod.isVisibleInRelation(ext.export_vis, rel)) continue;
+                    }
+                    const matched = try matchExtendTarget(db, alloc, file, ty, ext.*);
+                    if (matched) |m_args| {
+                        defer alloc.free(m_args);
                         for (ext.implemented_interfaces) |iface| {
-                            try out.append(alloc, iface);
+                            const inst = try substituteNominalParams(db, iface, ext.type_params, m_args);
+                            try out.append(alloc, inst);
                         }
-                        break;
                     }
                 }
             }
@@ -463,6 +529,10 @@ pub fn substituteNominalParams(
             const nc = try substituteNominalParams(db, c, type_params, args);
             break :blk if (nc == c) ty else try db.types.intern(.{ .cpointer = nc });
         },
+        .raw_array => |r| blk: {
+            const nr = try substituteNominalParams(db, r, type_params, args);
+            break :blk if (nr == r) ty else try db.types.internRawArray(nr);
+        },
         .varray => |v| blk: {
             const ne = try substituteNominalParams(db, v.elem, type_params, args);
             break :blk if (ne == v.elem) ty else try db.types.intern(.{ .varray = .{ .elem = ne, .len = v.len } });
@@ -550,6 +620,36 @@ fn unifyPatternArgs(
     type_params: []const TypeParamRef,
     resolved: []?TypeId,
 ) PlatformError!bool {
+    return unifyPatternArgsOpt(db, pattern, actual, type_params, resolved, false, null);
+}
+
+/// 以期望类型 `actual` 为模板预绑定 `type_params` 中的泛型形参：`actual` 中的 `quest`/`err` 位置可匹配任意
+/// `pattern` 片段且不产生绑定（用于先用外层期望函数类型的形参结构确定返回函数类型中的类型形参）；
+/// `actual` 为 `pattern` 所要求接口超类型（如 `Array<Int64>` 之于 `Iterable<T>`）时沿 `extend`/继承提升后继续绑定。
+/// 返回整体结构是否匹配；已成功绑定的条目不因后续失败而回滚。
+pub fn prebindParamsFromExpected(
+    db: *Database,
+    file: common.FileId,
+    pattern: TypeId,
+    actual: TypeId,
+    type_params: []const TypeParamRef,
+    resolved: []?TypeId,
+) PlatformError!bool {
+    return unifyPatternArgsOpt(db, pattern, actual, type_params, resolved, true, file);
+}
+
+/// `unifyPatternArgs` 与 `prebindParamsFromExpected` 的公共实现；`allow_unknown` 为真时 `quest`/`err` 实参匹配任意模式，
+/// `promote_file` 非空时允许把具体名义类型的实参提升到模板要求的接口超类型后再绑定。
+fn unifyPatternArgsOpt(
+    db: *Database,
+    pattern: TypeId,
+    actual: TypeId,
+    type_params: []const TypeParamRef,
+    resolved: []?TypeId,
+    allow_unknown: bool,
+    promote_file: ?common.FileId,
+) PlatformError!bool {
+    if (allow_unknown and (actual == TypeInterner.quest_ty or actual == TypeInterner.err_ty)) return true;
     const p_data = db.types.get(pattern);
     const a_data = db.types.get(actual);
     if (p_data == .type_param) {
@@ -564,29 +664,40 @@ fn unifyPatternArgs(
         }
         return pattern == actual;
     }
-    if (pattern == actual) return true;
+    // 模板与实参完全一致时仍需继续遍历以绑定其中的类型形参；无类型形参才可直接短路
+    if (pattern == actual and type_params.len == 0) return true;
     if (std.meta.activeTag(p_data) != std.meta.activeTag(a_data)) return false;
 
     return switch (p_data) {
         .nominal => |pn| blk: {
             const an = a_data.nominal;
-            if (!DefId.eql(pn.def, an.def)) break :blk false;
+            if (!DefId.eql(pn.def, an.def)) {
+                const file = promote_file orelse break :blk false;
+                const promoted = try promote(db, db.gpa, file, actual, pn.def);
+                defer db.gpa.free(promoted);
+                for (promoted) |p_ty| {
+                    if (p_ty == actual) continue;
+                    if (try unifyPatternArgsOpt(db, pattern, p_ty, type_params, resolved, allow_unknown, promote_file)) break :blk true;
+                }
+                break :blk false;
+            }
             const p_args = db.types.getList(pn.args);
             const a_args = db.types.getList(an.args);
             if (p_args.len != a_args.len) break :blk false;
             for (p_args, a_args) |pa, aa| {
-                if (!try unifyPatternArgs(db, pa, aa, type_params, resolved)) break :blk false;
+                if (!try unifyPatternArgsOpt(db, pa, aa, type_params, resolved, allow_unknown, promote_file)) break :blk false;
             }
             break :blk true;
         },
-        .cpointer => |pc| unifyPatternArgs(db, pc, a_data.cpointer, type_params, resolved),
-        .varray => |pv| pv.len == a_data.varray.len and try unifyPatternArgs(db, pv.elem, a_data.varray.elem, type_params, resolved),
+        .cpointer => |pc| unifyPatternArgsOpt(db, pc, a_data.cpointer, type_params, resolved, allow_unknown, promote_file),
+        .raw_array => |pr| unifyPatternArgsOpt(db, pr, a_data.raw_array, type_params, resolved, allow_unknown, promote_file),
+        .varray => |pv| pv.len == a_data.varray.len and try unifyPatternArgsOpt(db, pv.elem, a_data.varray.elem, type_params, resolved, allow_unknown, promote_file),
         .tuple => |pt| blk: {
             const pe = db.types.getList(pt);
             const ae = db.types.getList(a_data.tuple);
             if (pe.len != ae.len) break :blk false;
             for (pe, ae) |p_item, a_item| {
-                if (!try unifyPatternArgs(db, p_item, a_item, type_params, resolved)) break :blk false;
+                if (!try unifyPatternArgsOpt(db, p_item, a_item, type_params, resolved, allow_unknown, promote_file)) break :blk false;
             }
             break :blk true;
         },
@@ -597,9 +708,9 @@ fn unifyPatternArgs(
             const ap = db.types.getList(af.params);
             if (pp.len != ap.len) break :blk false;
             for (pp, ap) |p_item, a_item| {
-                if (!try unifyPatternArgs(db, p_item, a_item, type_params, resolved)) break :blk false;
+                if (!try unifyPatternArgsOpt(db, p_item, a_item, type_params, resolved, allow_unknown, promote_file)) break :blk false;
             }
-            break :blk try unifyPatternArgs(db, pf.ret, af.ret, type_params, resolved);
+            break :blk try unifyPatternArgsOpt(db, pf.ret, af.ret, type_params, resolved, allow_unknown, promote_file);
         },
         else => false,
     };
@@ -629,12 +740,24 @@ pub fn getTypeParamUpperBounds(
                 }
             } else |_| {}
             if (db.packageState(owner_def.pkg)) |ps| {
-                for (ps.extends) |ext| {
-                    if (!DefId.eql(ext.def, owner_def)) continue;
+                if (ps.findExtend(owner_def)) |ext| {
                     for (ext.where_bounds) |wb| {
                         if (wb.subject == tp_ty) try out.appendSlice(alloc, wb.upper_bounds);
                     }
-                    break;
+                    // `CPointer<T>` 内建声明本身约束 `T <: CType`，`extend<T> CPointer<T>` 的 T 继承该上界
+                    switch (ext.target_kind) {
+                        .builtin => |bt| {
+                            if (bt == .cpointer and db.types.known.ctype_iface != null) {
+                                if (db.types.get(ext.target_ty) == .cpointer) {
+                                    const elem_ty = db.types.get(ext.target_ty).cpointer;
+                                    if (db.types.get(elem_ty) == .type_param and TypeParamRef.eql(db.types.get(elem_ty).type_param, tp)) {
+                                        try out.append(alloc, try db.types.intern(.{ .nominal = .{ .def = db.types.known.ctype_iface.?, .args = .empty } }));
+                                    }
+                                }
+                            }
+                        },
+                        else => {},
+                    }
                 }
             } else |_| {}
         },
@@ -646,5 +769,52 @@ pub fn getTypeParamUpperBounds(
             } else |_| {}
         },
     }
+
+    // 沿上界自身的泛型形参 `where` 约束展开：`T <: ArbitraryRange<T>` 且 `ArbitraryRange<U> where U <: Comparable<U>`
+    // 时，`T` 的有效上界还包含 `Comparable<T>`，使 `T` 上的比较运算符可经上界链查找。
+    var cursor: usize = 0;
+    var visited: std.AutoHashMapUnmanaged(TypeId, void) = .empty;
+    defer visited.deinit(db.gpa);
+    for (out.items) |b| try visited.put(db.gpa, b, {});
+    while (cursor < out.items.len) : (cursor += 1) {
+        try appendBoundWhereConstraints(db, alloc, &out, out.items[cursor], &visited, 0);
+    }
     return out.toOwnedSlice(alloc);
+}
+
+/// 将上界 `bound` 作为名义类型时，其自身类型形参的 `where` 上界按实参替换后追加到 `out`（去重并限制递归深度与环）。
+fn appendBoundWhereConstraints(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(TypeId),
+    bound: TypeId,
+    visited: *std.AutoHashMapUnmanaged(TypeId, void),
+    depth: u32,
+) PlatformError!void {
+    if (depth > 8) return;
+    if (db.types.get(bound) != .nominal) return;
+    const nom = db.types.get(bound).nominal;
+    const nh = db.nominalHeaderOf(nom.def) catch return;
+    if (nh.type_params.len == 0 or nh.where_bounds.len == 0) return;
+    const targs = db.types.getList(nom.args);
+    if (targs.len != nh.type_params.len) return;
+    for (nh.where_bounds) |wb| {
+        // 仅处理作用在名义类型自身类型形参上的约束
+        if (db.types.get(wb.subject) != .type_param) continue;
+        if (!containsTypeParam(nh.type_params, db.types.get(wb.subject).type_param)) continue;
+        for (wb.upper_bounds) |ub| {
+            const inst = try substituteNominalParams(db, ub, nh.type_params, targs);
+            if (inst == TypeInterner.err_ty or visited.contains(inst)) continue;
+            try visited.put(db.gpa, inst, {});
+            try out.append(alloc, inst);
+        }
+    }
+}
+
+/// 判定 `type_params` 中是否包含 `tp`。
+fn containsTypeParam(type_params: []const TypeParamRef, tp: TypeParamRef) bool {
+    for (type_params) |item| {
+        if (TypeParamRef.eql(item, tp)) return true;
+    }
+    return false;
 }

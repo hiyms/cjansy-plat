@@ -21,10 +21,83 @@ pub const PointerWidth = enum(u8) {
     bits64 = 64,
 };
 
-/// 类型系统目标平台行为配置。
+/// 目标操作系统；`text` 返回 `@When[os == "..."]` 条件使用的规范字符串。
+///
+/// OpenHarmony 目标按编译器的三元组映射建模为 `os = .linux`、`env = .ohos`，
+/// 因此本枚举不包含独立的 `ohos` 取值。
+pub const TargetOs = enum(u8) {
+    windows,
+    linux,
+    macos,
+    ios,
+
+    /// 返回编译器规范的操作系统名称。
+    pub inline fn text(self: TargetOs) []const u8 {
+        return switch (self) {
+            .windows => "Windows",
+            .linux => "Linux",
+            .macos => "macOS",
+            .ios => "iOS",
+        };
+    }
+};
+
+/// 目标后端；`text` 返回 `@When[backend == "..."]` 条件使用的规范字符串。
+pub const TargetBackend = enum(u8) {
+    cjnative,
+
+    /// 返回编译器规范的后端名称。
+    pub inline fn text(self: TargetBackend) []const u8 {
+        return switch (self) {
+            .cjnative => "cjnative",
+        };
+    }
+};
+
+/// 目标环境（三元组 `env` 字段）；`empty` 对应空字符串，`text` 返回 `@When[env == "..."]` 条件使用的规范字符串。
+pub const TargetEnv = enum(u8) {
+    empty,
+    gnu,
+    ohos,
+    simulator,
+    android,
+
+    /// 返回编译器规范的环境名称；`.empty` 映射为空字符串。
+    pub inline fn text(self: TargetEnv) []const u8 {
+        return switch (self) {
+            .empty => "",
+            .gnu => "gnu",
+            .ohos => "ohos",
+            .simulator => "simulator",
+            .android => "android",
+        };
+    }
+};
+
+/// 目标处理器架构；`text` 返回 `@When[arch == "..."]` 条件使用的规范字符串。
+pub const TargetArch = enum(u8) {
+    x86_64,
+    aarch64,
+    arm,
+
+    /// 返回编译器规范的架构名称。
+    pub inline fn text(self: TargetArch) []const u8 {
+        return switch (self) {
+            .x86_64 => "x86_64",
+            .aarch64 => "aarch64",
+            .arm => "arm",
+        };
+    }
+};
+
+/// 类型系统目标平台行为配置；默认值对应 Linux x86_64、后端 `cjnative` 与空 env 三元组。
 pub const TargetConfig = struct {
     pointer_width: PointerWidth = .bits64,
     implicit_prelude: bool = true,
+    os: TargetOs = .linux,
+    backend: TargetBackend = .cjnative,
+    env: TargetEnv = .empty,
+    arch: TargetArch = .x86_64,
 };
 
 /// 驻留后的规范化语义类型载荷（不含局部求解器临时占位符 `TyVarId`）。
@@ -46,6 +119,8 @@ pub const TypeData = union(enum) {
     },
     /// C 互操作指针类型 `CPointer<T>`（类型参数严格不变）。
     cpointer: TypeId,
+    /// 连续内存原始数组 `RawArray<T>`（类型参数严格不变）。
+    raw_array: TypeId,
     /// 固定长度值数组 `VArray<T, $N>`。
     varray: struct {
         elem: TypeId,
@@ -78,6 +153,7 @@ pub const KnownDefs = struct {
     option_some: ?DefId = null,
     option_none: ?DefId = null,
     range_struct: ?DefId = null,
+    tokens_struct: ?DefId = null,
     iterable_iface: ?DefId = null,
     iterator_iface: ?DefId = null,
     to_string_iface: ?DefId = null,
@@ -120,6 +196,7 @@ const TypeDataContext = struct {
                 hasher.update(std.mem.asBytes(&n.args));
             },
             .cpointer => |c| hasher.update(std.mem.asBytes(&c)),
+            .raw_array => |r| hasher.update(std.mem.asBytes(&r)),
             .varray => |v| {
                 hasher.update(std.mem.asBytes(&v.elem));
                 hasher.update(std.mem.asBytes(&v.len));
@@ -165,6 +242,7 @@ const TypeDataContext = struct {
             .prim => |pa| pa == b.prim,
             .nominal => |na| DefId.eql(na.def, b.nominal.def) and na.args == b.nominal.args,
             .cpointer => |ca| ca == b.cpointer,
+            .raw_array => |ra| ra == b.raw_array,
             .varray => |va| va.elem == b.varray.elem and va.len == b.varray.len,
             .tuple => |ta| ta == b.tuple,
             .func => |fa| fa.params == b.func.params and fa.ret == b.func.ret and fa.is_cfunc == b.func.is_cfunc,
@@ -208,10 +286,11 @@ pub const TypeInterner = struct {
 
     known: KnownDefs = .{},
     target: TargetConfig = .{},
-    /// 内建基础类型、`VArray` 与 `CPointer` 的文档注释句柄表（`resetKeepingBuiltins` 予以保留）。
+    /// 内建基础类型、`VArray`、`CPointer` 与 `RawArray` 的文档注释句柄表（`resetKeepingBuiltins` 予以保留）。
     prim_docs: [@typeInfo(PrimKind).@"enum".field_names.len]?InternedId = @splat(null),
     varray_doc: ?InternedId = null,
     cpointer_doc: ?InternedId = null,
+    raw_array_doc: ?InternedId = null,
 
     /// 初始化类型驻留池并预填全部固定类型槽位。
     pub fn init(gpa: std.mem.Allocator, target: TargetConfig) std.mem.Allocator.Error!TypeInterner {
@@ -305,12 +384,18 @@ pub const TypeInterner = struct {
         self.cpointer_doc = doc;
     }
 
-    /// 查询内建类型（`prim`、`varray`、`cpointer`）对应的文档注释驻留句柄；非内建类型或未设置返回 `null`。
+    /// 设置内建 `RawArray` 类型的文档注释驻留句柄。
+    pub fn setRawArrayDoc(self: *TypeInterner, doc: ?InternedId) void {
+        self.raw_array_doc = doc;
+    }
+
+    /// 查询内建类型（`prim`、`varray`、`cpointer`、`raw_array`）对应的文档注释驻留句柄；非内建类型或未设置返回 `null`。
     pub fn builtinDocOf(self: *const TypeInterner, id: TypeId) ?InternedId {
         return switch (self.get(id)) {
             .prim => |k| self.getPrimDoc(k),
             .varray => self.varray_doc,
             .cpointer => self.cpointer_doc,
+            .raw_array => self.raw_array_doc,
             else => null,
         };
     }
@@ -371,6 +456,11 @@ pub const TypeInterner = struct {
         return self.intern(.{ .nominal = .{ .def = opt_def, .args = args } });
     }
 
+    /// 快捷构造内建原始数组 `RawArray<elem>` 类型。
+    pub fn internRawArray(self: *TypeInterner, elem: TypeId) std.mem.Allocator.Error!TypeId {
+        return self.intern(.{ .raw_array = elem });
+    }
+
     /// 快捷构造 `Array<elem>` 类型（未绑定 `known.array_struct` 时返回 `err_ty`）。
     pub fn internArray(self: *TypeInterner, elem: TypeId) std.mem.Allocator.Error!TypeId {
         const arr_def = self.known.array_struct orelse return err_ty;
@@ -418,6 +508,7 @@ pub const TypeInterner = struct {
                 return false;
             },
             .cpointer => |c| self.hasQuest(c),
+            .raw_array => |r| self.hasQuest(r),
             .varray => |v| self.hasQuest(v.elem),
             .tuple => |t| {
                 for (self.getList(t)) |e| {
@@ -447,6 +538,7 @@ pub const TypeInterner = struct {
                 return false;
             },
             .cpointer => |c| self.hasIdeal(c),
+            .raw_array => |r| self.hasIdeal(r),
             .varray => |v| self.hasIdeal(v.elem),
             .tuple => |t| {
                 for (self.getList(t)) |e| {
@@ -476,6 +568,7 @@ pub const TypeInterner = struct {
                 return false;
             },
             .cpointer => |c| self.hasErr(c),
+            .raw_array => |r| self.hasErr(r),
             .varray => |v| self.hasErr(v.elem),
             .tuple => |t| {
                 for (self.getList(t)) |e| {
@@ -508,6 +601,7 @@ pub const TypeInterner = struct {
                 break :blk try self.intern(.{ .nominal = .{ .def = n.def, .args = new_list } });
             },
             .cpointer => |c| try self.intern(.{ .cpointer = try self.replaceIdeal(c) }),
+            .raw_array => |r| try self.intern(.{ .raw_array = try self.replaceIdeal(r) }),
             .varray => |v| try self.intern(.{ .varray = .{ .elem = try self.replaceIdeal(v.elem), .len = v.len } }),
             .tuple => |t| blk: {
                 const old_elems = self.getList(t);
@@ -588,7 +682,16 @@ test "TypeInterner 预置槽位、去重、replaceIdeal 与内建文档表" {
     types.setPrimDoc(.int64, doc_id);
     try std.testing.expectEqual(doc_id, types.builtinDocOf(TypeInterner.int64_ty).?);
 
+    const raw_array_ty = try types.internRawArray(TypeInterner.uint64_ty);
+    const raw_array_doc = InternedId.fromIndex(43);
+    types.setRawArrayDoc(raw_array_doc);
+    try std.testing.expect(types.hasErr(try types.internRawArray(TypeInterner.err_ty)));
+    try std.testing.expectEqual(raw_array_ty, try types.internRawArray(TypeInterner.uint64_ty));
+    try std.testing.expectEqual(raw_array_doc, types.builtinDocOf(raw_array_ty).?);
+
     try types.resetKeepingBuiltins();
     try std.testing.expectEqual(@as(u32, 22), types.count());
     try std.testing.expectEqual(doc_id, types.builtinDocOf(TypeInterner.int64_ty).?);
+    const raw_after_reset = try types.internRawArray(TypeInterner.uint64_ty);
+    try std.testing.expectEqual(raw_array_doc, types.builtinDocOf(raw_after_reset).?);
 }

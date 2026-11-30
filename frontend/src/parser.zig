@@ -10,7 +10,8 @@
 //! 1. 只读前瞻：所有 `peek*` 方法只读取游标，不向事件流发射任何词法单元。
 //! 2. 完全的前导 Trivia 发射：所有空白（`whitespace`）、换行（`newline`）与注释均作为后续语法节点或
 //!    词法单元的前导 Trivia 发射在其内部开头，文件末尾残余 Trivia 归属 `source_file`；`///` 与 `/**...*/`
-//!    文档注释归属其修饰的声明对象，无注释对象时记录 `dangling_doc_comment` 错误。
+//!    文档注释归属其修饰的声明对象，语句块内的文档注释按普通块注释处理，其余无注释对象的位置记录
+//!    `dangling_doc_comment`。
 //! 3. 点分路径平铺：同链的 `a.b.c`、`a?.b.c`、`g().b.c` 始终平铺在单个 `path_expr` 或 `path_type` 内，
 //!    每段均由 `path_segment` 表示。
 
@@ -125,6 +126,8 @@ pub const Parser = struct {
     depth: u32 = 0,
     /// 当前语法上下文限制标志。
     restrictions: Restrictions = .{},
+    /// 是否处于语句块内部；此时文档注释按普通块注释处理，不产生 `dangling_doc_comment` 诊断。
+    in_stmt_block: bool = false,
 
     /// 创建语法解析器，此时尚未解析。
     ///
@@ -440,9 +443,18 @@ pub const Parser = struct {
         self.events.items[event_idx] = .{ .start_node = kind };
     }
 
-    /// 返回最后一个已完整发射节点的起始事件下标；事件流末尾不是完整节点时返回 `null`。
-    pub fn lastNodeStart(self: *const Parser) ?usize {
-        var idx = self.events.items.len;
+    /// 返回紧邻 `end_idx` 之前结束的完整节点的起始事件下标。
+    ///
+    /// `end_idx` 是节点结束之后的下一个事件位置；其前驱不是 `finish_node` 或
+    /// 事件流中不存在匹配的起始事件时返回 `null`。
+    pub fn nodeStartEndingAt(self: *const Parser, end_idx: usize) ?usize {
+        if (end_idx == 0) return null;
+        switch (self.events.items[end_idx - 1]) {
+            .finish_node => {},
+            else => return null,
+        }
+
+        var idx = end_idx;
         var depth: usize = 0;
         while (idx > 0) {
             idx -= 1;
@@ -457,6 +469,11 @@ pub const Parser = struct {
             }
         }
         return null;
+    }
+
+    /// 返回最后一个已完整发射节点的起始事件下标；事件流末尾不是完整节点时返回 `null`。
+    pub fn lastNodeStart(self: *const Parser) ?usize {
+        return self.nodeStartEndingAt(self.events.items.len);
     }
 
     /// 返回指定事件下标处的节点标签；该事件不是节点起始时返回 `null`。
@@ -573,11 +590,17 @@ pub const Parser = struct {
         while (self.cursor < self.tokens.len) {
             const tok = self.tokens[self.cursor];
             if (tok.tag == .comment) {
-                const kind = common.classifyComment(self.tokenText(tok));
+                const classified = common.classifyComment(self.tokenText(tok));
+                // 文档注释仅在允许归属声明对象时保留 `.doc_comment`；
+                // 语句块内与无归属位置按模块注释约定降为普通块注释叶子，诊断仍按原始分类判定。
+                const kind: SyntaxKind = if (!allow_doc_comment and classified == .doc_comment)
+                    .block_comment
+                else
+                    classified;
                 const range = self.safeRange(tok.span);
                 try self.emitLeaf(kind, range);
-                if (!allow_doc_comment) {
-                    if (kind == .doc_comment) {
+                if (!allow_doc_comment and !self.in_stmt_block) {
+                    if (classified == .doc_comment) {
                         if (dangling_doc_start == null) {
                             dangling_doc_start = range.start;
                         }
@@ -1374,6 +1397,54 @@ test "类、接口、结构体、枚举、扩展、属性、主构造器与析�
     try std.testing.expect(res.root.hasKind(.rshift));
 }
 
+test "struct 成员的 protected 修饰符与 set(_) 形参完整解析" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\struct Duration {
+        \\    protected let sec: Int64
+        \\    protected var ns: UInt32 = 0
+        \\    protected const init(sec!: Int64) {
+        \\        this.sec = sec
+        \\    }
+        \\    protected func seconds(): Int64 { sec }
+        \\    protected prop nanos: UInt32 {
+        \\        get() { ns }
+        \\    }
+        \\    @Frozen
+        \\    @OverflowWrapping
+        \\    protected unsafe func getUnchecked(index: Int64): Int64 { index }
+        \\}
+        \\struct Frozen {
+        \\    protected mut prop body: Int64 {
+        \\        get() { 0 }
+        \\        set(_) { throw ASTException("no body") }
+        \\    }
+        \\}
+        \\
+    ;
+    var res = try parseAndVerify(gpa, src);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.struct_decl));
+    try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.var_decl));
+    try std.testing.expectEqual(@as(usize, 1), res.root.countKind(.init_decl));
+    try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.func_decl));
+    try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.prop_decl));
+    try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.error_node));
+
+    // `set(_)` 的参数按一般形参解析：func_param 节点内为 wildcard，函数体完整
+    const setter = res.root.findFirst(.prop_setter).?;
+    try std.testing.expect(setter.hasKind(.func_param));
+    try std.testing.expect(setter.hasKind(.wildcard));
+    try std.testing.expectEqual(@as(usize, 1), setter.countKind(.block));
+    try std.testing.expect(setter.hasKind(.throw_expr));
+
+    // 接口成员仍不允许 protected
+    var iface = try parseAndVerify(gpa, "interface I {\n    protected func f(): Unit\n}\n");
+    defer iface.deinit(gpa);
+    try std.testing.expect(iface.errors.items.len >= 1);
+}
+
 test "类型系统、嵌套可空、嵌套泛型与 VArray 消歧" {
     const gpa = std.testing.allocator;
     const src =
@@ -1672,6 +1743,79 @@ test "宏调用、自定义注解、内置注解、参数宏、枚举构造器�
     try std.testing.expect(res.root.hasKind(.macro_input));
     try std.testing.expect(res.root.hasKind(.if_available_expr));
     try std.testing.expectEqual(@as(usize, 3), res.root.countKind(.enum_constructor));
+}
+
+test "内置注解表与内部类型写法全部进入 CST" {
+    const gpa = std.testing.allocator;
+
+    // 每个内置注解名都按 annotation 节点归属声明，不会退化为宏展开
+    for (common.annotation.names) |name| {
+        const src = try std.fmt.allocPrint(gpa, "@{s}[arg]\nfunc f(): Unit {{}}\n", .{name});
+        defer gpa.free(src);
+        var res = try parseAndVerify(gpa, src);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+        try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.macro_expand_decl));
+        const func = res.root.findFirst(.func_decl).?;
+        try std.testing.expectEqual(@as(usize, 1), func.countKind(.annotation));
+    }
+
+    // 内部类型与不安全上下文写法：RawArray/CPointer/CFunc/VArray/CString/CType/This/foreign/unsafe
+    const src =
+        \\@Intrinsic
+        \\func sizeOfType<T>(): UIntNative where T <: CType
+        \\
+        \\@FastNative
+        \\foreign func malloc(size: UIntNative): CPointer<Unit>
+        \\
+        \\@CallingConv[c]
+        \\@ForeignName["cj_named"]
+        \\foreign func named(size: UIntNative): CPointer<Unit>
+        \\
+        \\@C
+        \\struct ParseRes {
+        \\    let node: CPointer<UInt8> = CPointer<UInt8>()
+        \\}
+        \\
+        \\foreign {
+        \\    @C
+        \\    func cFn(p: CPointer<Int64>): CFunc<(Int64) -> Unit>
+        \\}
+        \\
+        \\@When[os == "Linux"]
+        \\@Frozen
+        \\public func platform(): Unit {}
+        \\
+        \\@OverflowWrapping
+        \\func ow(x: Int8): Int8 { x + x }
+        \\
+        \\@OverflowThrowing
+        \\func ot(x: Int8): Int8 { x + x }
+        \\
+        \\@OverflowSaturating
+        \\func osat(x: Int8): Int8 { x + x }
+        \\
+        \\func useInternals(
+        \\    arr: RawArray<Int64>,
+        \\    p: CPointer<Int64>,
+        \\    v: VArray<Int64, $2>,
+        \\    s: CString,
+        \\    t: CType,
+        \\    f: CFunc<(CString, Bool) -> Int8>,
+        \\): This {
+        \\    unsafe { return arr[0] }
+        \\}
+        \\
+    ;
+    var res = try parseAndVerify(gpa, src);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+    try std.testing.expect(res.root.hasKind(.varray_type));
+    try std.testing.expect(res.root.hasKind(.foreign_block));
+    try std.testing.expect(res.root.hasKind(.unsafe_expr));
+    try std.testing.expect(res.root.hasKind(.this_type));
+    try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.macro_expand_decl));
+    try std.testing.expectEqual(@as(usize, 3), res.root.countKind(.foreign_decl));
 }
 
 test "声明消歧：上下文关键字主构造器、const 消歧、块内上下文关键字与非法前置修饰符防自递归" {
@@ -2004,12 +2148,12 @@ test "禁止跨行连接的表达式、新行一元负号、带注解 lambda 与
         var res = try parseAndVerify(gpa, src);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
-        // 换行在可延长表达式时按最长匹配连接：`doSomething()` 与 `-1`、`return` 与 `42` 各成一条语句
-        try std.testing.expectEqual(@as(usize, 6), res.root.countKind(.expression_statement));
+        // 换行后 `-` 不续接表达式，`-1` 单独成一条一元表达式语句；`return` 与 `42` 仍按最长匹配连接
+        try std.testing.expectEqual(@as(usize, 7), res.root.countKind(.expression_statement));
         try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.call_expr));
         try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.subscript_expr));
-        try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.unary_expr));
-        try std.testing.expectEqual(@as(usize, 1), res.root.countKind(.binary_expr));
+        try std.testing.expectEqual(@as(usize, 1), res.root.countKind(.unary_expr));
+        try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.binary_expr));
         try std.testing.expectEqual(@as(usize, 1), res.root.countKind(.return_expr));
     }
 
@@ -2074,6 +2218,33 @@ test "禁止跨行连接的表达式、新行一元负号、带注解 lambda 与
         defer bad.deinit(gpa);
         try std.testing.expect(bad.errors.items.len >= 1);
     }
+}
+
+test "换行后的 `-` 与 `?` 不续接表达式" {
+    const gpa = std.testing.allocator;
+
+    // `if` 自身的块结束后，下一行 `-1` 是新的一元表达式语句而非减法
+    var if_case = try parseAndVerify(gpa, "func f() {\n    if (true) { 1 }\n    -1\n}\n");
+    defer if_case.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), if_case.errors.items.len);
+    // `if` 块内的 `1`、`if` 表达式语句与 `-1` 共计三条
+    try std.testing.expectEqual(@as(usize, 3), if_case.root.countKind(.expression_statement));
+    try std.testing.expectEqual(@as(usize, 0), if_case.root.countKind(.binary_expr));
+    try std.testing.expectEqual(@as(usize, 1), if_case.root.countKind(.unary_expr));
+
+    // `a` 与 `-1` 各成一条语句，不组成减法
+    var path_case = try parseAndVerify(gpa, "func f() {\n    a\n    -1\n}\n");
+    defer path_case.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), path_case.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 2), path_case.root.countKind(.expression_statement));
+    try std.testing.expectEqual(@as(usize, 0), path_case.root.countKind(.binary_expr));
+    try std.testing.expectEqual(@as(usize, 1), path_case.root.countKind(.unary_expr));
+
+    // `??` 也不跨行续接；`?? b` 不是合法语句起始，仅报告语句内部的表达式错误
+    var coalescing = try parseAndVerify(gpa, "func f() {\n    a\n    ?? b\n}\n");
+    defer coalescing.deinit(gpa);
+    try std.testing.expect(coalescing.errors.items.len >= 1);
+    try std.testing.expectEqual(@as(usize, 0), coalescing.root.countKind(.binary_expr));
 }
 
 test "LSP 编辑态错误恢复：点号补全、漏逗号、未闭合定界符与新行声明零误吞" {
@@ -2468,15 +2639,29 @@ test "文档注释：支持 /// 与 /** */、归属注释对象成员，无注�
         try std.testing.expect(ctor0.hasKind(.doc_comment));
     }
 
-    // 2. 无注释对象的悬空文档注释一律报告 dangling_doc_comment 且保持无损
+    // 2. 语句块内的文档注释按普通块注释处理：不报悬空诊断且保持无损
+    const block_cases = [_][]const u8{
+        "func f() {\n    let x = 1\n    /** 块尾文档注释 */\n}",
+        "func f() {\n    /// 表达式语句前的文档注释\n    1 + 2\n}",
+        "func f() {\n    let x = 1 + /** 运算符后的文档注释 */ 2\n}",
+        "func f(): Int64 {\n    let g = { => 1 }\n    let h = { =>\n        /** lambda 体内的文档注释 */\n        2\n    }\n    if (g() > h()) { 1 } else { 2 }\n}",
+        "func f(x: Int64) {\n    match (x) {\n        /** 分支前的文档注释 */\n        case 1 =>\n            /// 分支内的文档注释\n            0\n        case _ => 1\n    }\n}",
+    };
+    for (block_cases) |src| {
+        var res = try parseAndVerify(gpa, src);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+        // 语句块内的文档注释按普通块注释发射叶子，不再产生 `.doc_comment`
+        try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.doc_comment));
+        try std.testing.expect(res.root.hasKind(.block_comment));
+    }
+
+    // 3. 无注释对象的悬空文档注释一律报告 dangling_doc_comment 且保持无损
     const dangling_cases = [_][]const u8{
         "/// 文件尾孤立文档注释",
         "/** 文件尾块文档注释 */",
         "func f() {}\n/// 末尾悬空\n/// 第二行悬空\n",
         "class C {\n    func m() {}\n    /// 类体末尾悬空\n}",
-        "func f() {\n    let x = 1\n    /** 块尾悬空 */\n}",
-        "func f() {\n    /// 表达式语句前非法\n    1 + 2\n}",
-        "func f() {\n    let x = 1 + /** 运算符后非法 */ 2\n}",
         "func f(x: /** 类型前非法 */ Int64) {}",
         "/// 分号前悬空\n; func f() {}",
         "let s = \"${1 /** 插值尾悬空 */}\"",
@@ -2486,7 +2671,9 @@ test "文档注释：支持 /// 与 /** */、归属注释对象成员，无注�
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 1), res.errors.items.len);
         try std.testing.expectEqual(ParseErrorCode.dangling_doc_comment, res.errors.items[0].code);
-        try std.testing.expect(res.root.hasKind(.doc_comment));
+        // 无归属位置的文档注释降为普通块注释叶子，但悬空诊断与无损文本保留
+        try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.doc_comment));
+        try std.testing.expect(res.root.hasKind(.block_comment));
     }
 }
 
@@ -2703,12 +2890,108 @@ test "规范允许的 features 注解、条件尾随闭包与最长匹配换行"
     var newline = try parseAndVerify(gpa, "func f(): Int64 {\n    let x = 1\n    - 2\n    return\n    x\n}\n");
     defer newline.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), newline.errors.items.len);
-    try std.testing.expectEqual(@as(usize, 1), newline.root.countKind(.binary_expr));
+    try std.testing.expectEqual(@as(usize, 0), newline.root.countKind(.binary_expr));
     try std.testing.expectEqual(@as(usize, 1), newline.root.countKind(.return_expr));
-    try std.testing.expectEqual(@as(usize, 0), newline.root.countKind(.unary_expr));
+    try std.testing.expectEqual(@as(usize, 1), newline.root.countKind(.unary_expr));
 }
 
-test "赋值左值、同一行语句分隔符与仅限函数名的尾随闭包" {
+test "尾随闭包：调用、成员调用、可选链调用与 VArray 构造均可携带" {
+    const gpa = std.testing.allocator;
+
+    // 调用表达式携带尾随闭包时保留被调用者与原有实参
+    var call = try parseAndVerify(gpa, "func g(a: Int64, fn: (Int64) -> Int64): Int64 { fn(a) }\nfunc t() { g(1) { i => i } }\n");
+    defer call.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), call.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 1), call.root.countKind(.trailing_closure_expr));
+    const call_wrapped = call.root.findFirst(.trailing_closure_expr).?.nthChildNode(0).?;
+    try std.testing.expectEqual(SyntaxKind.call_expr, call_wrapped.kind);
+    try std.testing.expectEqual(@as(usize, 1), call_wrapped.countKind(.func_arg));
+    try std.testing.expectEqual(@as(usize, 1), call_wrapped.nthChildNode(0).?.countKind(.path_segment));
+
+    const src =
+        \\func f(fn: () -> Unit) {}
+        \\struct S {
+        \\    func sortBy(stable!: Bool, fn!: (Int64, Int64) -> Int64): Unit {}
+        \\}
+        \\func use(s: S, size: Int64) {
+        \\    f {}
+        \\    this.sortBy(stable: true) { lhs, rhs => lhs - rhs }
+        \\    Array<Int64>(size) { i => i }
+        \\    VArray<Int64, $2>(1, 2) { i => i }
+        \\    s?.sortBy(stable: true) { lhs, rhs => lhs }
+        \\}
+        \\
+    ;
+    var res = try parseAndVerify(gpa, src);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 5), res.root.countKind(.trailing_closure_expr));
+
+    // 非法 base 仍按尾随闭包解析，但在 base 表达式区间发射 trailing_closure_only_follow_name
+    const rejected = [_][]const u8{
+        "func f(): Unit {}\nfunc t() { f()() {} }\n",
+        "func f(): Unit {}\nfunc t() { (f) {} }\n",
+        "func f(): Unit {}\nfunc t() { let a = [f]\n    a[0] {} }\n",
+        "func t() { 1 {} }\n",
+    };
+    for (rejected) |bad_src| {
+        var bad = try parseAndVerify(gpa, bad_src);
+        defer bad.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), bad.errors.items.len);
+        try std.testing.expectEqual(ParseErrorCode.trailing_closure_only_follow_name, bad.errors.items[0].code);
+        try std.testing.expectEqual(@as(usize, 1), bad.root.countKind(.trailing_closure_expr));
+    }
+
+    // 诊断定位在 base 表达式区间而非尾随闭包左花括号
+    {
+        const src_one = "func t() { 1 {} }\n";
+        var bad = try parseAndVerify(gpa, src_one);
+        defer bad.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), bad.errors.items.len);
+        const base_start: u32 = @intCast(std.mem.indexOf(u8, src_one, "1 {}").?);
+        try std.testing.expectEqual(base_start, bad.errors.items[0].range.start);
+        try std.testing.expectEqual(base_start + 1, bad.errors.items[0].range.end);
+    }
+    {
+        const src_paren = "func f(): Unit {}\nfunc t() { (f) {} }\n";
+        var bad = try parseAndVerify(gpa, src_paren);
+        defer bad.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), bad.errors.items.len);
+        const base_start: u32 = @intCast(std.mem.indexOf(u8, src_paren, "(f) {}").?);
+        try std.testing.expectEqual(base_start, bad.errors.items[0].range.start);
+        try std.testing.expectEqual(base_start + 3, bad.errors.items[0].range.end);
+    }
+
+    // 数组字面量与宏展开表达式在编译器白名单内，可携带尾随闭包且不报错
+    const extended_bases = [_][]const u8{
+        "func t() { [f] {} }\n",
+        "func t() { @M(1) {} }\n",
+    };
+    for (extended_bases) |good_src| {
+        var good = try parseAndVerify(gpa, good_src);
+        defer good.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), good.errors.items.len);
+        try std.testing.expectEqual(@as(usize, 1), good.root.countKind(.trailing_closure_expr));
+    }
+
+    // `if`/`while`/`match`/`unsafe`/`synchronized`/`try`/`spawn` 自身的块不当作尾随闭包
+    const own_blocks =
+        \\func a() { if (true) { 1 } }
+        \\func b() { while (false) { break } }
+        \\func c(x: Int64) { match (x) { case _ => 0 } }
+        \\func d() { unsafe { () } }
+        \\func e(m: Int64) { synchronized (m) { () } }
+        \\func f() { try { () } finally { () } }
+        \\func g() { spawn { => () } }
+        \\
+    ;
+    var own = try parseAndVerify(gpa, own_blocks);
+    defer own.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), own.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 0), own.root.countKind(.trailing_closure_expr));
+}
+
+test "赋值左值、同一行语句分隔符与非名称被调用者的尾随闭包" {
     const gpa = std.testing.allocator;
 
     var bad = try parseAndVerify(gpa,

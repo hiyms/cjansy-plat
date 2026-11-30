@@ -20,6 +20,9 @@
   - `scope.zig`：九级词法作用域树、`VisibleExtendIndex` 与 `FileResolveData`
   - `package.zig`：`buildPackageState`（包级声明汇聚、重导出、循环拦截与声明头构建）
   - `file.zig`：`resolveFile`（作用域树、显式类型消解与有序早绑定段级定位表）
+- `analysis/src/platform/`
+  - `WhenConfig.zig`：`@When` 条件配置（内置键取值集合、`cjc_version` 版本解析、自定义键可能取值与逐文件覆盖）
+  - `When.zig`：`@When` 求值（声明、导入、语句与形参过滤，条件诊断与配置校验）
 - `analysis/src/typeck/`
   - `literal.zig`：数值字面量范围校验与具体类型优先级比较
   - `subtype.zig`：`isSubtype`、`isTypeEqual`、`Option` 自动装箱、`promote` 与 `downgrade`
@@ -41,6 +44,20 @@
 2. `PackageState` 内部所有声明头、导出表与文档注释句柄分配于 `PackageState.arena`，包结构发生变更或调用 `gcTypes()` 时整包销毁并递增 `DefId.pkg_gen`。
 3. `FileQueryState` 持有三个独立单文件内存池：`ast_hir_arena`、`sema_arena`、`view_arena`。`Database.updateFile` 在源码实际变更时重置单文件内存池，消费端不得跨 `updateFile` 持有借用视图。
 4. 显式传入 `alloc` 的聚合查询（`references`、`completionsAt`、`allDiagnostics`、`ScopeView.collectVisibleSymbols`）返回的外层切片由调用者使用传入的 `alloc` 释放，元素内部文本与诊断消息借用自对应阶段内存池。
+
+## 条件编译配置
+
+`DatabaseConfig.when`（`analysis.platform.Config`）控制 `@When` 求值：
+
+- `default`：全局默认取值；`os`/`arch`/`backend`/`env` 未设置时沿用 `DatabaseConfig.target`，`cjc_version` 未设置时使用 `0.0.1`，`debug`/`test` 未设置时为 `false`。
+- `files`：按文件规范化绝对路径覆盖默认取值；未在文件配置中出现的键继续沿用默认取值。
+- `custom`：自定义条件键，每项包含 `name`、可选 `possible_values` 与实际 `value`。
+
+配置中的路径、键名与取值切片借用自调用方，须在 `Database` 生命周期内保持有效。
+
+内置键配置取值不在支持集合内、`cjc_version` 不是 `x.y.z`、自定义键名不是合法标识符或与内置键同名时，文件解析阶段产生 error 诊断；条件中使用的自定义键取值不在 `possible_values` 内时产生 warn 诊断。
+
+`@When` 可修饰顶层声明、容器成员、枚举构造器、`import`、块内局部声明与函数/构造器形参；条件无法求值时被修饰内容按非活跃处理。
 
 ## 位置转换
 

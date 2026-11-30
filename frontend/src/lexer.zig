@@ -695,9 +695,8 @@ pub const Lexer = struct {
             if (c == '\\') {
                 if (!self.scanEscapeSeq(is_byte)) valid = false;
             } else if (is_byte) {
-                // `SingleCharByte` 仅接受非双引号 ASCII 字节
+                // `SingleCharByte` 接受任意单字节 ASCII 字符
                 if (c < 0x80) {
-                    if (c == '"') valid = false;
                     self.index += 1;
                 } else {
                     valid = false;
@@ -1914,12 +1913,14 @@ test "Rune 字面量与 Byte 字面量" {
         "b'\\\"'",
         "b'\\u{a}'",
         "b'\\u{ff}'",
+        "b'\"'",
+        "b'\\''",
     };
     for (byte_cases) |src| {
         try expectSingleToken(src, .rune_byte_literal);
     }
 
-    const illegal_bytes = [_][]const u8{ "b''", "b'ab'", "b'中'", "b'\"'", "b'\\$'", "b'\\u{100}'" };
+    const illegal_bytes = [_][]const u8{ "b''", "b'ab'", "b'中'", "b'\\$'", "b'\\u{100}'" };
     for (illegal_bytes) |src| {
         try expectSingleToken(src, .illegal);
     }

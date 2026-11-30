@@ -11,12 +11,14 @@ const str_interner = @import("../interner/StringInterner.zig");
 const type_interner = @import("../interner/TypeInterner.zig");
 const file_state_mod = @import("../db/FileState.zig");
 const db_mod = @import("../db/Database.zig");
+const pkg_state_mod = @import("../db/PackageState.zig");
 const subtype_mod = @import("../typeck/subtype.zig");
 
 const AccessContext = ids.AccessContext;
 const AccessDomain = ids.AccessDomain;
 const Database = db_mod.Database;
 const DefId = ids.DefId;
+const ExtendEntry = pkg_state_mod.ExtendEntry;
 const PackageId = ids.PackageId;
 const PackageInterner = str_interner.PackageInterner;
 const PackageRelation = str_interner.PackageRelation;
@@ -107,6 +109,13 @@ pub fn checkAccess(
     }
 }
 
+/// 判定扩展是否已导出：显式导出，或 `std.core` 对包外可见类型的直接扩展在隐式导入下默认导出。
+///
+/// 指针内存约定：`db` 与 `ext` 仅作只读借用，不转移所有权。
+pub fn isExtendExported(db: *const Database, ext: ExtendEntry) bool {
+    return ext.is_exported or (ext.is_direct and db.types.known.std_core_pkg == ext.def.pkg);
+}
+
 /// 判定某 `extend` 块及其成员 `member_def` 对 `file_id` 是否可见：
 /// - 同包扩展总是可见；
 /// - `std.core` 对包外可见类型的直接扩展在隐式导入下可见；
@@ -124,21 +133,14 @@ pub fn isExtendMemberAccessible(
     const member_entry = try db.getDef(member_def);
     if (member_entry.declared_vis == .private) return false;
 
-    const ext_entry = blk: {
-        for (ext_pkg.extends) |*e| {
-            if (DefId.eql(e.def, extend_def)) break :blk e;
-        }
-        return false;
-    };
+    const ext_entry = ext_pkg.findExtend(extend_def) orelse return false;
 
     // 1. 扩展本身与成员导出级别检查
     const rel = db.pkg_interner.relation(file_pkg, extend_def.pkg);
-    if (!ext_entry.is_exported) {
-        // std.core 对包外可见类型的直接扩展默认导出
-        if (db.types.known.std_core_pkg != extend_def.pkg or !ext_entry.is_direct) return false;
-    }
+    if (!isExtendExported(db, ext_entry.*)) return false;
     if (!isVisibleInRelation(ext_entry.export_vis, rel)) return false;
-    if (!isVisibleInRelation(member_entry.declared_vis, rel)) return false;
+    // 成员对外可见性还受被扩展目标类型封顶后的有效可见性约束
+    if (!isVisibleInRelation(member_entry.effective_vis, rel)) return false;
 
     // 2. 校验被扩展类型与泛型约束上界对当前文件可见
     const resolve_data = try db.resolve(file_id);
@@ -179,7 +181,14 @@ pub fn checkVisibilityExposure(
 ) PlatformError!?DefId {
     const decl = try db.getDef(decl_def);
     if (decl.effective_vis == .private or decl.kind == .extend_) return null;
-    return checkTyExposureRecursive(db, decl.effective_vis, referenced_ty);
+    // `cangjie_compiler` 不对 extend 成员执行签名暴露检查，其可见性已由扩展块整体导出级别约束。
+    if (decl.owner) |owner_def| {
+        const owner = try db.getDef(owner_def);
+        if (owner.kind == .extend_) return null;
+    }
+    const src_vis = decl.effective_vis;
+    if (src_vis == .private) return null;
+    return checkTyExposureRecursive(db, src_vis, referenced_ty);
 }
 
 /// 递归检查语义类型子树中是否引用了可见性低于 `src_vis` 的名义类型。
@@ -195,6 +204,7 @@ fn checkTyExposureRecursive(
             break :blk if (!src_vis.isNoMoreOpenThan(target.effective_vis)) def_id else null;
         },
         .cpointer => |inner| checkTyExposureRecursive(db, src_vis, inner),
+        .raw_array => |inner| checkTyExposureRecursive(db, src_vis, inner),
         .varray => |v| checkTyExposureRecursive(db, src_vis, v.elem),
         .tuple => |list_id| blk: {
             for (db.types.getList(list_id)) |elem| {

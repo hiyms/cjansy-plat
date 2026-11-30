@@ -64,6 +64,7 @@ pub const SolverTyData = union(enum) {
     err: void,
     nominal: struct { def: DefId, args: []const SolverTyId },
     cpointer: SolverTyId,
+    raw_array: SolverTyId,
     varray: struct { elem: SolverTyId, len: u64 },
     tuple: []const SolverTyId,
     func: struct { params: []const SolverTyId, ret: SolverTyId, is_cfunc: bool = false },
@@ -198,8 +199,15 @@ pub const LocalSolver = struct {
         self: *LocalSolver,
         ty: TypeId,
         u2i: *const std.AutoHashMapUnmanaged(TypeParamRef, TyVarId),
-    ) std.mem.Allocator.Error!SolverTyId {
+    ) PlatformError!SolverTyId {
         const a = self.arena.allocator();
+        // `This` 型按所属声明及其类型形参展开为名义类型：`TreeMapEntryView(this, entry)` 的 `this` 需绑定被调用
+        // 构造器的 `K`/`V`；展开后无待解变量时仍保留原 `ClassThisTy`，以免影响其不变性判定。
+        if (self.db.types.get(ty) == .class_this) {
+            const as_nom = try subtype_mod.classThisAsNominal(self.db, self.db.types.get(ty).class_this);
+            const lifted = try self.liftFromTypeId(as_nom, u2i);
+            return if (!self.containsTyVar(lifted)) self.addSolverTy(.{ .concrete = ty }) else lifted;
+        }
         return switch (self.db.types.get(ty)) {
             .err => self.addSolverTy(.{ .err = {} }),
             .quest => self.addSolverTy(.{ .quest = {} }),
@@ -227,6 +235,13 @@ pub const LocalSolver = struct {
                     try self.addSolverTy(.{ .concrete = ty })
                 else
                     try self.addSolverTy(.{ .cpointer = inner });
+            },
+            .raw_array => |r| blk: {
+                const inner = try self.liftFromTypeId(r, u2i);
+                break :blk if (!self.containsTyVar(inner))
+                    try self.addSolverTy(.{ .concrete = ty })
+                else
+                    try self.addSolverTy(.{ .raw_array = inner });
             },
             .varray => |v| blk: {
                 const inner = try self.liftFromTypeId(v.elem, u2i);
@@ -277,6 +292,7 @@ pub const LocalSolver = struct {
                 return false;
             },
             .cpointer => |c| self.containsTyVar(c),
+            .raw_array => |r| self.containsTyVar(r),
             .varray => |v| self.containsTyVar(v.elem),
             .tuple => |elems| {
                 for (elems) |e| if (self.containsTyVar(e)) return true;
@@ -292,34 +308,55 @@ pub const LocalSolver = struct {
 
     /// 将 `SolverTyId` 按 `pack.inst` 展开并降回规范化 `TypeId`（若仍有未解 `TyVarId` 返回 `TypeInterner.err_ty`）。
     pub fn lowerToTypeId(self: *LocalSolver, st: SolverTyId, pack: *const SubstPack) std.mem.Allocator.Error!TypeId {
+        return self.lowerToTypeIdImpl(st, pack, false);
+    }
+
+    /// 将 `SolverTyId` 按 `pack.inst` 展开并降回规范化 `TypeId`，尚未求解的占位符以 `QuestTy` 表示
+    /// （供按部分具体化的形参类型重检上下文相关实参）。
+    pub fn lowerToTypeIdWithQuest(self: *LocalSolver, st: SolverTyId, pack: *const SubstPack) std.mem.Allocator.Error!TypeId {
+        return self.lowerToTypeIdImpl(st, pack, true);
+    }
+
+    /// `lowerToTypeId` 与 `lowerToTypeIdWithQuest` 的公共实现；`unsolved_as_quest` 决定未解占位符降回 `quest` 还是 `err`。
+    fn lowerToTypeIdImpl(
+        self: *LocalSolver,
+        st: SolverTyId,
+        pack: *const SubstPack,
+        unsolved_as_quest: bool,
+    ) std.mem.Allocator.Error!TypeId {
+        const unsolved: TypeId = if (unsolved_as_quest) TypeInterner.quest_ty else TypeInterner.err_ty;
         return switch (self.getSolverTy(st)) {
             .concrete => |t| t,
             .quest => TypeInterner.quest_ty,
             .err => TypeInterner.err_ty,
             .ty_var => |tv| if (pack.inst.get(tv)) |sols|
-                if (sols.len > 0) try self.lowerToTypeId(sols[0], pack) else TypeInterner.err_ty
+                if (sols.len > 0) try self.lowerToTypeIdImpl(sols[0], pack, unsolved_as_quest) else unsolved
             else
-                TypeInterner.err_ty,
+                unsolved,
             .nominal => |n| blk: {
                 const args = try self.gpa.alloc(TypeId, n.args.len);
                 defer self.gpa.free(args);
-                for (n.args, 0..) |a, i| args[i] = try self.lowerToTypeId(a, pack);
+                for (n.args, 0..) |a, i| args[i] = try self.lowerToTypeIdImpl(a, pack, unsolved_as_quest);
                 const list = try self.db.types.internList(args);
                 break :blk try self.db.types.intern(.{ .nominal = .{ .def = n.def, .args = list } });
             },
-            .cpointer => |c| try self.db.types.intern(.{ .cpointer = try self.lowerToTypeId(c, pack) }),
-            .varray => |v| try self.db.types.intern(.{ .varray = .{ .elem = try self.lowerToTypeId(v.elem, pack), .len = v.len } }),
+            .cpointer => |c| try self.db.types.intern(.{ .cpointer = try self.lowerToTypeIdImpl(c, pack, unsolved_as_quest) }),
+            .raw_array => |r| try self.db.types.internRawArray(try self.lowerToTypeIdImpl(r, pack, unsolved_as_quest)),
+            .varray => |v| try self.db.types.intern(.{ .varray = .{
+                .elem = try self.lowerToTypeIdImpl(v.elem, pack, unsolved_as_quest),
+                .len = v.len,
+            } }),
             .tuple => |elems| blk: {
                 const buf = try self.gpa.alloc(TypeId, elems.len);
                 defer self.gpa.free(buf);
-                for (elems, 0..) |e, i| buf[i] = try self.lowerToTypeId(e, pack);
+                for (elems, 0..) |e, i| buf[i] = try self.lowerToTypeIdImpl(e, pack, unsolved_as_quest);
                 break :blk try self.db.types.intern(.{ .tuple = try self.db.types.internList(buf) });
             },
             .func => |f| blk: {
                 const buf = try self.gpa.alloc(TypeId, f.params.len);
                 defer self.gpa.free(buf);
-                for (f.params, 0..) |p, i| buf[i] = try self.lowerToTypeId(p, pack);
-                const ret = try self.lowerToTypeId(f.ret, pack);
+                for (f.params, 0..) |p, i| buf[i] = try self.lowerToTypeIdImpl(p, pack, unsolved_as_quest);
+                const ret = try self.lowerToTypeIdImpl(f.ret, pack, unsolved_as_quest);
                 break :blk try self.db.types.intern(.{ .func = .{
                     .params = try self.db.types.internList(buf),
                     .ret = ret,
@@ -356,13 +393,11 @@ pub const LocalSolver = struct {
     /// 并连同可选返回上界 `expected_ret` 依次在所有活跃 `ConstraintBranch` 上执行 `unify`。
     pub fn unifyCallArgs(
         self: *LocalSolver,
-        pack: *SubstPack,
         arg_tys: []const SolverTyId,
         param_tys: []const SolverTyId,
         func_ret_ty: SolverTyId,
         expected_ret: ?SolverTyId,
     ) PlatformError!bool {
-        _ = pack;
         try self.ensureInitialBranch();
         const count = @min(arg_tys.len, param_tys.len);
         const order = try self.gpa.alloc(usize, count);
@@ -498,6 +533,43 @@ pub const LocalSolver = struct {
             return true;
         }
 
+        // 左侧为含变量的 nominal、右侧为 concrete 名义类型：同名声明的实参双向不变统一
+        if (s_data == .nominal and t_data == .concrete) {
+            // 期望返回类型为 `?T` 时，`T` 位置上的待解名义类型按 payload 统一，支持
+            // `HashMap<K, V>` 返回值直接赋给 `?HashMap<String, String>`。
+            if (self.db.types.known.option_enum) |opt_def| {
+                if (self.db.types.get(t_data.concrete) == .nominal) {
+                    const tn = self.db.types.get(t_data.concrete).nominal;
+                    if (DefId.eql(tn.def, opt_def)) {
+                        const targs = self.db.types.getList(tn.args);
+                        if (targs.len == 1 and self.db.types.get(targs[0]) == .nominal) {
+                            const inner = self.db.types.get(targs[0]).nominal;
+                            if (DefId.eql(inner.def, s_data.nominal.def)) {
+                                const iargs = self.db.types.getList(inner.args);
+                                if (iargs.len != s_data.nominal.args.len) return false;
+                                for (s_data.nominal.args, iargs) |sa, ia| {
+                                    const s_ia = try self.addSolverTy(.{ .concrete = ia });
+                                    if (!try self.unifyInBranch(br_idx, sa, s_ia, depth + 1)) return false;
+                                    if (!try self.unifyInBranch(br_idx, s_ia, sa, depth + 1)) return false;
+                                }
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            const t_nom = self.db.types.get(t_data.concrete);
+            if (t_nom != .nominal or !DefId.eql(t_nom.nominal.def, s_data.nominal.def)) return false;
+            const t_args = self.db.types.getList(t_nom.nominal.args);
+            if (t_args.len != s_data.nominal.args.len) return false;
+            for (s_data.nominal.args, t_args) |sa, ta| {
+                const s_ta = try self.addSolverTy(.{ .concrete = ta });
+                if (!try self.unifyInBranch(br_idx, sa, s_ta, depth + 1)) return false;
+                if (!try self.unifyInBranch(br_idx, s_ta, sa, depth + 1)) return false;
+            }
+            return true;
+        }
+
         // 两侧均为 nominal：同名按实参不变双向统一
         if (s_data == .nominal and t_data == .nominal) {
             if (!DefId.eql(s_data.nominal.def, t_data.nominal.def)) return false;
@@ -521,6 +593,10 @@ pub const LocalSolver = struct {
             }
             const s_ret = try self.extractFuncRet(sub);
             const t_ret = try self.extractFuncRet(sup);
+            // 目标函数类型的返回位置为未知占位符 `quest` 时不参与约束收集：
+            // 对应管道右操作数调用仅由外层提供形参结构、结果类型尚未确定的情形。
+            const t_ret_data = self.getSolverTy(t_ret);
+            if ((t_ret_data == .quest) or (t_ret_data == .concrete and t_ret_data.concrete == TypeInterner.quest_ty)) return true;
             return self.unifyInBranch(br_idx, s_ret, t_ret, depth + 1);
         }
 
@@ -549,6 +625,24 @@ pub const LocalSolver = struct {
             const t_elem = switch (t_data) {
                 .cpointer => |e| e,
                 .concrete => |t| try self.addSolverTy(.{ .concrete = self.db.types.get(t).cpointer }),
+                else => unreachable,
+            };
+            if (!try self.unifyInBranch(br_idx, s_elem, t_elem, depth + 1)) return false;
+            return self.unifyInBranch(br_idx, t_elem, s_elem, depth + 1);
+        }
+
+        // 两侧为 RawArray<T>：元素类型双向不变统一
+        if ((s_data == .raw_array or (s_data == .concrete and self.db.types.get(s_data.concrete) == .raw_array)) and
+            (t_data == .raw_array or (t_data == .concrete and self.db.types.get(t_data.concrete) == .raw_array)))
+        {
+            const s_elem = switch (s_data) {
+                .raw_array => |e| e,
+                .concrete => |t| try self.addSolverTy(.{ .concrete = self.db.types.get(t).raw_array }),
+                else => unreachable,
+            };
+            const t_elem = switch (t_data) {
+                .raw_array => |e| e,
+                .concrete => |t| try self.addSolverTy(.{ .concrete = self.db.types.get(t).raw_array }),
                 else => unreachable,
             };
             if (!try self.unifyInBranch(br_idx, s_elem, t_elem, depth + 1)) return false;
@@ -639,78 +733,120 @@ pub const LocalSolver = struct {
             }
         }
         const br_idx = best_branch orelse return .conflict;
-        const br = &self.branches.items[br_idx];
 
-        var all_solved = true;
-        var iter = pack.u2i.valueIterator();
-        while (iter.next()) |tv_ptr| {
-            const tv = tv_ptr.*;
-            if (pack.inst.contains(tv)) continue;
-            const b = br.bounds.get(tv) orelse {
-                all_solved = false;
-                continue;
-            };
-
-            if (b.eq) |eq_ty| {
-                const concrete = try self.lowerToTypeId(eq_ty, pack);
-                if (concrete != TypeInterner.err_ty) {
-                    const final_ty = try self.db.types.replaceIdeal(concrete);
-                    const sol = try self.addSolverTy(.{ .concrete = final_ty });
-                    try pack.inst.put(self.gpa, tv, try a.dupe(SolverTyId, &.{sol}));
+        // 约束传播与求解交替进行：已解类型变量代回其 `where` 上界后可能为嵌套类型形参
+        // （如 `flatten<T, R>(it: Iterable<T>) where T <: Iterable<R>` 中 T 解出后反推 R）新增下界。
+        var round: usize = 0;
+        const max_rounds = pack.u2i.count() + 8;
+        while (true) : (round += 1) {
+            const br = &self.branches.items[br_idx];
+            var all_solved = true;
+            var iter = pack.u2i.valueIterator();
+            while (iter.next()) |tv_ptr| {
+                const tv = tv_ptr.*;
+                if (pack.inst.contains(tv)) continue;
+                const b = br.bounds.get(tv) orelse {
+                    all_solved = false;
                     continue;
-                }
-            }
+                };
 
-            // 收集具体下界并计算 Join
-            var concrete_lbs: std.ArrayListUnmanaged(TypeId) = .empty;
-            defer concrete_lbs.deinit(self.gpa);
-            for (b.lbs.items) |lb| {
-                if (!self.containsTyVar(lb)) {
+                if (b.eq) |eq_ty| {
+                    const concrete = try self.lowerToTypeId(eq_ty, pack);
+                    if (concrete != TypeInterner.err_ty) {
+                        const final_ty = try self.db.types.replaceIdeal(concrete);
+                        const sol = try self.addSolverTy(.{ .concrete = final_ty });
+                        try pack.inst.put(self.gpa, tv, try a.dupe(SolverTyId, &.{sol}));
+                        continue;
+                    }
+                }
+
+                // 收集具体下界并计算 Join（嵌套变量已解时经 lowerToTypeId 代回具体类型）
+                var concrete_lbs: std.ArrayListUnmanaged(TypeId) = .empty;
+                defer concrete_lbs.deinit(self.gpa);
+                for (b.lbs.items) |lb| {
                     const c = try self.lowerToTypeId(lb, pack);
                     if (c != TypeInterner.err_ty and c != TypeInterner.quest_ty) {
                         try concrete_lbs.append(self.gpa, c);
                     }
                 }
-            }
 
-            var chosen: ?TypeId = null;
-            if (concrete_lbs.items.len > 0) {
-                switch (try join_meet_mod.computeJoin(self.db, self.file, concrete_lbs.items)) {
-                    .ok => |j| chosen = try self.db.types.replaceIdeal(j),
-                    else => {},
+                var chosen: ?TypeId = null;
+                if (concrete_lbs.items.len > 0) {
+                    switch (try join_meet_mod.computeJoin(self.db, self.file, concrete_lbs.items)) {
+                        .ok => |j| chosen = try self.db.types.replaceIdeal(j),
+                        else => {},
+                    }
                 }
-            }
 
-            // 无有效下界时尝试从具体上界计算 Meet
-            if (chosen == null) {
-                var concrete_ubs: std.ArrayListUnmanaged(TypeId) = .empty;
-                defer concrete_ubs.deinit(self.gpa);
-                for (b.ubs.items) |ub| {
-                    if (!self.containsTyVar(ub)) {
+                // 无有效下界时尝试从具体上界计算 Meet
+                if (chosen == null) {
+                    var concrete_ubs: std.ArrayListUnmanaged(TypeId) = .empty;
+                    defer concrete_ubs.deinit(self.gpa);
+                    for (b.ubs.items) |ub| {
                         const c = try self.lowerToTypeId(ub, pack);
                         if (c != TypeInterner.err_ty and c != TypeInterner.quest_ty) {
                             try concrete_ubs.append(self.gpa, c);
                         }
                     }
-                }
-                if (concrete_ubs.items.len > 0) {
-                    switch (try join_meet_mod.computeMeet(self.db, self.file, concrete_ubs.items)) {
-                        .ok => |m| chosen = try self.db.types.replaceIdeal(m),
-                        else => {},
+                    if (concrete_ubs.items.len > 0) {
+                        switch (try join_meet_mod.computeMeet(self.db, self.file, concrete_ubs.items)) {
+                            .ok => |m| chosen = try self.db.types.replaceIdeal(m),
+                            else => {},
+                        }
                     }
                 }
+
+                if (chosen) |c_ty| {
+                    const sol = try self.addSolverTy(.{ .concrete = c_ty });
+                    try pack.inst.put(self.gpa, tv, try a.dupe(SolverTyId, &.{sol}));
+                } else {
+                    all_solved = false;
+                }
             }
 
-            if (chosen) |c_ty| {
-                const sol = try self.addSolverTy(.{ .concrete = c_ty });
-                try pack.inst.put(self.gpa, tv, try a.dupe(SolverTyId, &.{sol}));
-            } else {
-                all_solved = false;
+            if (all_solved) return .solved;
+            if (round >= max_rounds) break;
+            if (!try self.propagateSolvedUpperBounds(pack)) break;
+        }
+        return if (allow_partial) .partial else .conflict;
+    }
+
+    /// 将已解类型变量代回其仍含未解变量的上界约束（`where` 子句），为被约束的嵌套类型形参补充下界。
+    /// 返回本轮是否新增了约束；无新增时调用方可终止迭代。
+    fn propagateSolvedUpperBounds(self: *LocalSolver, pack: *const SubstPack) PlatformError!bool {
+        const a = self.arena.allocator();
+        const before = self.countBounds();
+        var it = pack.u2i.valueIterator();
+        while (it.next()) |tv_ptr| {
+            const tv = tv_ptr.*;
+            const sols = pack.inst.get(tv) orelse continue;
+            if (sols.len == 0) continue;
+            const sol_ty = try self.lowerToTypeId(sols[0], pack);
+            if (sol_ty == TypeInterner.err_ty or sol_ty == TypeInterner.quest_ty) continue;
+            const sol_st = try self.addSolverTy(.{ .concrete = sol_ty });
+            for (self.branches.items, 0..) |*br, bi| {
+                if (br.failed) continue;
+                const b = br.bounds.get(tv) orelse continue;
+                const ubs = try a.dupe(SolverTyId, b.ubs.items);
+                for (ubs) |ub| {
+                    const lowered = try self.lowerToTypeId(ub, pack);
+                    if (lowered != TypeInterner.err_ty and lowered != TypeInterner.quest_ty and
+                        !self.db.types.hasErr(lowered) and !self.db.types.hasQuest(lowered)) continue;
+                    _ = try self.unifyInBranch(bi, sol_st, ub, 0);
+                }
             }
         }
+        return self.countBounds() != before;
+    }
 
-        if (all_solved) return .solved;
-        return if (allow_partial) .partial else .conflict;
+    /// 统计所有活跃分支的约束集合大小，用于判定约束传播是否取得进展。
+    fn countBounds(self: *const LocalSolver) usize {
+        var total: usize = 0;
+        for (self.branches.items) |br| {
+            var it = br.bounds.valueIterator();
+            while (it.next()) |b| total += b.lbs.items.len + b.ubs.items.len;
+        }
+        return total;
     }
 
     /// 使用最终具体化映射校验泛型声明、宿主名义类型及宿主 `extend` 的全部 `where` 约束（`allow_option_box = false`）。
@@ -791,6 +927,7 @@ pub const LocalSolver = struct {
                 break :blk try self.addSolverTy(.{ .nominal = .{ .def = n.def, .args = args } });
             },
             .cpointer => |elem| try self.addSolverTy(.{ .cpointer = try self.substituteSolved(elem, pack) }),
+            .raw_array => |elem| try self.addSolverTy(.{ .raw_array = try self.substituteSolved(elem, pack) }),
             .varray => |v| try self.addSolverTy(.{ .varray = .{
                 .elem = try self.substituteSolved(v.elem, pack),
                 .len = v.len,

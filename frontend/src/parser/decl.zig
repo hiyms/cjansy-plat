@@ -955,8 +955,6 @@ fn modifierAllowedInDecl(kind: SyntaxKind, scope: DeclScope, tag: TokenTag) bool
             else => {},
         }
     }
-    // struct 成员函数与属性同样不允许 protected
-    if ((kind == .func_decl or kind == .prop_decl) and scope == .struct_body and tag == .kw_protected) return false;
     // foreign 块内的函数不能使用其它函数修饰符
     if (kind == .func_decl and scope == .foreign_block) return false;
     const is_access = switch (tag) {
@@ -1006,7 +1004,7 @@ fn varModifierAllowed(tag: TokenTag, scope: DeclScope) bool {
             else => false,
         },
         .struct_body => switch (tag) {
-            .kw_public, .kw_private, .kw_internal, .kw_static => true,
+            .kw_public, .kw_private, .kw_protected, .kw_internal, .kw_static => true,
             else => false,
         },
         .foreign_block, .interface_body, .enum_body, .extend_body, .local_block => false,
@@ -1588,13 +1586,13 @@ fn parsePropGetter(p: *Parser) std.mem.Allocator.Error!void {
     try p.finishNode();
 }
 
-/// 解析属性修改器 `set(value) { ... }`。
+/// 解析属性修改器 `set(value) { ... }`；参数按普通函数形参解析，使 `_` 合法。
 fn parsePropSetter(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.prop_setter);
     try p.emitLeadingTrivia(true);
     try p.bumpAs(.identifier); // set
     if (try p.expect(.l_paren)) {
-        _ = try p.expectIdent();
+        if (!p.at(.r_paren)) try parseFuncParam(p, .function);
         _ = try p.expectClosing(.r_paren);
     }
     if (p.at(.l_curl)) {

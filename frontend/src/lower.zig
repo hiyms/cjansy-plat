@@ -1630,16 +1630,8 @@ pub const Lowerer = struct {
                 in_parens = true;
             } else if (child.kind == .r_paren) {
                 in_parens = false;
-            } else if (in_parens and isNameTokenKind(child.kind)) {
-                const param_id = try self.reserveHirId();
-                const p_name = extractNameFromLeaf(child, c_start);
-                const p_ptr = try self.arena.create(Param);
-                p_ptr.* = .{ .param = .{
-                    .id = param_id,
-                    .name = p_name,
-                    .range = p_name.range,
-                } };
-                try self.commitNode(param_id, .{ .param = p_ptr }, child);
+            } else if (in_parens and child.kind == .func_param) {
+                const p_ptr = try self.lowerParamNode(child, c_start);
                 try params.append(self.gpa, p_ptr.*);
             } else if (child.kind == .block) {
                 body = try self.lowerBlockNode(child, c_start);
@@ -2851,8 +2843,9 @@ pub const Lowerer = struct {
 
     /// 提取 `.block` 或 `.stmt_list` 内部的语句序列与可选尾表达式。
     ///
-    /// 当最后一条语句是不带分号的 `expression_statement` 时，提取为 `BlockExpr.tail`，
-    /// 并同步将该 `expression_statement` 的 `GreenNode` 映射到 `tail.id()`（P0-2）。
+    /// 最后一条 `expression_statement` 无论是否带分号都提取为 `BlockExpr.tail`：尾随分号在仓颉中
+    /// 只是语句分隔符，不改变块的值（`func f(): Int64 { a; }` 的值仍为 `a`），因此尾表达式不可作为语句下发。
+    /// 提取时同步将该 `expression_statement` 的 `GreenNode` 映射到 `tail.id()`（P0-2）。
     ///
     /// 指针内存约定：`green` 仅作只读借用；返回的 `BlockExpr` 内部指针与切片由 `self.arena` 分配。
     fn lowerBlockPayload(
@@ -2894,7 +2887,7 @@ pub const Lowerer = struct {
             const is_last = idx + 1 == raw_stmts.items.len;
             if (entry.green.kind == .expression_statement) {
                 const has_semi = exprStmtHasSemi(entry.green);
-                if (is_last and !has_semi) {
+                if (is_last) {
                     const tail_expr = try self.lowerExprStmtInner(entry.green, entry.start);
                     try self.mapGreen(entry.green, tail_expr.id());
                     tail = tail_expr;
@@ -3016,9 +3009,13 @@ pub const Lowerer = struct {
             return self.lowerTrailingClosureExpr(green, start_offset);
         }
 
-        // 4. 复合逻辑条件内的 `let_pattern_destructor`（如 `if (let Some(v) <- opt && v > 0)`）：
-        // 按源码顺序先降低内部模式列表再降低右侧被解构表达式，并将 `let_pattern_destructor` 穿透映射到右侧表达式
+        // 4. 条件中的 `let_pattern_destructor`（如 `if (let Some(v) <- opt && v > 0)`）：
+        // 按源码顺序降低模式列表与右侧被解构表达式，并保留为 `HirExpr.let_destructor`
         if (green.kind == .let_pattern_destructor) {
+            const id = try self.reserveHirId();
+            const r = trimmedRange(green, start_offset);
+            var pats: std.ArrayListUnmanaged(HirPattern) = .empty;
+            defer pats.deinit(self.gpa);
             var val: ?*const HirExpr = null;
             var seen_arrow = false;
             var offset = start_offset;
@@ -3028,15 +3025,25 @@ pub const Lowerer = struct {
                 if (child.kind == .backarrow) {
                     seen_arrow = true;
                 } else if (!seen_arrow and isPatternSyntaxKind(child.kind)) {
-                    _ = try self.lowerPatternNode(child, c_start);
+                    const p_ptr = try self.lowerPatternNode(child, c_start);
+                    try pats.append(self.gpa, p_ptr.*);
                 } else if (seen_arrow and val == null and isExprSyntaxKind(child.kind)) {
                     val = try self.lowerExprNode(child, c_start);
                 }
             }
-            const r = trimmedRange(green, start_offset);
-            const val_ptr = val orelse try self.allocPlaceholderExpr(.{ .start = r.end, .end = r.end });
-            try self.mapGreen(green, val_ptr.id());
-            return val_ptr;
+            if (pats.items.len == 0) {
+                const dummy_p = try self.allocPlaceholderPattern(.{ .start = r.start, .end = r.start });
+                try pats.append(self.gpa, dummy_p.*);
+            }
+            const expr_ptr = try self.arena.create(HirExpr);
+            expr_ptr.* = .{ .let_destructor = .{
+                .id = id,
+                .patterns = try self.dupePatternsAndSyncNodes(pats.items),
+                .value = val orelse try self.allocPlaceholderExpr(.{ .start = r.end, .end = r.end }),
+                .range = r,
+            } };
+            try self.commitNode(id, .{ .expr = expr_ptr }, green);
+            return expr_ptr;
         }
 
         const id = try self.reserveHirId();
@@ -3314,6 +3321,9 @@ pub const Lowerer = struct {
 
         // 转换为链式接收者 + optional + field
         var current_base: ?*const HirExpr = null;
+        // 当前接收者是否直接来自带括号的首段表达式（如 `(a?.b).c` 中的 `(a?.b)`），
+        // 用于在后续字段访问上记录括号边界以阻断 `?` 向外传播
+        var base_parenthesized = false;
         var offset = start_offset;
         for (green.children()) |child| {
             const c_start = offset;
@@ -3325,6 +3335,7 @@ pub const Lowerer = struct {
                         const base_expr = try self.lowerExprNode(inner_expr_loc.green, inner_expr_loc.start);
                         try self.mapGreen(child, base_expr.id());
                         current_base = base_expr;
+                        base_parenthesized = inner_expr_loc.green.kind == .paren_expr;
                     } else {
                         const base_id = try self.reserveHirId();
                         const seg = try self.lowerExprPathSegment(child, c_start);
@@ -3349,10 +3360,12 @@ pub const Lowerer = struct {
                         .base = base_ptr,
                         .name = seg.name,
                         .type_args = seg.type_args,
+                        .base_parenthesized = base_parenthesized,
                         .range = .{ .start = base_ptr.range().start, .end = seg_range.end },
                     } };
                     try self.commitNode(field_id, .{ .expr = field_ptr }, child);
                     current_base = field_ptr;
+                    base_parenthesized = false;
                 }
             } else if (child.kind == .quest) {
                 if (current_base) |base_ptr| {
@@ -3365,6 +3378,7 @@ pub const Lowerer = struct {
                     } };
                     try self.commitNode(opt_id, .{ .expr = opt_ptr }, null);
                     current_base = opt_ptr;
+                    base_parenthesized = false;
                 }
             }
         }
@@ -3467,6 +3481,7 @@ pub const Lowerer = struct {
                 .callee = callee_ptr,
                 .args = &.{},
                 .trailing_lambda = lambda_ptr,
+                .base_parenthesized = tl.green.kind == .paren_expr,
                 .range = r,
             } };
             try self.commitNode(call_id, .{ .expr = call_ptr }, green);
@@ -3495,6 +3510,7 @@ pub const Lowerer = struct {
         trailing_lambda: ?*const HirExpr,
     ) std.mem.Allocator.Error!common.CallExpr {
         var callee: ?*const HirExpr = null;
+        var base_parenthesized = false;
         var args: std.ArrayListUnmanaged(HirCallArg) = .empty;
         defer args.deinit(self.gpa);
 
@@ -3504,6 +3520,7 @@ pub const Lowerer = struct {
             offset +|= child.text_len;
             if (callee == null and isExprSyntaxKind(child.kind)) {
                 callee = try self.lowerExprNode(child, c_start);
+                base_parenthesized = child.kind == .paren_expr;
             } else if (child.kind == .func_arg) {
                 try args.append(self.gpa, try self.lowerCallArg(child, c_start));
             }
@@ -3516,6 +3533,7 @@ pub const Lowerer = struct {
             .callee = callee_ptr,
             .args = try self.arena.dupe(HirCallArg, args.items),
             .trailing_lambda = trailing_lambda,
+            .base_parenthesized = base_parenthesized,
             .range = r,
         };
     }
@@ -3572,6 +3590,7 @@ pub const Lowerer = struct {
         start_offset: u32,
     ) std.mem.Allocator.Error!common.IndexExpr {
         var base: ?*const HirExpr = null;
+        var base_parenthesized = false;
         var indices: std.ArrayListUnmanaged(HirExpr) = .empty;
         defer indices.deinit(self.gpa);
         var in_brackets = false;
@@ -3584,6 +3603,7 @@ pub const Lowerer = struct {
                 in_brackets = true;
             } else if (!in_brackets and base == null and isExprSyntaxKind(child.kind)) {
                 base = try self.lowerExprNode(child, c_start);
+                base_parenthesized = child.kind == .paren_expr;
             } else if (in_brackets and isExprSyntaxKind(child.kind)) {
                 const idx_ptr = try self.lowerExprNode(child, c_start);
                 try indices.append(self.gpa, idx_ptr.*);
@@ -3596,6 +3616,7 @@ pub const Lowerer = struct {
             .id = id,
             .base = base_ptr,
             .indices = try self.dupeExprsAndSyncNodes(indices.items),
+            .base_parenthesized = base_parenthesized,
             .range = r,
         };
     }
@@ -3831,48 +3852,21 @@ pub const Lowerer = struct {
                 offset +|= child.text_len;
                 if (child.kind == .let_pattern_destructor or child.kind == .paren_expr) {
                     const inner_cond = try self.lowerCondition(owner_id, child, c_start);
-                    if (inner_cond == .let_destructor) {
+                    if (inner_cond.* == .let_destructor) {
                         try self.mapGreen(green, owner_id);
                     } else {
-                        try self.mapGreen(green, inner_cond.expr.id());
+                        try self.mapGreen(green, inner_cond.id());
                     }
                     return inner_cond;
                 }
             }
         }
         if (green.kind == .let_pattern_destructor) {
-            var pats: std.ArrayListUnmanaged(HirPattern) = .empty;
-            defer pats.deinit(self.gpa);
-            var val: ?*const HirExpr = null;
-            var seen_arrow = false;
-
-            var offset = start_offset;
-            for (green.children()) |child| {
-                const c_start = offset;
-                offset +|= child.text_len;
-                if (child.kind == .backarrow) {
-                    seen_arrow = true;
-                } else if (!seen_arrow and isPatternSyntaxKind(child.kind)) {
-                    const p_ptr = try self.lowerPatternNode(child, c_start);
-                    try pats.append(self.gpa, p_ptr.*);
-                } else if (seen_arrow and val == null and isExprSyntaxKind(child.kind)) {
-                    val = try self.lowerExprNode(child, c_start);
-                }
-            }
-            const r = trimmedRange(green, start_offset);
-            if (pats.items.len == 0) {
-                const dummy_p = try self.allocPlaceholderPattern(.{ .start = r.start, .end = r.start });
-                try pats.append(self.gpa, dummy_p.*);
-            }
-            const val_ptr = val orelse try self.allocPlaceholderExpr(.{ .start = r.end, .end = r.end });
+            const cond = try self.lowerExprNode(green, start_offset);
             try self.mapGreen(green, owner_id);
-            return .{ .let_destructor = .{
-                .patterns = try self.dupePatternsAndSyncNodes(pats.items),
-                .value = val_ptr,
-                .range = r,
-            } };
+            return cond;
         }
-        return .{ .expr = try self.lowerExprNode(green, start_offset) };
+        return try self.lowerExprNode(green, start_offset);
     }
 
     /// 降低 `if_expr` 为 `IfExpr`。
@@ -3908,9 +3902,7 @@ pub const Lowerer = struct {
         }
 
         const r = trimmedRange(green, start_offset);
-        const final_cond = cond orelse HirCondition{
-            .expr = try self.allocPlaceholderExpr(.{ .start = r.start, .end = r.start }),
-        };
+        const final_cond = cond orelse try self.allocPlaceholderExpr(.{ .start = r.start, .end = r.start });
         const final_then = then_branch orelse try self.allocPlaceholderBlock(.{ .start = r.end, .end = r.end });
         return .{
             .id = id,
@@ -4090,9 +4082,7 @@ pub const Lowerer = struct {
         }
 
         const r = trimmedRange(green, start_offset);
-        const final_cond = cond orelse HirCondition{
-            .expr = try self.allocPlaceholderExpr(.{ .start = r.start, .end = r.start }),
-        };
+        const final_cond = cond orelse try self.allocPlaceholderExpr(.{ .start = r.start, .end = r.start });
         const final_body = body orelse try self.allocPlaceholderBlock(.{ .start = r.end, .end = r.end });
         return .{
             .id = id,
@@ -5409,16 +5399,31 @@ fn isValidFloatBody(body: []const u8) bool {
     return isValidDigitRun(mantissa, std.ascii.isDigit);
 }
 
-/// 解码 `r'...'`、`r"..."` 或 `b'...'` 字符字面量源码文本中的 Unicode 码点值；格式非法时返回 `null`。
+/// 解码 `r'...'`、`r"..."`、`b'...'` 等字符字面量源码文本中的 Unicode 码点值；格式非法时返回 `null`。
 fn decodeRuneLiteralText(text: []const u8, is_byte: bool) ?u21 {
     if (text.len < 3) return null;
     const prefix = text[0];
-    if (is_byte and prefix != 'b') return null;
-    if (!is_byte and prefix != 'r') return null;
+    if (is_byte) {
+        if (prefix != 'b') return null;
+    } else if (prefix != 'r') {
+        return null;
+    }
     const quote = text[1];
     if ((quote != '\'' and quote != '"') or text[text.len - 1] != quote) return null;
+    return decodeRuneInner(text[2 .. text.len - 1], is_byte);
+}
 
-    const inner = text[2 .. text.len - 1];
+/// 仅当 `text` 为单引号包裹的单个字符或单个转义序列时返回其码点，否则返回 `null`。
+///
+/// 裸 `'A'` 仍按字符串字面量建模，本函数只供下游判断单字符字符串能否隐式转换为
+/// `Rune`/`Byte` 使用，不改变 lowering 结果。
+pub fn singleQuotedChar(text: []const u8) ?u21 {
+    if (text.len < 3 or text[0] != '\'' or text[text.len - 1] != '\'') return null;
+    return decodeRuneInner(text[1 .. text.len - 1], false);
+}
+
+/// 解码字符字面量引号内的内容（单个码点或单个转义序列），格式非法时返回 `null`。
+fn decodeRuneInner(inner: []const u8, is_byte: bool) ?u21 {
     if (inner.len == 0) return null;
 
     if (inner[0] != '\\') {
@@ -5630,6 +5635,7 @@ test "点分路径、链式调用与可选链（g().b.c 与 a?.b.c）展开及�
         \\    let p2 = g().b.c;
         \\    let p3 = a?.b.c;
         \\    let p4 = (1 + 2) * 3;
+        \\    let p5 = (a?.b).c;
         \\    f { x => x + 1 }
         \\}
     ;
@@ -5641,7 +5647,7 @@ test "点分路径、链式调用与可选链（g().b.c 与 a?.b.c）展开及�
     try assertLoweredItemInvariants(item);
 
     const body = item.item.func.body.?;
-    try std.testing.expectEqual(@as(usize, 4), body.stmts.len);
+    try std.testing.expectEqual(@as(usize, 5), body.stmts.len);
     try std.testing.expect(body.tail != null);
 
     // p1 = a.b.c -> 保持为单个 3 段 HirExpr.path
@@ -5671,6 +5677,7 @@ test "点分路径、链式调用与可选链（g().b.c 与 a?.b.c）展开及�
     // p3 = a?.b.c -> FieldExpr(base: FieldExpr(base: OptionalExpr(PathExpr(a)), name: b), name: c)
     const e3 = body.stmts[2].binding.init.?;
     try std.testing.expectEqualStrings("c", e3.field.name.text);
+    try std.testing.expect(!e3.field.base_parenthesized);
     const e3_b = e3.field.base;
     try std.testing.expectEqualStrings("b", e3_b.field.name.text);
     try std.testing.expectEqual(.optional, std.meta.activeTag(e3_b.field.base.*));
@@ -5684,12 +5691,141 @@ test "点分路径、链式调用与可选链（g().b.c 与 a?.b.c）展开及�
     const key_at_lparen = map.resolveNearestAtOffset(stree.tree.root, 0, lparen_pos).?;
     try std.testing.expectEqual(e4.binary.lhs.id(), key_at_lparen.hir);
 
+    // p5 = (a?.b).c -> 括号折叠为 FieldExpr(base: OptionalExpr(PathExpr(a)), name: b)，
+    // 外层 `.c` 记录括号边界，阻断 `?` 向外传播
+    const e5 = body.stmts[4].binding.init.?;
+    try std.testing.expectEqualStrings("c", e5.field.name.text);
+    try std.testing.expect(e5.field.base_parenthesized);
+    const e5_b = e5.field.base;
+    try std.testing.expectEqualStrings("b", e5_b.field.name.text);
+    try std.testing.expect(!e5_b.field.base_parenthesized);
+    try std.testing.expectEqual(.optional, std.meta.activeTag(e5_b.field.base.*));
+
     // tail: f { x => x + 1 } -> 合并了 trailing_lambda 的 CallExpr
     const tail_call = body.tail.?;
     try std.testing.expectEqual(.call, std.meta.activeTag(tail_call.*));
     try std.testing.expectEqual(@as(usize, 0), tail_call.call.args.len);
     try std.testing.expect(tail_call.call.trailing_lambda != null);
     try std.testing.expectEqual(@as(usize, 1), tail_call.call.trailing_lambda.?.lambda.params.len);
+}
+
+test "调用与 VArray 构造上的尾随闭包携带实参与 trailing_lambda 降到 HIR" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\func use() {
+        \\    g(1, named: 2) { i => i }
+        \\    VArray<Int64, $2>(1, 2) { i => i }
+        \\}
+        \\
+    ;
+
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFile(gpa, alloc, stree, &map);
+    const item = lowered.lowered_items[0];
+    try assertLoweredItemInvariants(item);
+
+    const body = item.item.func.body.?;
+    try std.testing.expectEqual(@as(usize, 1), body.stmts.len);
+    try std.testing.expect(body.tail != null);
+
+    // g(1, named: 2) { i => i }：callee、两个实参与尾随 lambda 均保留
+    const call = body.stmts[0].expr.value;
+    try std.testing.expectEqual(.call, std.meta.activeTag(call.*));
+    try std.testing.expectEqualStrings("g", call.call.callee.path.segments[0].name.text);
+    try std.testing.expectEqual(@as(usize, 2), call.call.args.len);
+    try std.testing.expectEqualStrings("named", call.call.args[1].name.?.text);
+    try std.testing.expect(call.call.trailing_lambda != null);
+    try std.testing.expectEqual(@as(usize, 1), call.call.trailing_lambda.?.lambda.params.len);
+
+    // VArray<Int64, $2>(1, 2) { i => i }：实参与尾随 lambda 落到 VArrayExpr
+    const varray = body.tail.?;
+    try std.testing.expectEqual(.varray, std.meta.activeTag(varray.*));
+    try std.testing.expectEqual(@as(usize, 2), varray.varray.args.len);
+    try std.testing.expect(varray.varray.trailing_lambda != null);
+    try std.testing.expectEqual(@as(usize, 1), varray.varray.trailing_lambda.?.lambda.params.len);
+}
+
+test "单引号字符串保持 string_lit、真正 Rune 字面量解码与 singleQuotedChar 识别" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\func f() {
+        \\    let a = 'A'
+        \\    let b = r'a'
+        \\    let c = b'x'
+        \\}
+    ;
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFile(gpa, alloc, stree, &map);
+    try std.testing.expectEqual(@as(usize, 0), lowered.diagnostics.len);
+
+    const body = lowered.hir_file.items[0].func.body.?;
+    const a = body.stmts[0].binding.init.?;
+    try std.testing.expectEqual(.string_lit, std.meta.activeTag(a.*));
+    try std.testing.expectEqual(StrKind.single, a.string_lit.kind);
+    try std.testing.expectEqualStrings("'A'", a.string_lit.text);
+
+    const b = body.stmts[1].binding.init.?;
+    try std.testing.expectEqual(.rune_lit, std.meta.activeTag(b.*));
+    try std.testing.expectEqual(@as(u21, 'a'), b.rune_lit.value);
+    try std.testing.expect(!b.rune_lit.is_byte);
+
+    const c = body.stmts[2].binding.init.?;
+    try std.testing.expectEqual(.rune_lit, std.meta.activeTag(c.*));
+    try std.testing.expectEqual(@as(u21, 'x'), c.rune_lit.value);
+    try std.testing.expect(c.rune_lit.is_byte);
+
+    try std.testing.expectEqual(@as(?u21, 'A'), singleQuotedChar("'A'"));
+    try std.testing.expectEqual(@as(?u21, '\n'), singleQuotedChar("'\\n'"));
+    try std.testing.expectEqual(@as(?u21, '中'), singleQuotedChar("'中'"));
+    try std.testing.expectEqual(@as(?u21, null), singleQuotedChar("'ab'"));
+    try std.testing.expectEqual(@as(?u21, null), singleQuotedChar("a"));
+}
+
+test "调用与下标在圆括号包裹 base 时记录 base_parenthesized" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\func f() {
+        \\    let a = (g)(1)
+        \\    let b = g(1)
+        \\    let c = (arr)[0]
+        \\    let d = arr[0]
+        \\}
+    ;
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFile(gpa, alloc, stree, &map);
+    try std.testing.expectEqual(@as(usize, 0), lowered.diagnostics.len);
+
+    const body = lowered.hir_file.items[0].func.body.?;
+    const a = body.stmts[0].binding.init.?;
+    try std.testing.expectEqual(.call, std.meta.activeTag(a.*));
+    try std.testing.expect(a.call.base_parenthesized);
+
+    const b = body.stmts[1].binding.init.?;
+    try std.testing.expectEqual(.call, std.meta.activeTag(b.*));
+    try std.testing.expect(!b.call.base_parenthesized);
+
+    const c = body.stmts[2].binding.init.?;
+    try std.testing.expectEqual(.index, std.meta.activeTag(c.*));
+    try std.testing.expect(c.index.base_parenthesized);
+
+    const d = body.stmts[3].binding.init.?;
+    try std.testing.expectEqual(.index, std.meta.activeTag(d.*));
+    try std.testing.expect(!d.index.base_parenthesized);
 }
 
 test "声明项、类型、模式与控制流表达式全量覆盖" {
@@ -6098,4 +6234,57 @@ test "切片元素与 nodes 池指针同一性、复合 let 条件、运算符�
     try std.testing.expectEqual(.int_lit, std.meta.activeTag(tail_bin.lhs.*));
     try std.testing.expectEqual(.float_lit, std.meta.activeTag(tail_bin.rhs.*));
     try std.testing.expectEqual(@as(usize, 1), recovered_li.diagnostics.len);
+}
+
+test "if 条件的 && 链保留 let 解构表达式并登记模式与值节点" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\func pick(opt: ?Int64): Int64 {
+        \\    if (let Some(v) <- opt && v > 0) {
+        \\        v
+        \\    } else {
+        \\        0
+        \\    }
+        \\}
+    ;
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFile(gpa, alloc, stree, &map);
+    try std.testing.expectEqual(@as(usize, 0), lowered.diagnostics.len);
+
+    const fn_li = lowered.lowered_items[0];
+    const body = lowered.hir_file.items[0].func.body.?;
+    const cond_expr = body.tail.?;
+    try std.testing.expectEqual(.if_expr, std.meta.activeTag(cond_expr.*));
+
+    // 条件整体为 `&&`，左操作数保留 `let Some(v) <- opt` 的 let 解构节点
+    const cond = cond_expr.if_expr.condition;
+    try std.testing.expectEqual(.binary, std.meta.activeTag(cond.*));
+    try std.testing.expectEqual(BinaryOp.logical_and, cond.binary.op);
+
+    const ld_expr = cond.binary.lhs;
+    try std.testing.expectEqual(.let_destructor, std.meta.activeTag(ld_expr.*));
+    const ld = ld_expr.let_destructor;
+    try std.testing.expectEqual(@as(usize, 1), ld.patterns.len);
+    const enum_pat = ld.patterns[0].enum_;
+    try std.testing.expectEqualStrings("Some", enum_pat.path.segments[0].name.text);
+    try std.testing.expectEqual(@as(usize, 1), enum_pat.args.len);
+    try std.testing.expectEqualStrings("v", enum_pat.args[0].binding.name.text);
+    try std.testing.expectEqual(.path, std.meta.activeTag(ld.value.*));
+    try std.testing.expectEqualStrings("opt", ld.value.path.segments[0].name.text);
+
+    // 右侧条件 `v > 0` 为普通二元表达式，then 分支中的 `v` 为普通路径表达式
+    try std.testing.expectEqual(.binary, std.meta.activeTag(cond.binary.rhs.*));
+    try std.testing.expectEqual(BinaryOp.gt, cond.binary.rhs.binary.op);
+    try std.testing.expectEqualStrings("v", cond.binary.rhs.binary.lhs.path.segments[0].name.text);
+    const then_tail = cond_expr.if_expr.then_branch.tail.?;
+    try std.testing.expectEqual(.path, std.meta.activeTag(then_tail.*));
+    try std.testing.expectEqualStrings("v", then_tail.path.segments[0].name.text);
+
+    // let 解构节点已登记到项内节点池
+    try std.testing.expectEqual(ld, fn_li.expr(ld.id).?.let_destructor);
 }

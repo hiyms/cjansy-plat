@@ -18,6 +18,7 @@ pub const access = @import("resolve/access.zig");
 pub const scope = @import("resolve/scope.zig");
 pub const resolve_package = @import("resolve/package.zig");
 pub const resolve_file = @import("resolve/file.zig");
+pub const platform = @import("platform/When.zig");
 pub const literal = @import("typeck/literal.zig");
 pub const subtype = @import("typeck/subtype.zig");
 pub const join_meet = @import("typeck/join_meet.zig");
@@ -59,6 +60,10 @@ pub const ModuleInfo = string_interner.ModuleInfo;
 pub const PackageRelation = string_interner.PackageRelation;
 
 pub const PointerWidth = type_interner.PointerWidth;
+pub const TargetOs = type_interner.TargetOs;
+pub const TargetBackend = type_interner.TargetBackend;
+pub const TargetEnv = type_interner.TargetEnv;
+pub const TargetArch = type_interner.TargetArch;
 pub const TargetConfig = type_interner.TargetConfig;
 pub const TypeData = type_interner.TypeData;
 pub const KnownDefs = type_interner.KnownDefs;
@@ -116,6 +121,7 @@ test {
     _ = type_interner;
     _ = file_state;
     _ = scope;
+    _ = platform;
     _ = literal;
 }
 
@@ -477,6 +483,16 @@ test "嵌套子作用域隔离、前向类型别名、Unit 校验与负字面量
 }
 
 /// 测试辅助函数：检查单段仓颉源码至少产生 1 条包含 `expected_substr` 的错误诊断。
+/// 返回 `needle` 在源码中首次出现的字节偏移（用于定位声明名称与调用点位置）。
+fn offsetOf(src: []const u8, needle: []const u8) u32 {
+    return @intCast(std.mem.indexOf(u8, src, needle).?);
+}
+
+/// 返回 `needle` 在 `src` 中自 `start` 起首次出现的字节偏移。
+fn offsetOfFrom(src: []const u8, start: u32, needle: []const u8) u32 {
+    return @intCast(std.mem.indexOfPos(u8, src, start, needle).?);
+}
+
 fn expectDiagContains(src: []const u8, expected_substr: []const u8) !void {
     const gpa = std.testing.allocator;
     var db = try Database.init(gpa, .{});
@@ -813,6 +829,7 @@ test "审查回归：合法高级语义（解构顶层绑定、this/super委托�
         \\}
         \\
         \\func takeAny(x: Any): Unit {}
+        \\func takeFn(f: () -> Int64): Unit {}
         \\
         \\public func checkAllValid(d: Derived, opt_n: ?Node, oe: OverEnum, opt_i: ?Int64): Int64 {
         \\    let n_check: Int64 = TOP_NUM
@@ -844,7 +861,7 @@ test "审查回归：合法高级语义（解构顶层绑定、this/super委托�
         \\    let fn_ref: (Int64) -> Int64 = d.compute
         \\    let callable = CallableObj()
         \\    let composed: (Int64) -> String = fn_ref ~> callable
-        \\    takeAny { 1 }
+        \\    takeFn { 1 }
         \\
         \\    let matched: Int64 = match (oe) {
         \\        case Tag => 0
@@ -949,6 +966,581 @@ test "审查回归：规范违例必产诊断且环路诊断不误伤非递归�
     try std.testing.expectEqual(@as(usize, 2), cyc_diag_count);
 }
 
+test "审查回归：&& 条件 let 解构作用域、枚举构造器模式与未初始化 let 赋值" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const ok_src =
+        \\func pick(opt: ?Int64): Int64 {
+        \\    if (let Some(v) <- opt && v > 0) {
+        \\        v
+        \\    } else {
+        \\        0
+        \\    }
+        \\}
+        \\
+        \\func drain(opt: ?Int64): Unit {
+        \\    while (let Some(v) <- opt && v > 0) {
+        \\        let _ = v
+        \\    }
+        \\}
+        \\
+        \\func eqNone(a: ?Int64): Bool {
+        \\    match ((a, a)) {
+        \\        case (None, None) => true
+        \\        case _ => false
+        \\    }
+        \\}
+        \\
+        \\func initInBranches(c: Bool): Int64 {
+        \\    let x: Int64
+        \\    if (c) {
+        \\        x = 1
+        \\    } else {
+        \\        x = 2
+        \\    }
+        \\    x
+        \\}
+        \\
+        \\func shadowCtor(): Int64 {
+        \\    let Some = 1
+        \\    Some
+        \\}
+    ;
+    const f_ok = try db.addWorkspaceFile("/reg/scope_ok.cj", ok_src, .{});
+    const diags_ok = try db.allDiagnostics(gpa, f_ok);
+    defer gpa.free(diags_ok);
+    if (diags_ok.len > 0) {
+        for (diags_ok) |d| {
+            std.debug.print("作用域回归意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags_ok.len);
+
+    // `&&` 条件创建 if/while 分支作用域
+    const rd = try db.resolve(f_ok);
+    var if_let_scopes: usize = 0;
+    var while_let_scopes: usize = 0;
+    for (rd.scopes) |s| {
+        if (s.kind == .if_let_branch) if_let_scopes += 1;
+        if (s.kind == .while_let_branch) while_let_scopes += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), if_let_scopes);
+    try std.testing.expectEqual(@as(usize, 1), while_let_scopes);
+
+    try expectDiagContains(
+        \\func dupPat(a: ?Int64): Bool {
+        \\    match ((a, a)) {
+        \\        case (x, x) => true
+        \\        case _ => false
+        \\    }
+        \\}
+    , "同一作用域内重复定义标识符");
+    try expectDiagContains(
+        \\func reassignImmutable(): Unit {
+        \\    let y = 1
+        \\    y = 2
+        \\}
+    , "不能对不可变局部变量或形参赋值");
+    try expectDiagContains(
+        \\func compoundUninitialized(): Unit {
+        \\    let z: Int64
+        \\    z += 1
+        \\}
+    , "不能对不可变局部变量或形参赋值");
+}
+
+test "父包导入当前包子包" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const child_src =
+        \\protected package demo.deriving.builtins
+        \\
+        \\public func marker(): Int64 {
+        \\    1
+        \\}
+    ;
+    const parent_src =
+        \\package demo.deriving
+        \\
+        \\import demo.deriving.builtins
+    ;
+    const alias_child_src =
+        \\package demo2.deriving.builtins
+        \\
+        \\public func marker(): Int64 {
+        \\    2
+        \\}
+    ;
+    const alias_parent_src =
+        \\package demo2.deriving
+        \\
+        \\import demo2.deriving.builtins as impl
+    ;
+    const f_child = try db.addWorkspaceFile("/derive/builtins.cj", child_src, .{});
+    const f_parent = try db.addWorkspaceFile("/derive/plug.cj", parent_src, .{});
+    const f_alias_child = try db.addWorkspaceFile("/derive2/builtins.cj", alias_child_src, .{});
+    const f_alias_parent = try db.addWorkspaceFile("/derive2/plug.cj", alias_parent_src, .{});
+
+    const child_pkg = try db.packageOfFile(f_child);
+    const parent_pkg = try db.packageOfFile(f_parent);
+    const parent_state = try db.packageState(parent_pkg);
+    var depends_on_child = false;
+    for (parent_state.direct_deps) |dep| {
+        if (dep == child_pkg) depends_on_child = true;
+    }
+    try std.testing.expect(depends_on_child);
+
+    const s_builtins = try db.strings.intern("builtins");
+    const parent_rd = try db.resolve(f_parent);
+    try std.testing.expectEqual(child_pkg, parent_rd.explicit_pkg_imports.get(s_builtins).?);
+
+    const alias_child_pkg = try db.packageOfFile(f_alias_child);
+    const s_impl = try db.strings.intern("impl");
+    const alias_rd = try db.resolve(f_alias_parent);
+    try std.testing.expectEqual(alias_child_pkg, alias_rd.explicit_pkg_imports.get(s_impl).?);
+
+    for ([_]common.FileId{ f_parent, f_alias_parent }) |f| {
+        const diags = try db.allDiagnostics(gpa, f);
+        defer gpa.free(diags);
+        for (diags) |d| {
+            std.debug.print("子包导入意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+        }
+        try std.testing.expectEqual(@as(usize, 0), diags.len);
+    }
+}
+
+test "源码构建 std.core 替换引导包并绑定 KnownDefs" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package std.core
+        \\
+        \\public interface Any {}
+        \\
+        \\public open class Object <: Any {}
+        \\
+        \\public interface ToString {}
+        \\
+        \\public struct String <: ToString {}
+        \\
+        \\public struct Array<T> {}
+        \\
+        \\public enum Option<T> {
+        \\    Some(T)
+        \\    | None
+        \\}
+        \\
+        \\public struct Range<T> {}
+        \\
+        \\public open class Exception <: ToString {}
+        \\
+        \\public open class Error <: ToString {}
+    ;
+    const f = try db.addWorkspaceFile("/std/core/core.cj", src, .{});
+    const s_std = try db.strings.intern("std");
+    const s_core = try db.strings.intern("core");
+    const core_pkg = try db.pkg_interner.internPackage(null, &.{ s_std, s_core });
+    try std.testing.expectEqual(core_pkg, try db.packageOfFile(f));
+    try std.testing.expect(db.packages.get(core_pkg).?.is_bootstrap);
+
+    const ps = try db.packageState(core_pkg);
+    try std.testing.expect(!ps.is_bootstrap);
+    try std.testing.expect(!ps.is_preloaded);
+    try std.testing.expectEqual(@as(usize, 1), ps.files.len);
+
+    try std.testing.expectEqual(core_pkg, db.types.known.std_core_pkg.?);
+    const array_def = db.types.known.array_struct.?;
+    const option_def = db.types.known.option_enum.?;
+    const string_def = db.types.known.string_struct.?;
+    try std.testing.expectEqual(ps.generation, array_def.pkg_gen);
+    try std.testing.expectEqual(ps.generation, option_def.pkg_gen);
+    try std.testing.expectEqual(ps.generation, string_def.pkg_gen);
+    try std.testing.expectEqual(ps.generation, db.types.known.range_struct.?.pkg_gen);
+    try std.testing.expectEqual(ps.generation, db.types.known.object_class.?.pkg_gen);
+    try std.testing.expectEqual(ps.generation, db.types.known.any_iface.?.pkg_gen);
+    try std.testing.expectEqual(ps.generation, db.types.known.exception_class.?.pkg_gen);
+    try std.testing.expectEqual(ps.generation, db.types.known.error_class.?.pkg_gen);
+    try std.testing.expectEqual(ps.generation, db.types.known.option_some.?.pkg_gen);
+    try std.testing.expectEqual(ps.generation, db.types.known.option_none.?.pkg_gen);
+    _ = try db.getDef(array_def);
+
+    // 其他包经隐式预导入解析源码 std.core 中的类型
+    const app_src =
+        \\package app
+        \\
+        \\public func identity(a: Array<Int64>): Array<Int64> {
+        \\    a
+        \\}
+        \\
+        \\public func maybe(v: Option<Int64>): Option<Int64> {
+        \\    v
+        \\}
+    ;
+    const f_app = try db.addWorkspaceFile("/app/main.cj", app_src, .{});
+    const app_diags = try db.allDiagnostics(gpa, f_app);
+    defer gpa.free(app_diags);
+    for (app_diags) |d| {
+        std.debug.print("源码 std.core 预导入意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), app_diags.len);
+}
+
+test "继承成员无限定查找" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package inherit
+        \\
+        \\open class Node {
+        \\    protected var indent: Int64 = 0
+        \\    public var size: Int64 = 1
+        \\
+        \\    protected func step(): Int64 {
+        \\        1
+        \\    }
+        \\
+        \\    public func combine(a: Int64): Int64 {
+        \\        a
+        \\    }
+        \\
+        \\    public func combine(a: Int64, b: Int64): Int64 {
+        \\        a + b
+        \\    }
+        \\}
+        \\
+        \\open class Decl <: Node {
+        \\    protected func bump(v: Int64): Int64 {
+        \\        indent = indent + v
+        \\        step() + indent + size
+        \\    }
+        \\}
+        \\
+        \\class ClassDecl <: Decl {
+        \\    public func render(): Int64 {
+        \\        indent = indent + 1
+        \\        size = size + 1
+        \\        step() + indent + size + bump(1) + combine(1) + combine(2, 3)
+        \\    }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/inherit/nodes.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("继承成员查找意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "RawArray 内建类型参数、下标与传递" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\func takeRaw(ra: RawArray<UInt64>): UInt64 {
+        \\    ra[0]
+        \\}
+        \\
+        \\func passRaw(ra: RawArray<UInt64>): UInt64 {
+        \\    takeRaw(ra) + ra[1]
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/rawarray/build.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("RawArray 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+
+    try expectDiagContains(
+        \\func badRawArgs(): Unit {
+        \\    let a: RawArray<Int64, Int64> = RawArray<Int64>()
+        \\    let _ = a
+        \\}
+    , "RawArray 必须恰好包含 1 个类型实参");
+    try expectDiagContains(
+        \\func rawIndexType(ra: RawArray<UInt64>): UInt32 {
+        \\    ra[0]
+        \\}
+    , "表达式类型与期望类型不兼容");
+    try expectDiagContains(
+        \\func takeU64(ra: RawArray<UInt64>): Unit {}
+        \\func passI64(ra: RawArray<Int64>): Unit {
+        \\    takeU64(ra)
+        \\}
+    , "未找到匹配实参列表的函数重载");
+}
+
+test "内建泛型 CPointer 扩展、CPointer 与 CString 转换调用" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\interface PtrMarker {}
+        \\
+        \\extend<T> CPointer<T> <: PtrMarker {
+        \\    public func isNull2(): Bool {
+        \\        true
+        \\    }
+        \\
+        \\    public func toUIntNative2(): UIntNative {
+        \\        0
+        \\    }
+        \\
+        \\    public func constrainElement(): Unit {
+        \\        needCType<T>(this)
+        \\    }
+        \\}
+        \\
+        \\func needCType<T>(p: CPointer<T>): Unit where T <: CType {}
+        \\
+        \\func usePtr(p: CPointer<UInt8>): Bool {
+        \\    p.isNull2() && p.toUIntNative2() == 0
+        \\}
+        \\
+        \\func asMarker(p: CPointer<UInt8>): PtrMarker {
+        \\    p
+        \\}
+        \\
+        \\func zeroPtr(): CPointer<UInt8> {
+        \\    CPointer()
+        \\}
+        \\
+        \\func makePtr(p: CPointer<UInt8>): CPointer<UInt8> {
+        \\    let q: CPointer<UInt8> = CPointer()
+        \\    let r = CPointer<UInt8>(p)
+        \\    let _ = (q, r)
+        \\    CPointer<UInt8>()
+        \\}
+        \\
+        \\func toCString(p: CPointer<UInt8>): CString {
+        \\    let s: CString = CString(p)
+        \\    let t: CString = CString(CPointer())
+        \\    let _ = (s, t)
+        \\    CString(CPointer())
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/builtin/pointer.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("内建扩展/转换意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+
+    const ps = try db.packageState(try db.packageOfFile(f));
+    var found_cpointer_extend = false;
+    for (ps.extends) |ext| {
+        if (ext.target_kind == .builtin and ext.target_kind.builtin == .cpointer) {
+            found_cpointer_extend = true;
+        }
+    }
+    try std.testing.expect(found_cpointer_extend);
+
+    const dot_pos = std.mem.indexOf(u8, src, "p.isNull2").?;
+    const comps = try db.completionsAt(gpa, f, @intCast(dot_pos + 2));
+    defer gpa.free(comps);
+    var has_is_null2 = false;
+    for (comps) |c| {
+        if (std.mem.eql(u8, c.label, "isNull2")) has_is_null2 = true;
+    }
+    try std.testing.expect(has_is_null2);
+
+    try expectDiagContains(
+        \\func badPtrType(): Int64 {
+        \\    CPointer<UInt8>()
+        \\}
+    , "表达式类型与期望类型不兼容");
+    try expectDiagContains(
+        \\func badCStringType(p: CPointer<UInt8>): Int64 {
+        \\    CString(p)
+        \\}
+    , "表达式类型与期望类型不兼容");
+}
+
+test "接口/父类型与具体类型同签名成员按更派生声明消解" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\interface CollectionLike<T> {
+        \\    func isEmpty(): Bool
+        \\    func removeIf(predicate: (T) -> Bool): Unit
+        \\}
+        \\
+        \\struct Box<T> <: CollectionLike<T> {
+        \\    public func isEmpty(): Bool {
+        \\        true
+        \\    }
+        \\
+        \\    public func removeIf(predicate: (T) -> Bool): Unit {
+        \\        let _ = predicate
+        \\    }
+        \\
+        \\    public func append(v: T): Unit {
+        \\        let _ = v
+        \\    }
+        \\
+        \\    public func append<T2>(v: T2): Unit where T2 <: ToString {
+        \\        let _ = v
+        \\    }
+        \\}
+        \\
+        \\open class Base {
+        \\    public open func render(): String {
+        \\        "base"
+        \\    }
+        \\}
+        \\
+        \\class Derived <: Base {
+        \\    public override func render(): String {
+        \\        "derived"
+        \\    }
+        \\}
+        \\
+        \\func useBox(b: Box<Int64>, v: Int64): Bool {
+        \\    b.removeIf({x => x > 0})
+        \\    b.append(v)
+        \\    b.isEmpty()
+        \\}
+        \\
+        \\func useDerived(d: Derived): String {
+        \\    d.render()
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/overload/members.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("成员重载合并意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+
+    // 调用点必须绑定到具体类型与重写后的实现，而非接口/父类声明
+    const box_pos = offsetOf(src, "struct Box<T>");
+    const is_empty_decl = offsetOfFrom(src, box_pos, "func isEmpty") + "func ".len;
+    const is_empty_call = (try db.symbolAt(f, offsetOf(src, "b.isEmpty()") + 2)).?;
+    try std.testing.expectEqual(is_empty_decl, is_empty_call.def_location.?.range.start);
+
+    const remove_if_decl = offsetOfFrom(src, box_pos, "func removeIf") + "func ".len;
+    const remove_if_call = (try db.symbolAt(f, offsetOf(src, "b.removeIf") + 2)).?;
+    try std.testing.expectEqual(remove_if_decl, remove_if_call.def_location.?.range.start);
+
+    const append_decl = offsetOfFrom(src, box_pos, "func append(v: T)") + "func ".len;
+    const append_call = (try db.symbolAt(f, offsetOf(src, "b.append(v)") + 2)).?;
+    try std.testing.expectEqual(append_decl, append_call.def_location.?.range.start);
+
+    const render_decl = offsetOf(src, "override func render") + "override func ".len;
+    const render_call = (try db.symbolAt(f, offsetOf(src, "d.render()") + 2)).?;
+    try std.testing.expectEqual(render_decl, render_call.def_location.?.range.start);
+
+    // 两个互不继承的接口提供同签名默认实现时仍按规范报二义性
+    try expectDiagContains(
+        \\interface Left {
+        \\    func pick(): Int64 {
+        \\        1
+        \\    }
+        \\}
+        \\
+        \\interface Right {
+        \\    func pick(): Int64 {
+        \\        2
+        \\    }
+        \\}
+        \\
+        \\struct Both <: Left & Right {}
+        \\
+        \\func useBoth(b: Both): Int64 {
+        \\    b.pick()
+        \\}
+    , "调用命中多个同等具体的重载候选");
+}
+
+test "数组字面量按 Array 元素类型参与重载匹配与窄化" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\interface U32Collection<T> {}
+        \\
+        \\extend<T> Array<T> <: U32Collection<T> {}
+        \\
+        \\struct SpecialCaseRange {
+        \\    SpecialCaseRange(
+        \\        var codePoint: UInt32,
+        \\        var lower: Array<UInt32>,
+        \\        var title: Array<UInt32>
+        \\    ) {}
+        \\}
+        \\
+        \\func sumAll(values: Array<UInt32>): UInt32 {
+        \\    var sum: UInt32 = 0
+        \\    for (v in values) {
+        \\        sum = sum + v
+        \\    }
+        \\    sum
+        \\}
+        \\
+        \\func collectAll(values: U32Collection<UInt32>): Int64 {
+        \\    0
+        \\}
+        \\
+        \\func buildRange(): SpecialCaseRange {
+        \\    SpecialCaseRange(0x00DF, [0x00DF], [0x0053, 0x0073])
+        \\}
+        \\
+        \\func useSum(): UInt32 {
+        \\    sumAll([0x01, 0x02])
+        \\}
+        \\
+        \\func useCollect(c: U32Collection<UInt32>): Int64 {
+        \\    collectAll([0x01])
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/overload/array_lit.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("数组字面量重载匹配意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+
+    // 元素类型已定为 Int64 的数组实参不能被 Array<UInt32> 形参误匹配
+    try expectDiagContains(
+        \\func takeU32(values: Array<UInt32>): Int64 {
+        \\    0
+        \\}
+        \\
+        \\func passI64(values: Array<Int64>): Int64 {
+        \\    takeU32(values)
+        \\}
+    , "未找到匹配实参列表的函数重载");
+
+    // 匹配成功后数组字面量元素按目标元素类型 UInt32 重检（超出 UInt32 表示范围的哨兵值报错）
+    try expectDiagContains(
+        \\struct SpecialCaseRange {
+        \\    SpecialCaseRange(var codePoint: UInt32, var lower: Array<UInt32>) {}
+        \\}
+        \\
+        \\func badRange(): SpecialCaseRange {
+        \\    SpecialCaseRange(0x00DF, [0x1_0000_0000])
+        \\}
+    , "整数字面量超出目标整数类型表示范围");
+}
+
 test "Database 位置编码转发" {
     const gpa = std.testing.allocator;
     var db = try Database.init(gpa, .{});
@@ -962,4 +1554,1778 @@ test "Database 位置编码转发" {
     try std.testing.expectEqual(@as(u32, 4), try db.offsetOfEncoded(f, .utf16, .{ .line = 0, .column = 4 }));
     try std.testing.expectEqual(common.EncodedPosition{ .line = 0, .column = 8 }, try db.encodedPositionOf(f, .utf16, 10));
     try std.testing.expectEqual(common.EncodedPosition{ .line = 0, .column = 10 }, try db.encodedPositionOf(f, .utf16, 14));
+}
+
+test "裸 None、一元负号、泛型比较与扩展运算符回归" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\interface EqLike<T> {
+        \\    operator func ==(other: T): Bool
+        \\}
+        \\
+        \\interface EquLike<T> <: EqLike<T> {
+        \\    operator func !=(other: T): Bool {
+        \\        !(this == other)
+        \\    }
+        \\}
+        \\
+        \\interface IterLike<E> <: Iterable<E> {
+        \\    func iterator(): Unit
+        \\}
+        \\
+        \\extend Int64 <: EquLike<Int64> {
+        \\    public operator func ==(other: Int64): Bool {
+        \\        true
+        \\    }
+        \\}
+        \\
+        \\class Box<T> {
+        \\    public var v: T
+        \\    public init(v: T) {
+        \\        this.v = v
+        \\    }
+        \\}
+        \\
+        \\extend<T> Box<T> <: EquLike<Box<T>> where T <: EquLike<T> {
+        \\    public operator func ==(other: Box<T>): Bool {
+        \\        this.v == other.v
+        \\    }
+        \\}
+        \\
+        \\func loop(size: Int64): Unit {
+        \\    for (i in 0..size) {
+        \\        let _ = i
+        \\    }
+        \\}
+        \\
+        \\func iterParam<T>(names: T): Unit where T <: IterLike<Int64> {
+        \\    for (name in names) {
+        \\        let _ = name
+        \\    }
+        \\}
+        \\
+        \\func noneReturn(o: ?Int64): ?Int64 {
+        \\    match (o) {
+        \\        case Some(v) => Some(v)
+        \\        case None => None
+        \\    }
+        \\}
+        \\
+        \\func someLet(): ?Int64 {
+        \\    let x: ?Int64 = Some(1)
+        \\    x
+        \\}
+        \\
+        \\func someRet(): ?Int64 {
+        \\    Some(1)
+        \\}
+        \\
+        \\func noneLet(): ?Int64 {
+        \\    let x: ?Int64 = None
+        \\    x
+        \\}
+        \\
+        \\struct SearchResult<K, V> {
+        \\    SearchResult(var key: K, var value: ?V) {}
+        \\}
+        \\
+        \\func makeSearch(): SearchResult<Int64, Int64> {
+        \\    SearchResult<Int64, Int64>(1, None)
+        \\}
+        \\
+        \\func negUnsigned(num: UInt64): Int8 {
+        \\    Int8(-num)
+        \\}
+        \\
+        \\extend Rune {
+        \\    public static func fromUtf8(arr: Array<UInt8>, index: Int64): (Rune, Int64) {
+        \\        (r'a', 0)
+        \\    }
+        \\}
+        \\
+        \\func useRune(arr: Array<UInt8>): Rune {
+        \\    Rune.fromUtf8(arr, 0)[0]
+        \\}
+        \\
+        \\class Foo<T> {
+        \\    public init() {}
+        \\}
+        \\
+        \\extend<T> Foo<T> <: EquLike<Foo<T>> where T <: EquLike<T> {
+        \\    public operator func ==(other: Foo<T>): Bool {
+        \\        true
+        \\    }
+        \\
+        \\    public operator func !=(other: Foo<T>): Bool {
+        \\        !(this == other)
+        \\    }
+        \\}
+        \\
+        \\extend<T> Array<T> <: EquLike<Array<T>> where T <: EquLike<T> {
+        \\    public operator func ==(other: Array<T>): Bool {
+        \\        this[0] == other[0]
+        \\    }
+        \\
+        \\    public operator func !=(other: Array<T>): Bool {
+        \\        this[0..this.size] == other[0..other.size]
+        \\    }
+        \\}
+        \\
+        \\func useArrayEq(a: Array<Int64>, b: Array<Int64>): Bool {
+        \\    a == b
+        \\}
+        \\
+        \\struct PairWrapper<A, B> {
+        \\    PairWrapper(public var tuple: (A, B)) {}
+        \\}
+        \\
+        \\extend<A, B> PairWrapper<A, B> <: EquLike<PairWrapper<A, B>> where A <: EquLike<A>, B <: EquLike<B> {
+        \\    public operator func ==(other: PairWrapper<A, B>): Bool {
+        \\        this.tuple == other.tuple
+        \\    }
+        \\
+        \\    public operator func !=(other: PairWrapper<A, B>): Bool {
+        \\        this.tuple != other.tuple
+        \\    }
+        \\}
+        \\
+        \\extend<T> Array<T> where T <: EquLike<T> {
+        \\    func minValue() {
+        \\        var result = this[0]
+        \\        for (e in this) {
+        \\            if (e == result) {
+        \\                result = e
+        \\            }
+        \\        }
+        \\        result
+        \\    }
+        \\}
+        \\
+        \\func compareMin(dg: Int64, dn: Int64, rt: Int64): Bool {
+        \\    let values: Array<Int64> = [dn, rt]
+        \\    dg <= values.minValue()
+        \\}
+        \\
+        \\func compareParam<T>(a: T, b: T): Bool where T <: EquLike<T> {
+        \\    a != b
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/regression/types.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("类型系统回归意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "源码 std.core 直接 prim 扩展在其他包可见" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const core_src =
+        \\package std.core
+        \\
+        \\public interface Any {}
+        \\public open class Object <: Any {}
+        \\public interface ToString {}
+        \\public struct String <: ToString {}
+        \\public struct Array<T> {}
+        \\public enum Option<T> {
+        \\    Some(T)
+        \\    | None
+        \\}
+        \\public interface Iterable<E> {}
+        \\public struct Range<T> <: Iterable<T> {}
+        \\public open class Exception <: ToString {}
+        \\public open class Error <: ToString {}
+        \\
+        \\extend Int64 {
+        \\    public static func twice(v: Int64): Int64 {
+        \\        v * 2
+        \\    }
+        \\}
+        \\
+        \\extend Rune {
+        \\    public static func fromUtf8(arr: Array<UInt8>, index: Int64): (Rune, Int64) {
+        \\        (r'a', 0)
+        \\    }
+        \\}
+    ;
+    _ = try db.addWorkspaceFile("/std/core/core.cj", core_src, .{});
+    const s_std = try db.strings.intern("std");
+    const s_core = try db.strings.intern("core");
+    const core_pkg = try db.pkg_interner.internPackage(null, &.{ s_std, s_core });
+    _ = try db.packageState(core_pkg);
+
+    const app_src =
+        \\package app
+        \\
+        \\public func useTwice(v: Int64): Int64 {
+        \\    Int64.twice(v)
+        \\}
+        \\
+        \\public func useRune(arr: Array<UInt8>): Rune {
+        \\    Rune.fromUtf8(arr, 0)[0]
+        \\}
+        \\
+        \\public func loop(size: Int64): Unit {
+        \\    for (i in 0..size) {
+        \\        let _ = i
+        \\    }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/core_ext/app.cj", app_src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("std.core 直接扩展意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "同目标多个 extend 的成员在类型体内支持无限定访问" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\class Counter {
+        \\    var value: Int64 = 0
+        \\    init() {}
+        \\}
+        \\
+        \\extend Counter {
+        \\    func bump(): Int64 {
+        \\        value = value + 1
+        \\        value
+        \\    }
+        \\}
+        \\
+        \\extend Counter {
+        \\    func bumpTwice(): Int64 {
+        \\        bump()
+        \\        bump()
+        \\    }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/extend_sibling/counter.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("同目标 extend 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "When 顶层同名函数按目标 OS 二选一且重复定义诊断为 0" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[os == "Linux"]
+        \\public func hostKind(): String {
+        \\    "linux"
+        \\}
+        \\
+        \\@When[os == "Windows"]
+        \\public func hostKind(): String {
+        \\    "windows"
+        \\}
+    ;
+
+    var db_linux = try Database.init(gpa, .{});
+    defer db_linux.deinit();
+    const f_linux = try db_linux.addWorkspaceFile("/when_top/linux.cj", src, .{});
+    const ps_linux = try db_linux.packageState(try db_linux.packageOfFile(f_linux));
+    try std.testing.expectEqual(@as(usize, 1), ps_linux.file_defs.get(f_linux).?.len);
+    const s_host = try db_linux.strings.intern("hostKind");
+    const linux_exports = ps_linux.lookupTop(s_host);
+    try std.testing.expectEqual(@as(usize, 1), linux_exports.len);
+    const linux_export_entry = try db_linux.getDef(linux_exports[0].def);
+    try std.testing.expectEqual(@as(u32, 0), linux_export_entry.origin.?.top_item.item.index());
+    const linux_diags = try db_linux.allDiagnostics(gpa, f_linux);
+    defer gpa.free(linux_diags);
+    for (linux_diags) |d| {
+        std.debug.print("Linux @When 顶层函数意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), linux_diags.len);
+
+    var db_windows = try Database.init(gpa, .{ .target = .{ .os = .windows } });
+    defer db_windows.deinit();
+    const f_windows = try db_windows.addWorkspaceFile("/when_top/windows.cj", src, .{});
+    const ps_windows = try db_windows.packageState(try db_windows.packageOfFile(f_windows));
+    try std.testing.expectEqual(@as(usize, 1), ps_windows.file_defs.get(f_windows).?.len);
+    const s_host_win = try db_windows.strings.intern("hostKind");
+    const windows_exports = ps_windows.lookupTop(s_host_win);
+    try std.testing.expectEqual(@as(usize, 1), windows_exports.len);
+    const windows_export_entry = try db_windows.getDef(windows_exports[0].def);
+    try std.testing.expectEqual(@as(u32, 1), windows_export_entry.origin.?.top_item.item.index());
+    const windows_diags = try db_windows.allDiagnostics(gpa, f_windows);
+    defer gpa.free(windows_diags);
+    for (windows_diags) |d| {
+        std.debug.print("Windows @When 顶层函数意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), windows_diags.len);
+}
+
+test "When 同名成员按 OS 过滤且 member_idx 保留原 HIR 下标" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\public class HostName {
+        \\    @When[os == "Linux"]
+        \\    public func kind(): String {
+        \\        "linux"
+        \\    }
+        \\
+        \\    @When[os == "Windows"]
+        \\    public func kind(): String {
+        \\        "windows"
+        \\    }
+        \\}
+    ;
+
+    var db_linux = try Database.init(gpa, .{});
+    defer db_linux.deinit();
+    const f_linux = try db_linux.addWorkspaceFile("/when_member/linux.cj", src, .{});
+    const ps_linux = try db_linux.packageState(try db_linux.packageOfFile(f_linux));
+    const s_class = try db_linux.strings.intern("HostName");
+    const class_def = ps_linux.lookupTop(s_class)[0].def;
+    const class_entry = try db_linux.getDef(class_def);
+    try std.testing.expectEqual(@as(usize, 1), class_entry.members.len);
+    const linux_member = try db_linux.getDef(class_entry.members[0]);
+    try std.testing.expectEqual(@as(u32, 0), linux_member.origin.?.member.member_idx);
+    const linux_diags = try db_linux.allDiagnostics(gpa, f_linux);
+    defer gpa.free(linux_diags);
+    try std.testing.expectEqual(@as(usize, 0), linux_diags.len);
+
+    var db_windows = try Database.init(gpa, .{ .target = .{ .os = .windows } });
+    defer db_windows.deinit();
+    const f_windows = try db_windows.addWorkspaceFile("/when_member/windows.cj", src, .{});
+    const ps_windows = try db_windows.packageState(try db_windows.packageOfFile(f_windows));
+    const s_class_win = try db_windows.strings.intern("HostName");
+    const class_def_win = ps_windows.lookupTop(s_class_win)[0].def;
+    const class_entry_win = try db_windows.getDef(class_def_win);
+    try std.testing.expectEqual(@as(usize, 1), class_entry_win.members.len);
+    const windows_member = try db_windows.getDef(class_entry_win.members[0]);
+    try std.testing.expectEqual(@as(u32, 1), windows_member.origin.?.member.member_idx);
+    const windows_diags = try db_windows.allDiagnostics(gpa, f_windows);
+    defer gpa.free(windows_diags);
+    try std.testing.expectEqual(@as(usize, 0), windows_diags.len);
+}
+
+test "When 标注 import 按条件生效、逻辑组合求值" {
+    const gpa = std.testing.allocator;
+    const lib_src =
+        \\package demo.whenlib
+        \\
+        \\public func ping(): Int64 {
+        \\    1
+        \\}
+        \\
+        \\public func pong(): Int64 {
+        \\    2
+        \\}
+    ;
+    const user_src =
+        \\package whenuser
+        \\
+        \\@When[backend == "cjnative" && (os == "Windows" || os == "Linux")]
+        \\import demo.whenlib.ping
+        \\
+        \\@When[os == "Linux"]
+        \\import demo.whenlib.pong
+        \\
+        \\public func usePing(): Int64 {
+        \\    ping()
+        \\}
+    ;
+
+    var db_linux = try Database.init(gpa, .{});
+    defer db_linux.deinit();
+    _ = try db_linux.addWorkspaceFile("/when_import/lib.cj", lib_src, .{});
+    const f_user = try db_linux.addWorkspaceFile("/when_import/main.cj", user_src, .{});
+    const s_ping = try db_linux.strings.intern("ping");
+    const s_pong = try db_linux.strings.intern("pong");
+    const linux_rd = try db_linux.resolve(f_user);
+    try std.testing.expect(linux_rd.explicit_imports.get(s_ping) != null);
+    try std.testing.expect(linux_rd.explicit_imports.get(s_pong) != null);
+    const linux_diags = try db_linux.allDiagnostics(gpa, f_user);
+    defer gpa.free(linux_diags);
+    for (linux_diags) |d| {
+        std.debug.print("活跃 @When import 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), linux_diags.len);
+
+    var db_windows = try Database.init(gpa, .{ .target = .{ .os = .windows } });
+    defer db_windows.deinit();
+    _ = try db_windows.addWorkspaceFile("/when_import/lib.cj", lib_src, .{});
+    const f_user_win = try db_windows.addWorkspaceFile("/when_import/main.cj", user_src, .{});
+    const s_ping_win = try db_windows.strings.intern("ping");
+    const s_pong_win = try db_windows.strings.intern("pong");
+    const windows_rd = try db_windows.resolve(f_user_win);
+    try std.testing.expect(windows_rd.explicit_imports.get(s_ping_win) != null);
+    try std.testing.expect(windows_rd.explicit_imports.get(s_pong_win) == null);
+    try std.testing.expectEqual(@as(usize, 0), windows_rd.diagnostics.len);
+}
+
+test "When 非活跃分支函数体未定义标识符不产生诊断" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[os == "Windows"]
+        \\public func windowsOnly(): Int64 {
+        \\    missingIdentifier + 1
+        \\}
+        \\
+        \\@When[os != "Windows"]
+        \\public func portable(): Int64 {
+        \\    1
+        \\}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_body/no_diag.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("非活跃 @When 分支意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "When 未知条件键产生诊断且被修饰声明被过滤" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[arch == "aarch64"]
+        \\public func armOnly(): Int64 {
+        \\    1
+        \\}
+        \\
+        \\@When[unknownKey == "value"]
+        \\public func unknownCondition(): Int64 {
+        \\    2
+        \\}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_unknown/unknown.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+    const s_arm = try db.strings.intern("armOnly");
+    const s_unknown = try db.strings.intern("unknownCondition");
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(s_arm).len);
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(s_unknown).len);
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var unknown_diags: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err and std.mem.indexOf(u8, d.message, "unknownKey") != null) unknown_diags += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), unknown_diags);
+}
+
+test "When 内置取值非法产生 error 诊断且声明被过滤" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[os == "Plan9"]
+        \\public func badOs(): Int64 {
+        \\    1
+        \\}
+        \\
+        \\@When[os != "Plan9"]
+        \\public func badOsNe(): Int64 {
+        \\    2
+        \\}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_os_value/bad.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("badOs")).len);
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("badOsNe")).len);
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var value_errors: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err and std.mem.indexOf(u8, d.message, "Plan9") != null) value_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), value_errors);
+}
+
+test "When debug 与 test 条件按配置求值" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[debug]
+        \\public func debugOnly(): Int64 {
+        \\    1
+        \\}
+        \\
+        \\@When[!debug]
+        \\public func releaseOnly(): Int64 {
+        \\    2
+        \\}
+        \\
+        \\@When[test]
+        \\public func testOnly(): Int64 {
+        \\    3
+        \\}
+        \\
+        \\@When[!test]
+        \\public func normalOnly(): Int64 {
+        \\    4
+        \\}
+    ;
+    var db = try Database.init(gpa, .{ .when = .{ .default = .{ .debug = true } } });
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_debug/debug.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("debugOnly")).len);
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("releaseOnly")).len);
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("testOnly")).len);
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("normalOnly")).len);
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "When cjc_version 按版本比较求值" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[cjc_version >= "0.0.1"]
+        \\public func geVersion(): Int64 {
+        \\    1
+        \\}
+        \\
+        \\@When[cjc_version > "0.0.1"]
+        \\public func gtVersion(): Int64 {
+        \\    2
+        \\}
+        \\
+        \\@When[cjc_version == "0.0.01"]
+        \\public func eqVersion(): Int64 {
+        \\    3
+        \\}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_version/version.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("geVersion")).len);
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("gtVersion")).len);
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("eqVersion")).len);
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "When 自定义条件键按配置求值并对可能取值外取值告警" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[platform == "dsp"]
+        \\public func onDsp(): Int64 {
+        \\    1
+        \\}
+        \\
+        \\@When[platform == "cpu"]
+        \\public func onCpu(): Int64 {
+        \\    2
+        \\}
+    ;
+    const config: DatabaseConfig = .{ .when = .{ .default = .{ .custom = &.{
+        .{ .name = "platform", .possible_values = &.{ "dsp", "gpu" }, .value = "dsp" },
+    } } } };
+    var db = try Database.init(gpa, config);
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_custom/custom.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("onDsp")).len);
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("onCpu")).len);
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var warnings: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .warning and std.mem.indexOf(u8, d.message, "cpu") != null) warnings += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), warnings);
+}
+
+test "When 逐文件配置覆盖默认取值" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[os == "Windows"]
+        \\public func winOnly(): Int64 {
+        \\    1
+        \\}
+    ;
+    const config: DatabaseConfig = .{ .when = .{ .files = &.{
+        .{ .path = "/when_file/win.cj", .values = .{ .os = "Windows" } },
+    } } };
+    var db = try Database.init(gpa, config);
+    defer db.deinit();
+    const f_win = try db.addWorkspaceFile("/when_file/win.cj", src, .{});
+    const ps_win = try db.packageState(try db.packageOfFile(f_win));
+    const win_defs = ps_win.file_defs.get(f_win);
+    try std.testing.expectEqual(@as(usize, 1), if (win_defs) |defs| defs.len else 0);
+    const diags_win = try db.allDiagnostics(gpa, f_win);
+    defer gpa.free(diags_win);
+    try std.testing.expectEqual(@as(usize, 0), diags_win.len);
+
+    const f_linux = try db.addWorkspaceFile("/when_file/linux.cj", src, .{});
+    const ps_linux = try db.packageState(try db.packageOfFile(f_linux));
+    const linux_defs = ps_linux.file_defs.get(f_linux);
+    try std.testing.expectEqual(@as(usize, 0), if (linux_defs) |defs| defs.len else 0);
+    const diags_linux = try db.allDiagnostics(gpa, f_linux);
+    defer gpa.free(diags_linux);
+    try std.testing.expectEqual(@as(usize, 0), diags_linux.len);
+}
+
+test "When 配置取值非法产生 error 诊断" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\public func plain(): Int64 {
+        \\    1
+        \\}
+    ;
+    const config: DatabaseConfig = .{ .when = .{ .default = .{ .os = "Plan9", .cjc_version = "1.0" } } };
+    var db = try Database.init(gpa, config);
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_bad_config/bad.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var os_errors: usize = 0;
+    var version_errors: usize = 0;
+    for (diags) |d| {
+        if (d.severity != .err) continue;
+        if (std.mem.indexOf(u8, d.message, "Plan9") != null) os_errors += 1;
+        if (std.mem.indexOf(u8, d.message, "1.0") != null) version_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), os_errors);
+    try std.testing.expectEqual(@as(usize, 1), version_errors);
+}
+
+test "When 过滤块内局部声明" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\main(): Int64 {
+        \\    @When[os == "Linux"]
+        \\    let a = 1
+        \\    @When[os == "Windows"]
+        \\    let b = 2
+        \\    return a
+        \\}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_stmt/stmt.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("局部声明 @When 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "When 过滤函数形参" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\func pick(@When[os == "Linux"] x: Int64, @When[os == "Windows"] y: Int64): Int64 {
+        \\    x
+        \\}
+        \\
+        \\main(): Int64 {
+        \\    pick(1)
+        \\}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_param/param.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("形参 @When 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "When 重复注解产生 error 诊断" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[os == "Linux"]
+        \\@When[arch == "x86_64"]
+        \\public func twice(): Int64 {
+        \\    1
+        \\}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_dup/dup.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var duplicate_errors: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err and std.mem.indexOf(u8, d.message, "重复的注解") != null) duplicate_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), duplicate_errors);
+}
+
+test "When 条件表达式非法产生诊断且被过滤" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[os]
+        \\public func bareKey(): Int64 {
+        \\    1
+        \\}
+        \\
+        \\@When["Linux"]
+        \\public func bareString(): Int64 {
+        \\    2
+        \\}
+        \\
+        \\@When
+        \\public func noCondition(): Int64 {
+        \\    3
+        \\}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_bad_expr/bad.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("bareKey")).len);
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("bareString")).len);
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("noCondition")).len);
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var condition_errors: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err) condition_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), condition_errors);
+}
+
+test "When 宏调用输入中的 @When 产生 error 诊断并过滤整棵子树" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@Derive[ToString]
+        \\@When[os == "Windows"]
+        \\public class MacroWrapped {}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_macro/input.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("MacroWrapped")).len);
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var macro_errors: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err and std.mem.indexOf(u8, d.message, "宏展开") != null) macro_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), macro_errors);
+}
+
+test "When 位于宏调用之前的条件正常求值" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[os == "Linux"]
+        \\@Derive[ToString]
+        \\public class MacroKept {}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_macro/before.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("MacroKept")).len);
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("宏调用前 @When 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "When 注解变更触发包结构重建" {
+    const gpa = std.testing.allocator;
+    const src = "@When[os == \"Linux\"]\npublic func whenFingerprint(): Int64 {\n    1\n}\n";
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_fingerprint/fp.cj", src, .{});
+    const ps_before = try db.packageState(try db.packageOfFile(f));
+    try std.testing.expectEqual(@as(usize, 1), ps_before.lookupTop(try db.strings.intern("whenFingerprint")).len);
+
+    const start = std.mem.indexOf(u8, src, "Linux").?;
+    try db.updateFile(f, &.{.{
+        .range = .{ .start = @intCast(start), .end = @intCast(start + "Linux".len) },
+        .new_text = "macOS",
+    }});
+    const ps_after = try db.packageState(try db.packageOfFile(f));
+    try std.testing.expectEqual(@as(usize, 0), ps_after.lookupTop(try db.strings.intern("whenFingerprint")).len);
+}
+
+test "extend 成员有效可见性按目标类型封顶并用于跨包访问检查" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const lib_src =
+        \\package demo.vis
+        \\
+        \\abstract class SecretKey {}
+        \\class TypedKey <: SecretKey {}
+        \\extend SecretKey {
+        \\    public static func create(): SecretKey {
+        \\        TypedKey()
+        \\    }
+        \\}
+    ;
+    const lib_file = try db.addWorkspaceFile("/vis_t/lib.cj", lib_src, .{});
+    const lib_pkg = try db.packageOfFile(lib_file);
+    const ps_lib = try db.packageState(lib_pkg);
+
+    const other_src =
+        \\package demo.other
+        \\public func noop() {}
+    ;
+    const other_file = try db.addWorkspaceFile("/vis_t/other.cj", other_src, .{});
+    const other_pkg = try db.packageOfFile(other_file);
+    const ps_other = try db.packageState(other_pkg);
+
+    const s_secret = try db.strings.intern("SecretKey");
+    const secret_def = ps_lib.lookupTop(s_secret)[0].def;
+    const s_create = try db.strings.intern("create");
+    var create_def: ?DefId = null;
+    for (ps_lib.extends) |ext| {
+        if (ext.target_kind != .nominal) continue;
+        if (!DefId.eql(ext.target_kind.nominal, secret_def)) continue;
+        const ext_entry = try db.getDef(ext.def);
+        for (ext_entry.members) |m| {
+            if ((try db.getDef(m)).name == s_create) create_def = m;
+        }
+    }
+    const create = create_def.?;
+    const create_entry = try db.getDef(create);
+    try std.testing.expectEqual(Visibility.public, create_entry.declared_vis);
+    try std.testing.expectEqual(Visibility.internal, create_entry.effective_vis);
+
+    const same_ctx: AccessContext = .{
+        .module_id = ps_lib.module_id,
+        .pkg_id = lib_pkg,
+        .file_id = lib_file,
+    };
+    const other_ctx: AccessContext = .{
+        .module_id = ps_other.module_id,
+        .pkg_id = other_pkg,
+        .file_id = other_file,
+    };
+    try std.testing.expect(try access.checkAccess(&db, create, null, same_ctx));
+    try std.testing.expect(!try access.checkAccess(&db, create, null, other_ctx));
+
+    // 公开签名引用 internal 目标类型的 extend 成员不产生暴露诊断。
+    const create_sig = try db.callableHeaderSig(.{ .def = create });
+    try std.testing.expectEqual(@as(?DefId, null), try access.checkVisibilityExposure(&db, create, create_sig.explicit_ret.?));
+    const diags = try db.allDiagnostics(gpa, lib_file);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("extend 可见性意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "类型形参上界、父接口与泛型基类字段具体化的枚举模式匹配" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.pattern
+        \\
+        \\interface Part {}
+        \\
+        \\enum Color <: Part {
+        \\    | Red
+        \\    | Green(Int64)
+        \\
+        \\    func code(): Int64 {
+        \\        match (this) {
+        \\            case Green(n) => n
+        \\            case Red => 0
+        \\        }
+        \\    }
+        \\}
+        \\
+        \\func describe<T>(value: T): Int64 where T <: Color {
+        \\    match (value) {
+        \\        case Green(n) => n
+        \\        case Red => 0
+        \\    }
+        \\}
+        \\
+        \\func describePart(part: Part): Int64 {
+        \\    match (part) {
+        \\        case Green(n) => n
+        \\        case Red => 0
+        \\    }
+        \\}
+        \\
+        \\open class Holder<T> {
+        \\    let payload: T
+        \\    init(payload: T) {
+        \\        this.payload = payload
+        \\    }
+        \\}
+        \\
+        \\class ColorHolder <: Holder<Color> {
+        \\    init(payload: Color) {
+        \\        super(payload)
+        \\    }
+        \\
+        \\    func extract(): Int64 {
+        \\        match (payload) {
+        \\            case Green(n) => n
+        \\            case Red => 0
+        \\        }
+        \\    }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/pattern/enum.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("枚举模式意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "父类型 extend、prim 同目标 extend 与类型形参限定符调用" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.ext
+        \\
+        \\interface Base {
+        \\    func base(): Int64
+        \\}
+        \\
+        \\open class Parent <: Base {
+        \\    public func base(): Int64 { 1 }
+        \\}
+        \\
+        \\extend Parent {
+        \\    func parentExt(): Int64 { 2 }
+        \\}
+        \\
+        \\class Child <: Parent {
+        \\    public func use(): Int64 { parentExt() }
+        \\}
+        \\
+        \\interface Wrap<T> {
+        \\    func wrapShl(y: UInt64): T
+        \\}
+        \\
+        \\extend Int8 <: Wrap<Int8> {
+        \\    public func wrapShl(y: UInt64): Int8 { 0 }
+        \\}
+        \\
+        \\extend Int8 {
+        \\    func useSibling(y: UInt64): Int8 { wrapShl(y) }
+        \\}
+        \\
+        \\func primUse(): Int8 { Int8(1).useSibling(2) }
+    ;
+    const f = try db.addWorkspaceFile("/extend_lookup/members.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("扩展继承查找意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "类型形参静态限定符与显式导入枚举构造器" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const color_src =
+        \\package demo.color
+        \\
+        \\public enum Color {
+        \\    | RED
+        \\    | GREEN
+        \\}
+    ;
+    const lib_src =
+        \\package demo.lib
+        \\
+        \\public interface Parsable<T> {
+        \\    static func fromFloat64(x: Float64): T
+        \\}
+        \\
+        \\public class Num <: Parsable<Num> {
+        \\    public init() {}
+        \\    public static func fromFloat64(x: Float64): Num { Num() }
+        \\}
+        \\
+        \\public func parse<T>(x: Float64): T where T <: Parsable<T> {
+        \\    T.fromFloat64(x)
+        \\}
+        \\
+        \\public class Iter<T> {
+        \\    public init() {}
+        \\    public func map<R>(f: (T) -> R): Iter<R> { Iter<R>() }
+        \\}
+        \\
+        \\public func useMap(it: Iter<Int64>): Iter<String> {
+        \\    it.map<String> { _ => "v" }
+        \\}
+    ;
+    const use_src =
+        \\package demo.use
+        \\
+        \\import demo.color.Color as C
+        \\import demo.lib.*
+        \\
+        \\func pick(): C { RED }
+        \\
+        \\func run(): Int64 {
+        \\    let n = parse<Num>(1.0)
+        \\    let it = useMap(Iter<Int64>())
+        \\    1
+        \\}
+    ;
+    _ = try db.addWorkspaceFile("/typequal/color.cj", color_src, .{});
+    _ = try db.addWorkspaceFile("/typequal/lib.cj", lib_src, .{});
+    const f = try db.addWorkspaceFile("/typequal/use.cj", use_src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("类型形参/枚举导入意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "Rune 到 UInt8、Float16 字面量、Int64 比较与 CPointer 类型别名构造" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.literal
+        \\
+        \\let ascii: UInt8 = 'A'
+        \\let half: Float16 = 0.0
+        \\
+        \\type Ptr = CPointer<Int64>
+        \\
+        \\func makePtr(): Ptr {
+        \\    Ptr()
+        \\}
+        \\
+        \\func nonNegative(idx: Int64): Bool {
+        \\    idx >= 0
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/literal/infer.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("字面量/别名意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "单字符字符串字面量可初始化 Rune、Byte 与 String" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\let ascii: UInt8 = 'A'
+        \\let lineBreak: Rune = '\n'
+        \\let text: String = 'A'
+        \\var byte: UInt8 = 0
+        \\
+        \\func assignByte(): Unit {
+        \\    byte = 'B'
+        \\}
+        \\
+        \\func classify(r: Rune): Int64 {
+        \\    match (r) {
+        \\        case 'A' => 1
+        \\        case _ => 0
+        \\    }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/literal/char_ok.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("单字符字符串字面量意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "rune 字面量与不匹配目标类型不接受单字符字符串字面量" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\func takeU8(x: UInt8): Unit {}
+        \\
+        \\func bad(): Unit {
+        \\    let a: UInt8 = r'A'
+        \\    let b: Int64 = 'A'
+        \\    let c: Rune = 'ab'
+        \\    takeU8('A')
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/literal/char_bad.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var errors: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err) errors += 1;
+    }
+    try std.testing.expect(errors >= 4);
+}
+
+test "未初始化 let 只允许初始化一次且分支合流正确" {
+    const gpa = std.testing.allocator;
+
+    const dup_src =
+        \\func dup(): Unit {
+        \\    let a: String
+        \\    a = "1"
+        \\    a = "2"
+        \\}
+    ;
+    var db_dup = try Database.init(gpa, .{});
+    defer db_dup.deinit();
+    const f_dup = try db_dup.addWorkspaceFile("/let/dup.cj", dup_src, .{});
+    const diags_dup = try db_dup.allDiagnostics(gpa, f_dup);
+    defer gpa.free(diags_dup);
+    var dup_errors: usize = 0;
+    for (diags_dup) |d| {
+        if (d.severity == .err) dup_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), dup_errors);
+
+    const branch_src =
+        \\func branches(c: Bool): Unit {
+        \\    let a: String
+        \\    if (c) {
+        \\        a = "1"
+        \\    } else {
+        \\        a = "2"
+        \\    }
+        \\    let b: String
+        \\    if (c) {
+        \\        b = "1"
+        \\    }
+        \\    b = "2"
+        \\    let d: String
+        \\    while (c) {
+        \\        d = "1"
+        \\    }
+        \\}
+    ;
+    var db_branch = try Database.init(gpa, .{});
+    defer db_branch.deinit();
+    const f_branch = try db_branch.addWorkspaceFile("/let/branch.cj", branch_src, .{});
+    const diags_branch = try db_branch.allDiagnostics(gpa, f_branch);
+    defer gpa.free(diags_branch);
+    var branch_errors: usize = 0;
+    for (diags_branch) |d| {
+        if (d.severity == .err) branch_errors += 1;
+    }
+    // 仅 while 循环体内对未初始化 let 的赋值（第二次迭代）产生错误，分支合流不误报。
+    try std.testing.expectEqual(@as(usize, 1), branch_errors);
+}
+
+test "尾随闭包在匹配期淘汰非函数类型形参候选" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\class Lazy {
+        \\    init(value: Int64) {}
+        \\    init(fun: () -> Int64) {}
+        \\}
+        \\
+        \\class Strict {
+        \\    init(value: Int64) {}
+        \\}
+        \\
+        \\func makeLazy(): Lazy {
+        \\    Lazy { => 1 }
+        \\}
+        \\
+        \\func makeStrict(): Strict {
+        \\    Strict { => 1 }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/overload/trailing.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var trailing_errors: usize = 0;
+    for (diags) |d| {
+        // 只有 `Strict { ... }` 没有函数类型候选，应当报错；`Lazy` 只能命中函数类型构造器。
+        if (d.severity == .err) trailing_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), trailing_errors);
+}
+
+test "RawArray 构造调用没有构造器模型" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\func makeRaw(): RawArray<Int64> {
+        \\    RawArray<Int64>()
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/rawarray/ctor.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var errors: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err) errors += 1;
+    }
+    try std.testing.expect(errors >= 1);
+}
+
+test "混合基础类型分支不存在唯一最小公共父类型" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\func joins(c: Bool): Unit {
+        \\    let a = if (c) { 1 } else { 2u64 }
+        \\    let b = if (c) { 1i16 } else { 2u8 }
+        \\    let d = if (c) { 1.0f16 } else { 2.0f32 }
+        \\    let e = if (c) { 1 } else { 2 }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/join/mixed.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var join_errors: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err) join_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), join_errors);
+}
+
+test "|| 连接的条件不能引入 let 模式变量" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\func probe(opt: Option<Int64>): Unit {
+        \\    if (let Some(v) <- opt || true) {
+        \\        println(v)
+        \\    }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/condition/or_let.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var or_errors: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err and std.mem.indexOf(u8, d.message, "||") != null) or_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), or_errors);
+}
+
+test "元组字面量逐元素范围校验" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\func probe(): Unit {
+        \\    let x: (UInt8, UInt8) = (1000, 2)
+        \\    let y: (UInt8, UInt8) = (1, 2)
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/tuple/range.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    var range_errors: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err) range_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), range_errors);
+}
+
+test "元组字面量实参窄化到 UInt32 与构造器变长打包" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.tuple_ctor
+        \\
+        \\class WeightTable<T> {
+        \\    WeightTable(let choices: Array<(UInt64, T)>) {}
+        \\}
+        \\
+        \\func direct(): WeightTable<(Int64) -> Int64> {
+        \\    WeightTable<(Int64) -> Int64>(
+        \\        (4, { x: Int64 => x }),
+        \\        (4, { x: Int64 => x })
+        \\    )
+        \\}
+        \\
+        \\func arrayLiteral(): WeightTable<(Int64) -> Int64> {
+        \\    WeightTable<(Int64) -> Int64>([(4, { x: Int64 => x })])
+        \\}
+        \\
+        \\func whileThenMinus(): Int64 {
+        \\    var idx: Int64 = 5
+        \\    while (idx >= 0) {
+        \\        idx -= 1
+        \\    }
+        \\    -1
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/tuple_ctor/infer.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("元组构造器意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "方法尾随闭包无括号调用" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.trailing
+        \\
+        \\class P {
+        \\    public init() {}
+        \\    public func indent(body: () -> Unit): P { this }
+        \\}
+        \\
+        \\func apply(p: P): P {
+        \\    p.indent { }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/trailing/method.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("尾随闭包意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "管道基础调用" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.pipe
+        \\
+        \\func map<T, R>(f: (T) -> R): (T) -> R { f }
+        \\
+        \\func apply(x: Int64): String {
+        \\    x |> map { v: Int64 => "v" }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/pipeline/basic.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("管道基础意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "管道柯里化函数、显式类型实参与重载函数值实参" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.pipe
+        \\
+        \\interface Items<E> {}
+        \\
+        \\interface Walk<E> <: Items<E> {}
+        \\
+        \\struct Coll<T> <: Items<T> {
+        \\    public init() {}
+        \\}
+        \\
+        \\func filter<T>(predicate: (T) -> Bool): (Items<T>) -> Walk<T> {
+        \\    filter<T>(predicate)
+        \\}
+        \\
+        \\func map<T, R>(transform: (T) -> R): (Items<T>) -> Walk<R> {
+        \\    map<T, R>(transform)
+        \\}
+        \\
+        \\func filterMap<T, R>(transform: (T) -> ?R): (Items<T>) -> Walk<R> {
+        \\    filterMap<T, R>(transform)
+        \\}
+        \\
+        \\func first<T>(it: Items<T>): ?T {
+        \\    first<T>(it)
+        \\}
+        \\
+        \\func reduce<T>(combine: (T, T) -> T): (Items<T>) -> ?T {
+        \\    reduce<T>(combine)
+        \\}
+        \\
+        \\func combine(a: Int64, b: Int64): Int64 {
+        \\    a + b
+        \\}
+        \\
+        \\func combine(a: String, b: String): String {
+        \\    a + b
+        \\}
+        \\
+        \\func filterFirst(c: Coll<String>): ?String {
+        \\    c |> filter { n => n == "" } |> first
+        \\}
+        \\
+        \\func explicitMap(m: Coll<(Int64, String)>): ?String {
+        \\    m |> map<(Int64, String), String> { pair => pair[1] } |> first
+        \\}
+        \\
+        \\func filteredMap(c: Coll<Int64>): ?Int64 {
+        \\    c |> filterMap { n => Some(n) } |> first
+        \\}
+        \\
+        \\func overloadedValueArg(c: Coll<Int64>): ?Int64 {
+        \\    c |> reduce(combine)
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/pipeline/curried.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("管道柯里化意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "foreign 函数作为 CFunc 实参" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.cfunc
+        \\
+        \\foreign func nativeGet(path: CString): Int64
+        \\
+        \\func take(f: CFunc<(CString) -> Int64>): Int64 {
+        \\    0
+        \\}
+        \\
+        \\func use(): Int64 {
+        \\    take(nativeGet)
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/cfunc/foreign.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("CFunc 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "嵌套空泛型构造器按外层形参类型实例化" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.nested_ctor
+        \\
+        \\class Box<T> {
+        \\    public init() {}
+        \\}
+        \\
+        \\class Holder<K, V> {
+        \\    public func put(key: K, value: V): V { value }
+        \\}
+        \\
+        \\func someEmpty(): ?Box<Int64> {
+        \\    Some(Box())
+        \\}
+        \\
+        \\func nested(h: Holder<String, Box<Int64>>): Box<Int64> {
+        \\    h.put("x", Box())
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/nested_ctor/main.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("嵌套构造器意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "扩展方法省略返回类型时按尾表达式推断" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.ext_infer
+        \\
+        \\class W<T> {
+        \\    public let v: T
+        \\    public init(v: T) { this.v = v }
+        \\}
+        \\
+        \\class R {
+        \\    public func pick<T>(w: W<T>): T { w.v }
+        \\}
+        \\
+        \\extend R {
+        \\    private func sug<T>(w: W<T>) { this.pick(w) }
+        \\    public func get(): Int8 { sug(W<Int8>(1)) }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/ext_infer/main.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("扩展推断意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "super 与显式泛型构造器的函数实参" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.super_ctor
+        \\
+        \\open class Base {
+        \\    public init(v: ?Object, p: Int64) {}
+        \\}
+        \\
+        \\class Sub<T> <: Base where T <: Object {
+        \\    public init(value: T) {
+        \\        super(Some(value), 0)
+        \\    }
+        \\}
+        \\
+        \\struct Opt<T> {
+        \\    public init(a: Int32, c: () -> Option<T>, d: (T) -> Option<Unit>) {}
+        \\}
+        \\
+        \\class Conn {
+        \\    public func close(): Option<Unit> { None }
+        \\}
+        \\
+        \\func make(): Opt<Conn> {
+        \\    func newConn(): Option<Conn> { None }
+        \\    func closeConn(c: Conn): Option<Unit> { c.close() }
+        \\    Opt<Conn>(1, newConn, closeConn)
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/super_ctor/main.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("super/Options 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "可选链括号边界：括号内 `?` 不外传，字段成员访问按括号整体的 Option 值重新判定接收者" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\class Info {
+        \\    public let returnType: Int64 = 1
+        \\}
+        \\extend<T> Option<T> {
+        \\    public func count(): Int64 {
+        \\        match (this) {
+        \\            case Some(_) => 1
+        \\            case None => 0
+        \\        }
+        \\    }
+        \\}
+        \\func probeParen(g: ?Info): Int64 {
+        \\    (g?.returnType).count()
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/chain/paren_option.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("括号可选链意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "显式类型实参的 `None<Job>` 保留枚举泛型实参，可选链成员调用命中零参重载" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\open class Job {
+        \\    public func poll(): Unit {}
+        \\    public func poll(timeout: Int64): Unit {}
+        \\}
+        \\func probeJob(): Unit {
+        \\    let f = None<Job>
+        \\    let r: ?Unit = f?.poll()
+        \\    let _ = r
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/chain/none_type_args.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("None 类型实参意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "extend 泛型体内无限定成员调用按宿主类型实参替换，元组返回值与模式绑定一致" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\open class BoxIt<K, V> {
+        \\    public func next(): ?(K, V) {
+        \\        None
+        \\    }
+        \\}
+        \\open class Box<K, V> {
+        \\    public func iterator(): BoxIt<K, V> {
+        \\        BoxIt<K, V>()
+        \\    }
+        \\}
+        \\extend<K, V> Box<K, V> {
+        \\    public func probe(): Unit {
+        \\        let it = iterator()
+        \\        let typed: BoxIt<K, V> = it
+        \\        let _ = typed
+        \\        while (let Some(next) <- it.next()) {
+        \\            let pair: (K, V) = next
+        \\            let _ = pair
+        \\        }
+        \\    }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/chain/extend_self_args.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("extend 隐式接收者意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "迭代器接口继承下的泛型函数实参推导" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.iterable_map
+        \\
+        \\interface Iterable<E> {
+        \\    func iterator(): Iterator<E>
+        \\}
+        \\
+        \\interface Hashable {}
+        \\
+        \\interface Equatable<T> {}
+        \\
+        \\extend String <: Hashable & Equatable<String> {}
+        \\
+        \\abstract class Iterator<T> <: Iterable<T> {
+        \\    public func iterator(): Iterator<T> { this }
+        \\}
+        \\
+        \\extend<T> Iterator<T> {
+        \\    public func zip<R>(it: Iterator<R>): Iterator<(T, R)> { throw Exception() }
+        \\}
+        \\
+        \\struct HM<K, V> {}
+        \\
+        \\func collectHashMap<K, V>(it: Iterable<(K, V)>): HM<K, V> where K <: Hashable & Equatable<K> {
+        \\    HM<K, V>()
+        \\}
+        \\
+        \\func f(a: Iterator<String>, b: Iterator<String>): ?HM<String, String> {
+        \\    collectHashMap(a.zip(b))
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/iterable_map/main.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("collectHashMap 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "泛型惰性构造器尾随闭包返回可选值" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.lazy_ctor
+        \\
+        \\enum Thunk<T> {
+        \\    Calculated(T) | Uncalculated(() -> ?T) | EmptyThunk
+        \\}
+        \\
+        \\struct L<T> {
+        \\    let thunk: Thunk<T>
+        \\    init(value: T) { this.thunk = Calculated(value) }
+        \\    init(fun: () -> ?T) { this.thunk = Uncalculated(fun) }
+        \\    init() { this.thunk = EmptyThunk }
+        \\}
+        \\
+        \\func flat<T>(body: () -> L<T>): L<T> {
+        \\    L<T> {
+        \\        var res = body()
+        \\        match (res.thunk) {
+        \\            case Calculated(v) => v
+        \\            case Uncalculated(f) => f()
+        \\            case EmptyThunk => None
+        \\        }
+        \\    }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/lazy_ctor/main.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        std.debug.print("Lazy 构造器意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
 }

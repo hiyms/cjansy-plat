@@ -58,6 +58,10 @@ pub fn computeJoin(
     if (real_tys.items.len == 0) return .{ .ok = TypeInterner.nothing_ty };
     if (real_tys.items.len == 1) return .{ .ok = real_tys.items[0] };
 
+    // 0. 不同基础类型之间不存在唯一最小公共父类型：编译器依赖标准库接口格，两个不同基础类型
+    //    之间存在多个互不统属的极小公共接口，`BatchJoin` 因此返回失败（如 `Int64` 与 `UInt64`）。
+    if (allPrimitiveDistinct(db, real_tys.items)) return .ambiguous_or_none;
+
     // 1. 集合内直接存在涵盖所有元素的上界
     if (try findGreatest(db, file, real_tys.items)) |sup| {
         return .{ .ok = sup };
@@ -156,6 +160,10 @@ pub fn computeJoin(
 
     if (common_supers.items.len == 0) return .{ .ok = any_ty };
     if (try findSmallest(db, file, common_supers.items)) |least| {
+        // 末尾复核：返回类型必须是集合中全部元素的公共父类型（对应编译器 `LessThanAll`）。
+        for (real_tys.items) |t| {
+            if (!try subtype_mod.isSubtype(db, file, t, least, .{})) return .ambiguous_or_none;
+        }
         return .{ .ok = least };
     }
     return .ambiguous_or_none;
@@ -238,6 +246,15 @@ pub fn computeMeet(
     }
 
     return .ambiguous_or_none;
+}
+
+/// 判定集合是否全为基础类型且互不相同（成员已去重，长度大于 1 即代表存在不同基础类型）。
+fn allPrimitiveDistinct(db: *const Database, list: []const TypeId) bool {
+    if (list.len < 2) return false;
+    for (list) |t| {
+        if (db.types.get(t) != .prim) return false;
+    }
+    return true;
 }
 
 /// 判定切片中是否已包含 `target`。

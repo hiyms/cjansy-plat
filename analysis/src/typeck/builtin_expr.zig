@@ -253,7 +253,7 @@ pub fn checkForInExpr(
     var elem_ty: TypeId = TypeInterner.err_ty;
     if (iter_ty == TypeInterner.nothing_ty) {
         try checker.emitDiag(fi.iterable.range(), .err, "for-in 迭代源表达式类型不能为 Nothing");
-    } else if (iter_ty != TypeInterner.err_ty) {
+    } else if (iter_ty != TypeInterner.err_ty and !db.types.hasErr(iter_ty)) {
         // 优先直接识别 Array<T> / Range<T> / VArray<T, $N> / String，再按 Iterable<E> 提升
         switch (db.types.get(iter_ty)) {
             .varray => |va| elem_ty = va.elem,
@@ -275,6 +275,22 @@ pub fn checkForInExpr(
                     }
                 }
             },
+            .type_param => |tp| {
+                if (db.types.known.iterable_iface) |it_def| {
+                    const bounds = try subtype_mod.getTypeParamUpperBounds(db, db.gpa, tp);
+                    defer db.gpa.free(bounds);
+                    for (bounds) |bound| {
+                        const promoted = try subtype_mod.promote(db, db.gpa, file, bound, it_def);
+                        defer db.gpa.free(promoted);
+                        if (promoted.len == 0 or db.types.get(promoted[0]) != .nominal) continue;
+                        const args = db.types.getList(db.types.get(promoted[0]).nominal.args);
+                        if (args.len == 1) {
+                            elem_ty = args[0];
+                            break;
+                        }
+                    }
+                }
+            },
             else => {},
         }
         if (elem_ty == TypeInterner.err_ty) {
@@ -284,7 +300,11 @@ pub fn checkForInExpr(
 
     try checker.checkPattern(fi.pattern, elem_ty);
     if (fi.guard) |g| _ = try checker.checkExpr(g, TypeInterner.bool_ty);
+    const entry_state = try checker.snapshotInitializedLets(checker.scratch.allocator());
+    try checker.markLetsAssignedInLoop(fi.body);
     _ = try checker.synthBlock(fi.body, .unused);
+    // for-in 体可能 0 次执行，循环结束后的初始化状态回到循环之前。
+    try checker.restoreInitializedLets(entry_state);
     checker.setNodeType(fi.id, TypeInterner.unit_ty);
     return TypeInterner.unit_ty;
 }

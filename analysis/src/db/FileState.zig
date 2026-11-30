@@ -135,6 +135,7 @@ pub fn computeDeclFingerprint(
 
 /// 递归哈希单条 `ImportItem` 结构。
 fn hashImport(h: *DualHasher, imp: common.ImportItem) void {
+    hashAnnotations(h, imp.annotations);
     h.tag(if (imp.modifier) |m| @backingInt(m) else 0xFF);
     if (imp.org) |org| {
         h.tag(1);
@@ -163,6 +164,158 @@ fn hashImport(h: *DualHasher, imp: common.ImportItem) void {
 fn hashModifiers(h: *DualHasher, mods: []const common.Modifier) void {
     h.int(@intCast(mods.len));
     for (mods) |m| h.tag(@backingInt(m));
+}
+
+/// 哈希注解列表结构（名称、实参名与实参表达式结构）。
+fn hashAnnotations(h: *DualHasher, annotations: []const common.Annotation) void {
+    h.int(@intCast(annotations.len));
+    for (annotations) |annotation| {
+        h.int(@intCast(annotation.path.len));
+        for (annotation.path) |seg| h.name(seg);
+        h.int(@intCast(annotation.args.len));
+        for (annotation.args) |arg| {
+            if (arg.name) |n| {
+                h.tag(1);
+                h.name(n);
+            } else {
+                h.tag(0);
+            }
+            h.tag(@intFromBool(arg.is_inout));
+            hashConstExpr(h, arg.value);
+        }
+    }
+}
+
+/// 哈希声明项上的注解列表。
+fn hashItemAnnotations(h: *DualHasher, item: *const common.HirItem) void {
+    switch (item.*) {
+        inline else => |payload| hashAnnotations(h, payload.annotations),
+    }
+}
+
+/// 哈希注解实参表达式结构（忽略源码字节区间，保证与位置无关的稳定指纹）。
+fn hashConstExpr(h: *DualHasher, expr: *const common.HirExpr) void {
+    h.tag(@backingInt(std.meta.activeTag(expr.*)));
+    switch (expr.*) {
+        .int_lit => |lit| {
+            h.str(lit.text);
+            if (lit.suffix) |s| {
+                h.tag(1);
+                h.tag(@backingInt(s));
+            } else h.tag(0);
+        },
+        .float_lit => |lit| {
+            h.str(lit.text);
+            if (lit.suffix) |s| {
+                h.tag(1);
+                h.tag(@backingInt(s));
+            } else h.tag(0);
+        },
+        .rune_lit => |lit| {
+            h.int(@intCast(lit.value));
+            h.tag(@intFromBool(lit.is_byte));
+        },
+        .string_lit => |lit| {
+            h.tag(@backingInt(lit.kind));
+            h.str(lit.text);
+        },
+        .bool_lit => |lit| h.tag(@intFromBool(lit.value)),
+        .path => |p| {
+            h.int(@intCast(p.segments.len));
+            for (p.segments) |seg| {
+                h.name(seg.name);
+                h.int(@intCast(seg.type_args.len));
+                for (seg.type_args) |*ta| hashHirType(h, ta);
+            }
+        },
+        .field => |f| {
+            hashConstExpr(h, f.base);
+            h.name(f.name);
+            h.int(@intCast(f.type_args.len));
+            for (f.type_args) |*ta| hashHirType(h, ta);
+            h.tag(@intFromBool(f.base_parenthesized));
+        },
+        .call => |c| {
+            hashConstExpr(h, c.callee);
+            h.tag(@intFromBool(c.base_parenthesized));
+            h.int(@intCast(c.args.len));
+            for (c.args) |arg| {
+                if (arg.name) |n| {
+                    h.tag(1);
+                    h.name(n);
+                } else h.tag(0);
+                h.tag(@intFromBool(arg.is_inout));
+                hashConstExpr(h, arg.value);
+            }
+            if (c.trailing_lambda) |tl| {
+                h.tag(1);
+                hashConstExpr(h, tl);
+            } else h.tag(0);
+        },
+        .index => |idx| {
+            hashConstExpr(h, idx.base);
+            h.tag(@intFromBool(idx.base_parenthesized));
+            h.int(@intCast(idx.indices.len));
+            for (idx.indices) |*i| hashConstExpr(h, i);
+        },
+        .unary => |u| {
+            h.tag(@backingInt(u.op));
+            hashConstExpr(h, u.operand);
+        },
+        .binary => |b| {
+            h.tag(@backingInt(b.op));
+            hashConstExpr(h, b.lhs);
+            hashConstExpr(h, b.rhs);
+        },
+        .tuple_lit => |t| {
+            h.int(@intCast(t.elements.len));
+            for (t.elements) |*el| hashConstExpr(h, el);
+        },
+        .array_lit => |al| {
+            h.int(@intCast(al.elements.len));
+            for (al.elements) |el| {
+                h.tag(@intFromBool(el.spread));
+                hashConstExpr(h, el.value);
+            }
+        },
+        .varray => |va| {
+            hashHirType(h, va.ty);
+            h.int(@intCast(va.args.len));
+            for (va.args) |arg| hashConstExpr(h, arg.value);
+            if (va.trailing_lambda) |tl| {
+                h.tag(1);
+                hashConstExpr(h, tl);
+            } else h.tag(0);
+        },
+        .range_expr => |r| {
+            h.tag(@intFromBool(r.inclusive));
+            if (r.start) |s| {
+                h.tag(1);
+                hashConstExpr(h, s);
+            } else h.tag(0);
+            if (r.end) |e| {
+                h.tag(1);
+                hashConstExpr(h, e);
+            } else h.tag(0);
+            if (r.step) |st| {
+                h.tag(1);
+                hashConstExpr(h, st);
+            } else h.tag(0);
+        },
+        .is_expr => |is_e| {
+            hashConstExpr(h, is_e.operand);
+            hashHirType(h, is_e.ty);
+        },
+        .as_expr => |as_e| {
+            hashConstExpr(h, as_e.operand);
+            hashHirType(h, as_e.ty);
+        },
+        .type_conv => |tc| {
+            hashHirType(h, tc.ty);
+            hashConstExpr(h, tc.value);
+        },
+        else => {},
+    }
 }
 
 /// 哈希泛型形参名称列表。
@@ -223,6 +376,7 @@ fn hashParams(h: *DualHasher, params: []const common.Param) void {
         h.tag(@backingInt(std.meta.activeTag(param)));
         switch (param) {
             .param => |hp| {
+                hashAnnotations(h, hp.annotations);
                 hashModifiers(h, hp.modifiers);
                 h.tag(if (hp.binding) |b| @backingInt(b) else 0xFF);
                 if (hp.name) |n| {
@@ -241,6 +395,7 @@ fn hashParams(h: *DualHasher, params: []const common.Param) void {
                 }
             },
             .macro_call => |pm| {
+                hashAnnotations(h, pm.annotations);
                 h.int(@intCast(pm.call.path.len));
                 for (pm.call.path) |seg| h.name(seg);
                 if (pm.param) |inner| hashParams(h, inner[0..1]);
@@ -274,6 +429,7 @@ fn hashPatternHead(h: *DualHasher, pat: *const common.HirPattern) void {
 /// 哈希单个非局部 `HirItem` 的声明头结构（忽略全部函数体与变量初始化表达式内部）。
 fn hashItemHeader(h: *DualHasher, item: *const common.HirItem) void {
     h.tag(@backingInt(std.meta.activeTag(item.*)));
+    hashItemAnnotations(h, item);
     switch (item.*) {
         .func => |f| {
             hashModifiers(h, f.modifiers);
@@ -431,12 +587,14 @@ fn hashEnumVariantHeader(h: *DualHasher, variant: *const common.EnumVariant) voi
     h.tag(@backingInt(std.meta.activeTag(variant.*)));
     switch (variant.*) {
         .constructor => |c| {
+            hashAnnotations(h, c.annotations);
             h.name(c.name);
             h.int(@intCast(c.payload.len));
             for (c.payload) |el| {
                 switch (el) {
                     .ty => |pt| hashHirType(h, pt.ty),
                     .macro_call => |pm| {
+                        hashAnnotations(h, pm.annotations);
                         h.int(@intCast(pm.call.path.len));
                         for (pm.call.path) |seg| h.name(seg);
                     },
@@ -444,6 +602,7 @@ fn hashEnumVariantHeader(h: *DualHasher, variant: *const common.EnumVariant) voi
             }
         },
         .macro_call => |vm| {
+            hashAnnotations(h, vm.annotations);
             h.int(@intCast(vm.call.path.len));
             for (vm.call.path) |seg| h.name(seg);
             if (vm.constructor) |inner| hashEnumVariantHeader(h, inner);

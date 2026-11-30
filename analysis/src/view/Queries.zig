@@ -291,6 +291,27 @@ fn collectPackageMemberCompletions(
     return out.toOwnedSlice(alloc);
 }
 
+/// 将可见 `extend` 定义中目标类型匹配 `recv_ty` 的成员追加到补全列表（同一目标只取首个匹配的扩展记录）。
+fn appendMatchingExtendMembers(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    recv_ty: ids.TypeId,
+    ext_defs: []const DefId,
+    out: *std.ArrayListUnmanaged(CompletionCandidate),
+    seen: *std.AutoHashMapUnmanaged(DefId, void),
+    ctx: ids.AccessContext,
+    prefix: []const u8,
+) PlatformError!void {
+    for (ext_defs) |ext_def| {
+        const eps = db.packageState(ext_def.pkg) catch continue;
+        const ext = eps.findExtend(ext_def) orelse continue;
+        const matched = (try subtype_mod.matchExtendTarget(db, db.gpa, file, recv_ty, ext.*)) orelse continue;
+        defer db.gpa.free(matched);
+        try appendMembersOfDef(db, alloc, out, seen, ext_def, recv_ty, ctx, prefix, true);
+    }
+}
+
 /// 收集接收者类型 `recv_ty` 的成员与可见 `extend` 扩展方法补全候选。
 fn collectReceiverMemberCompletions(
     db: *Database,
@@ -322,21 +343,16 @@ fn collectReceiverMemberCompletions(
                     try appendMembersOfDef(db, alloc, &out, &seen, db.types.get(st).nominal.def, unboxed, ctx, prefix, false);
                 }
             }
-            for (rd.visible_extends.getForNominal(nom.def)) |ext_def| {
-                const eps = db.packageState(ext_def.pkg) catch continue;
-                for (eps.extends) |ext| {
-                    if (!DefId.eql(ext.def, ext_def)) continue;
-                    const matched = (try subtype_mod.matchExtendTarget(db, db.gpa, file, unboxed, ext)) orelse break;
-                    defer db.gpa.free(matched);
-                    try appendMembersOfDef(db, alloc, &out, &seen, ext_def, unboxed, ctx, prefix, true);
-                    break;
-                }
-            }
+            try appendMatchingExtendMembers(db, alloc, file, unboxed, rd.visible_extends.getForNominal(nom.def), &out, &seen, ctx, prefix);
         },
         .prim => |pk| {
             for (rd.visible_extends.getForPrim(pk)) |ext_def| {
                 try appendMembersOfDef(db, alloc, &out, &seen, ext_def, unboxed, ctx, prefix, true);
             }
+        },
+        .cpointer, .raw_array, .varray, .func => {
+            const builtin_target = subtype_mod.builtinExtendTargetOf(db, unboxed) orelse return out.toOwnedSlice(alloc);
+            try appendMatchingExtendMembers(db, alloc, file, unboxed, rd.visible_extends.getForBuiltin(builtin_target), &out, &seen, ctx, prefix);
         },
         else => {},
     }

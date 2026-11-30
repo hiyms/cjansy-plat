@@ -35,7 +35,7 @@ pub const TypeView = struct {
     alias_def: ?DefId = null,
     /// 该类型对应的文档注释正文（已去除注释定界符，借用自 `StringInterner`，调用者不得释放）：
     /// 优先读取 `alias_def` 对应 `TypeAliasHeader.doc`（为 `null` 时回退底层展开类型），
-    /// 名义类型与 `ClassThisTy` 读取 `NominalHeader.doc`，内建基础类型、`VArray` 与 `CPointer` 读取 `TypeInterner.builtinDocOf`。
+    /// 名义类型与 `ClassThisTy` 读取 `NominalHeader.doc`，内建基础类型、`VArray`、`CPointer` 与 `RawArray` 读取 `TypeInterner.builtinDocOf`。
     doc: ?[]const u8 = null,
 };
 
@@ -149,6 +149,11 @@ fn writeType(db: *Database, alloc: std.mem.Allocator, buf: *std.ArrayListUnmanag
         .class_this => try buf.appendSlice(alloc, "This"),
         .cpointer => |elem| {
             try buf.appendSlice(alloc, "CPointer<");
+            try writeType(db, alloc, buf, elem);
+            try buf.append(alloc, '>');
+        },
+        .raw_array => |elem| {
+            try buf.appendSlice(alloc, "RawArray<");
             try writeType(db, alloc, buf, elem);
             try buf.append(alloc, '>');
         },

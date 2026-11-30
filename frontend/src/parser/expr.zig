@@ -45,6 +45,8 @@ const LhsKind = enum {
     missing,
     /// 普通表达式节点。
     general,
+    /// 只能作为语句的表达式（`while`、`do-while`、`for-in`），不能参与中缀或后缀组合。
+    statement,
     /// 平铺的 `path_expr` 节点。
     path_node,
 };
@@ -134,32 +136,105 @@ fn segmentStartsWithIdentifier(p: *const Parser, seg_start: usize) bool {
     return false;
 }
 
-/// 只读判断 `call_expr` 的被调用者是否为函数名或变量名路径。
-fn callCalleeIsName(p: *const Parser, start: usize) bool {
-    var idx = start + 1;
-    while (idx < p.events.items.len) : (idx += 1) {
-        switch (p.events.items[idx]) {
-            .start_node, .wrap_node => {
-                if (p.nodeKindAt(idx) != .path_expr) return false;
-                return pathEndsWithIdentifier(p, idx);
-            },
-            .finish_node => return false,
-            .token => |tok| switch (tok.kind) {
-                .whitespace, .newline, .line_comment, .block_comment, .doc_comment => continue,
-                else => return false,
-            },
-            .parse_error => {},
+/// 判定 CST 叶子标签是否为不承载表达式语义的 Trivia。
+fn isTriviaLeafKind(kind: SyntaxKind) bool {
+    return switch (kind) {
+        .whitespace, .newline, .line_comment, .block_comment, .doc_comment => true,
+        else => false,
+    };
+}
+
+/// 只读返回事件下标处的非 Trivia 词法叶子区间；该事件不是词法叶子或属于 Trivia 时返回 `null`。
+fn tokenRangeExcludingTrivia(p: *const Parser, event_idx: usize) ?common.TextRange {
+    if (event_idx >= p.events.items.len) return null;
+    const tok = switch (p.events.items[event_idx]) {
+        .token => |token_event| token_event,
+        else => return null,
+    };
+    if (isTriviaLeafKind(tok.kind)) return null;
+    return tok.range;
+}
+
+/// 只读返回最后一个已完整发射节点覆盖的全局字节区间；无法定位首尾词法叶子时返回 `null`。
+///
+/// `wrap_node` 的首个子节点位于 wrap 事件之前，因此先沿首子节点向左展开到子树左边界，
+/// 再取边界之后的首个非 Trivia 叶子与事件流末尾的最后一个非 Trivia 叶子组成区间。
+fn lastNodeRange(p: *const Parser) ?common.TextRange {
+    const end_idx = p.events.items.len;
+    var start_idx = p.nodeStartEndingAt(end_idx) orelse return null;
+
+    var wrapped_leaf_idx: ?usize = null;
+    while (p.events.items[start_idx] == .wrap_node) {
+        const child_start = p.nodeStartEndingAt(start_idx) orelse {
+            // 被包裹的首个子节点是词法叶子，位于 wrap 事件紧邻的左侧
+            if (start_idx > 0 and p.events.items[start_idx - 1] == .token) {
+                wrapped_leaf_idx = start_idx - 1;
+            }
+            break;
+        };
+        start_idx = child_start;
+    }
+
+    var first_range: ?common.TextRange = null;
+    if (wrapped_leaf_idx) |idx| {
+        first_range = tokenRangeExcludingTrivia(p, idx);
+    } else {
+        var idx = start_idx + 1;
+        while (idx < end_idx) : (idx += 1) {
+            first_range = tokenRangeExcludingTrivia(p, idx);
+            if (first_range != null) break;
         }
     }
-    return false;
+    const first = first_range orelse return null;
+
+    var last_range: ?common.TextRange = null;
+    var idx = end_idx;
+    while (idx > 0) {
+        idx -= 1;
+        last_range = tokenRangeExcludingTrivia(p, idx);
+        if (last_range != null) break;
+    }
+    const last = last_range orelse return null;
+    if (last.end < first.start) return null;
+    return .{ .start = first.start, .end = last.end };
+}
+
+/// 只读返回当前表达式后缀 base 覆盖的全局字节区间；base 是字面量叶子或完整节点。
+fn lastExprRange(p: *const Parser) ?common.TextRange {
+    if (p.events.items.len == 0) return null;
+    return switch (p.events.items[p.events.items.len - 1]) {
+        .token => |tok| if (isTriviaLeafKind(tok.kind)) null else tok.range,
+        .finish_node => lastNodeRange(p),
+        else => null,
+    };
+}
+
+/// 只读判断 `start` 起始的被调用者是否为函数名、变量名、成员访问或可选链。
+///
+/// `call_expr` 由 `wrapNode` 构造，被包裹的 callee 节点位于 wrap 事件之前。
+fn calleeIsCallableName(p: *const Parser, start: usize) bool {
+    return switch (p.nodeKindAt(start) orelse return false) {
+        .path_expr => pathEndsWithIdentifier(p, start),
+        .optional_expr => true,
+        else => false,
+    };
 }
 
 /// 只读判断最后一个完整节点是否可以接受尾随闭包。
+///
+/// 合法 base：函数名/变量名/成员访问/可选链路径、调用表达式（callee 同样是这些形态）、
+/// 数组字面量、宏展开表达式与 `VArray<T, $N>(...)` 构造表达式。
 fn canTakeTrailingClosure(p: *const Parser) bool {
     const start = p.lastNodeStart() orelse return false;
     return switch (p.nodeKindAt(start) orelse return false) {
         .path_expr => pathEndsWithIdentifier(p, start),
-        .call_expr => callCalleeIsName(p, start),
+        .varray_expr => true,
+        .array_lit => true,
+        .macro_expand_expr => true,
+        .call_expr => blk: {
+            const callee_start = p.nodeStartEndingAt(start) orelse break :blk false;
+            break :blk calleeIsCallableName(p, callee_start);
+        },
         else => false,
     };
 }
@@ -211,9 +286,13 @@ pub fn parseBlock(p: *Parser) std.mem.Allocator.Error!void {
     p.restrictions = .{};
     defer p.restrictions = saved;
 
+    const saved_in_stmt_block = p.in_stmt_block;
+    defer p.in_stmt_block = saved_in_stmt_block;
+
     try p.startNode(.block);
     try p.emitLeadingTrivia(false);
     _ = try p.expect(.l_curl);
+    p.in_stmt_block = true;
     _ = try parseStmtList(p, .r_curl, false);
     _ = try p.expectClosing(.r_curl);
     try p.finishNode();
@@ -295,6 +374,7 @@ fn parseExprBp(p: *Parser, min_prec: u8) std.mem.Allocator.Error!LhsKind {
 
     var lhs = try parsePrefixExpr(p);
     if (lhs == .missing) return .missing;
+    if (lhs == .statement) return .statement;
 
     var last_non_assoc_prec: u8 = 0;
 
@@ -386,6 +466,14 @@ fn parseExprBp(p: *Parser, min_prec: u8) std.mem.Allocator.Error!LhsKind {
 
 /// 只读识别当前位置的中缀运算符及其优先级、结合性与组合形态。
 inline fn peekInfixOp(p: *const Parser) ?InfixInfo {
+    // 编译器在跳过换行后遇到 `-` / `?` 不将其视为续接运算符（`ParseExpr.cpp` 的 `newlineSkipped` 分支），
+    // 保证 `a\n-1`、`a\n?? b` 各自成为独立语句。
+    if (p.peekNoNl() == .nl) {
+        switch (p.sig_tag) {
+            .sub, .quest => return null,
+            else => {},
+        }
+    }
     return switch (p.sig_tag) {
         .quest => blk: {
             if (p.combinedOpAt(p.sig_idx)) |comb| {
@@ -571,6 +659,7 @@ fn parsePrefixExpr(p: *Parser) std.mem.Allocator.Error!LhsKind {
 fn parseIncDecExpr(p: *Parser) std.mem.Allocator.Error!LhsKind {
     var lhs = try parsePostfixExpr(p);
     if (lhs == .missing) return .missing;
+    if (lhs == .statement) return .statement;
 
     const next_no_nl = p.peekNoNl();
     if (next_no_nl == .incr or next_no_nl == .decr) {
@@ -595,6 +684,7 @@ fn parseIncDecExpr(p: *Parser) std.mem.Allocator.Error!LhsKind {
 fn parsePostfixExpr(p: *Parser) std.mem.Allocator.Error!LhsKind {
     var lhs = try parseAtomExpr(p);
     if (lhs == .missing) return .missing;
+    if (lhs == .statement) return .statement;
 
     while (true) {
         const before = p.cursor;
@@ -629,10 +719,14 @@ fn parsePostfixExpr(p: *Parser) std.mem.Allocator.Error!LhsKind {
                 lhs = .general;
             },
             .l_curl => {
-                if (!canTakeTrailingClosure(p)) break;
                 if (p.depth >= parser_mod.max_recursion_depth) {
                     try p.emitError(.recursive_depth_limit);
                     break;
+                }
+                // 与编译器 `CheckBaseOfTrailingClosureExpr` 对齐：非法 base 仍按尾随闭包解析，
+                // 但在 base 表达式区间发射诊断。
+                if (!canTakeTrailingClosure(p)) {
+                    try p.emitErrorAt(.trailing_closure_only_follow_name, lastExprRange(p) orelse p.currentErrorRange());
                 }
                 try p.wrapNode(.trailing_closure_expr);
                 try parseLambdaExpr(p, true, false);
@@ -842,15 +936,15 @@ fn parseAtomExpr(p: *Parser) std.mem.Allocator.Error!LhsKind {
         },
         .kw_while => {
             try parseWhileExpr(p);
-            return .general;
+            return .statement;
         },
         .kw_do => {
             try parseDoWhileExpr(p);
-            return .general;
+            return .statement;
         },
         .kw_for => {
             try parseForInExpr(p);
-            return .general;
+            return .statement;
         },
         .kw_try => {
             try parseTryExpr(p);
@@ -1315,6 +1409,9 @@ fn parseMatchExpr(p: *Parser) std.mem.Allocator.Error!void {
     try p.emitLeadingTrivia(false);
     try p.bump(); // match
 
+    const saved_in_stmt_block = p.in_stmt_block;
+    defer p.in_stmt_block = saved_in_stmt_block;
+
     var has_selector = false;
     if (p.at(.l_paren)) {
         has_selector = true;
@@ -1324,6 +1421,7 @@ fn parseMatchExpr(p: *Parser) std.mem.Allocator.Error!void {
     }
 
     if (try p.expect(.l_curl)) {
+        p.in_stmt_block = true;
         var case_count: usize = 0;
         while (!p.isAtEof() and !p.at(.r_curl)) {
             _ = try p.eatSemicolons();
@@ -1723,6 +1821,9 @@ fn parseLambdaExpr(p: *Parser, allow_omitted_arrow: bool, has_leading_annotation
     p.restrictions = .{};
     defer p.restrictions = saved;
 
+    const saved_in_stmt_block = p.in_stmt_block;
+    defer p.in_stmt_block = saved_in_stmt_block;
+
     try p.startNode(.lambda_expr);
     try p.emitLeadingTrivia(false);
 
@@ -1737,6 +1838,7 @@ fn parseLambdaExpr(p: *Parser, allow_omitted_arrow: bool, has_leading_annotation
 
     const has_arrow = lambdaHasArrow(p);
     try p.bump(); // {
+    p.in_stmt_block = true;
 
     if (has_arrow) {
         if (!p.at(.double_arrow)) {

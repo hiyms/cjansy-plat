@@ -560,6 +560,11 @@ pub const FieldExpr = struct {
     name: Name,
     /// 成员的类型实参列表；无实参时为空切片。
     type_args: []const HirType = &.{},
+    /// 接收者在源码中是否被圆括号包裹（如 `(a?.b).c`）。
+    ///
+    /// 圆括号构成可选链边界：`?` 的解包与 `Option` 包裹只在括号内部生效，
+    /// 括号外的成员访问需按括号整体的值重新判定接收者类型。
+    base_parenthesized: bool = false,
     /// 整个字段访问表达式在源文件中的左闭右开字节区间。
     range: TextRange,
 };
@@ -596,6 +601,11 @@ pub const CallExpr = struct {
     args: []const HirCallArg = &.{},
     /// 可选尾随闭包 `f { ... }`，作为末尾的一个函数实参。
     trailing_lambda: ?*const HirExpr = null,
+    /// 被调用者在源码中是否被圆括号包裹（如 `(f)(x)`）。
+    ///
+    /// 圆括号构成可选链边界：`?` 的解包与 `Option` 包裹只在括号内部生效，
+    /// 括号外的调用需按括号整体的值重新判定被调用者类型。
+    base_parenthesized: bool = false,
     /// 节点在源文件中的左闭右开字节区间。
     range: TextRange,
 };
@@ -608,6 +618,11 @@ pub const IndexExpr = struct {
     base: *const HirExpr,
     /// 索引表达式列表，区间表达式与开区间下标使用 `HirExpr.range`。
     indices: []const HirExpr,
+    /// 被索引容器在源码中是否被圆括号包裹（如 `(arr)[i]`）。
+    ///
+    /// 圆括号构成可选链边界：`?` 的解包与 `Option` 包裹只在括号内部生效，
+    /// 括号外的下标需按括号整体的值重新判定容器类型。
+    base_parenthesized: bool = false,
     /// 节点在源文件中的左闭右开字节区间。
     range: TextRange,
 };
@@ -772,8 +787,10 @@ pub const BlockExpr = struct {
     range: TextRange,
 };
 
-/// `if` 或 `while` 中的 `let` 模式解构条件，例如 `let Some(x) <- value`。
+/// `if` 或 `while` 条件中的 `let` 模式解构，例如 `let Some(x) <- value`。
 pub const LetDestructor = struct {
+    /// 项内 HIR 节点句柄。
+    id: HirId = .fromIndex(0),
     /// 候选模式列表，以 `|` 分隔。
     patterns: []const HirPattern,
     /// 右侧被解构的表达式。
@@ -782,11 +799,8 @@ pub const LetDestructor = struct {
     range: TextRange,
 };
 
-/// `if` 与 `while` 的条件。
-pub const HirCondition = union(enum) {
-    expr: *const HirExpr,
-    let_destructor: LetDestructor,
-};
+/// `if` 与 `while` 的条件：普通布尔表达式，或直接指向 `HirExpr.let_destructor` 节点表达 `let` 模式解构。
+pub const HirCondition = *const HirExpr;
 
 /// 条件分支表达式载荷，例如 `if (cond) { ... } else { ... }`。
 pub const IfExpr = struct {
@@ -1129,6 +1143,7 @@ pub const HirExpr = union(enum) {
     tuple_lit: TupleLit,
     array_lit: ArrayLit,
     block: BlockExpr,
+    let_destructor: LetDestructor,
     if_expr: IfExpr,
     match_expr: MatchExpr,
     while_expr: WhileExpr,
@@ -2438,6 +2453,12 @@ test "HirExpr 全部变体覆盖与统一 range() 访问器" {
     const for_pat = try alloc.create(HirPattern);
     for_pat.* = .{ .wildcard = .{ .range = rng(36, 37) } };
 
+    const let_destr: HirExpr = .{ .let_destructor = .{
+        .patterns = try alloc.dupe(HirPattern, &.{.{ .binding = .{ .name = ident, .range = rng(54, 55) } }}),
+        .value = &int_expr,
+        .range = rng(54, 56),
+    } };
+
     const all = [_]HirExpr{
         .{ .int_lit = .{ .text = "42", .suffix = .i64, .range = rng(0, 2) } },
         .{ .float_lit = .{ .text = "3.5", .suffix = .f32, .range = rng(2, 3) } },
@@ -2467,17 +2488,14 @@ test "HirExpr 全部变体覆盖与统一 range() 访问器" {
         .{ .tuple_lit = .{ .elements = try alloc.dupe(HirExpr, &.{ int_expr, bool_expr }), .range = rng(25, 26) } },
         .{ .array_lit = .{ .elements = try alloc.dupe(ArrayElement, &.{.{ .spread = true, .value = &int_expr, .range = rng(26, 27) }}), .range = rng(26, 28) } },
         .{ .block = block },
-        .{ .if_expr = .{ .condition = .{ .expr = &bool_expr }, .then_branch = &block, .else_branch = &int_expr, .range = rng(28, 29) } },
+        let_destr,
+        .{ .if_expr = .{ .condition = &bool_expr, .then_branch = &block, .else_branch = &int_expr, .range = rng(28, 29) } },
         .{ .match_expr = .{ .selector = &int_expr, .cases = try alloc.dupe(MatchCase, &.{.{ .pattern = .{
             .patterns = try alloc.dupe(HirPattern, &.{.{ .wildcard = .{ .range = rng(29, 30) } }}),
             .body = &block,
             .range = rng(29, 31),
         } }}), .range = rng(29, 32) } },
-        .{ .while_expr = .{ .condition = .{ .let_destructor = .{
-            .patterns = try alloc.dupe(HirPattern, &.{.{ .binding = .{ .name = ident, .range = rng(32, 33) } }}),
-            .value = &int_expr,
-            .range = rng(32, 34),
-        } }, .body = &block, .range = rng(32, 35) } },
+        .{ .while_expr = .{ .condition = &let_destr, .body = &block, .range = rng(32, 35) } },
         .{ .do_while_expr = .{ .body = &block, .condition = &bool_expr, .range = rng(35, 36) } },
         .{ .for_in_expr = .{
             .pattern = for_pat,
@@ -2505,10 +2523,10 @@ test "HirExpr 全部变体覆盖与统一 range() 访问器" {
         rng(8, 9),   rng(9, 10),  rng(11, 24), rng(10, 11), rng(11, 12), rng(12, 14),
         rng(14, 15), rng(15, 16), rng(16, 17), rng(17, 18), rng(18, 19), rng(19, 20),
         rng(20, 21), rng(21, 22), rng(22, 24), rng(24, 25), rng(25, 26), rng(26, 28),
-        rng(8, 10),  rng(28, 29), rng(29, 32), rng(32, 35), rng(35, 36), rng(36, 37),
-        rng(37, 39), rng(39, 40), rng(40, 41), rng(41, 42), rng(42, 45), rng(45, 46),
-        rng(46, 47), rng(47, 48), rng(48, 50), rng(49, 50), rng(50, 52), rng(52, 53),
-        rng(53, 54),
+        rng(8, 10),  rng(54, 56), rng(28, 29), rng(29, 32), rng(32, 35), rng(35, 36),
+        rng(36, 37), rng(37, 39), rng(39, 40), rng(40, 41), rng(41, 42), rng(42, 45),
+        rng(45, 46), rng(46, 47), rng(47, 48), rng(48, 50), rng(49, 50), rng(50, 52),
+        rng(52, 53), rng(53, 54),
     };
 
     try expectAllVariantsAndRanges(HirExpr, &all, &expected);
@@ -2529,10 +2547,13 @@ test "HirExpr 全部变体覆盖与统一 range() 访问器" {
     try std.testing.expectEqual(@as(?*const HirExpr, &int_expr), all[17].range_expr.start);
     try std.testing.expect(all[17].range_expr.inclusive);
     try std.testing.expect(all[23].array_lit.elements[0].spread);
-    try std.testing.expectEqual(.let_destructor, std.meta.activeTag(all[27].while_expr.condition));
-    try std.testing.expectEqual(ResumeModifier.with, all[42].resume_expr.modifier.?);
-    try std.testing.expectEqual(.token, std.meta.activeTag(all[38].quote.parts[0]));
-    try std.testing.expectEqual(.interpolation, std.meta.activeTag(all[38].quote.parts[1]));
+    try std.testing.expectEqual(@as(usize, 1), all[25].let_destructor.patterns.len);
+    try std.testing.expectEqualStrings("m", all[25].let_destructor.patterns[0].binding.name.text);
+    try std.testing.expectEqual(@as(?*const HirExpr, &int_expr), all[25].let_destructor.value);
+    try std.testing.expectEqual(.let_destructor, std.meta.activeTag(all[28].while_expr.condition.*));
+    try std.testing.expectEqual(ResumeModifier.with, all[43].resume_expr.modifier.?);
+    try std.testing.expectEqual(.token, std.meta.activeTag(all[39].quote.parts[0]));
+    try std.testing.expectEqual(.interpolation, std.meta.activeTag(all[39].quote.parts[1]));
 }
 
 test "HirStmt 与 HirItem 全部变体覆盖及 HirFile 版本判定" {

@@ -35,6 +35,7 @@ pub const ParseErrorCode = enum(u8) {
     unexpected_token,
     invalid_interpolation,
     dangling_doc_comment,
+    trailing_closure_only_follow_name,
     invalid_declaration_position,
 };
 
@@ -108,6 +109,7 @@ pub fn parseErrorToDiagnostic(
         .unclosed_delimiter => "unclosed delimiter",
         .invalid_interpolation => "invalid string interpolation",
         .dangling_doc_comment => "dangling doc comment has no target declaration",
+        .trailing_closure_only_follow_name => "trailing closure can only follow a name, call, array literal, or macro expand expression",
 
         // 存在有效源码片段时动态格式化，否则直接返回编译期静态字符串（零分配）
         .expected_expression => if (extractSnippet(source, err.range)) |s|
@@ -159,7 +161,10 @@ pub fn parseErrorToDiagnostic(
     return .{
         .file = file,
         .range = err.range,
-        .severity = .err,
+        .severity = switch (err.code) {
+            .dangling_doc_comment => .warning,
+            else => .err,
+        },
         .source = .parser,
         .message = message,
         .related = &.{},
@@ -177,13 +182,16 @@ test "ParseError.toDiagnostic 编译期消息不分配堆内存" {
         .unclosed_delimiter,
         .invalid_interpolation,
         .dangling_doc_comment,
+        .trailing_closure_only_follow_name,
     };
     for (static_codes) |code| {
         const err_item: ParseError = .{ .code = code, .range = .{ .start = 0, .end = 3 } };
         const diag = try err_item.toDiagnostic(std.testing.failing_allocator, file_id, "abc");
         try std.testing.expectEqual(file_id, diag.file);
         try std.testing.expectEqual(err_item.range, diag.range);
-        try std.testing.expectEqual(diagnostic_mod.Severity.err, diag.severity);
+        // 悬空文档注释不影响编译有效性，按警告上报
+        const expected_severity: diagnostic_mod.Severity = if (code == .dangling_doc_comment) .warning else .err;
+        try std.testing.expectEqual(expected_severity, diag.severity);
         try std.testing.expect(diagnostic_mod.Source.eql(.parser, diag.source));
         try std.testing.expect(diag.message.len > 0);
         try std.testing.expectEqual(@as(usize, 0), diag.related.len);

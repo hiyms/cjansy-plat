@@ -62,9 +62,10 @@ pub const DefFlags = packed struct(u16) {
     is_unsafe: bool = false,
     is_operator: bool = false,
     is_foreign: bool = false,
+    is_c: bool = false,
     is_variadic: bool = false,
     has_body: bool = false,
-    _pad: u3 = 0,
+    _pad: u2 = 0,
 
     /// 从 HIR 修饰符切片构造标志位集合。
     pub fn fromModifiers(modifiers: []const common.Modifier, has_body: bool, is_variadic: bool) DefFlags {
@@ -105,7 +106,8 @@ pub const DefEntry = struct {
     source_file: ?common.FileId = null,
     /// 声明自身书写的（或语法默认的）可见性。
     declared_vis: Visibility,
-    /// 经外层名义类型封顶后的有效可见性（对应 `cangjie_compiler` 的 `GetAccessLevel`，不含 `package` 修饰符封顶）。
+    /// 经外层名义类型（`extend` 成员另经被扩展目标类型）封顶后的有效可见性
+    /// （对应 `cangjie_compiler` 的 `GetAccessLevel`，不含 `package` 修饰符封顶）。
     effective_vis: Visibility,
     /// 封闭宿主定义（顶层声明为 `null`，成员指向所属 `class`/`struct`/`enum`/`interface`/`extend`）。
     owner: ?DefId = null,
@@ -135,6 +137,8 @@ pub const NominalHeader = struct {
     where_bounds: []const GenericBoundSig,
     /// 该类型声明的前导文档注释句柄（经 `StringInterner` 驻留，无文档注释为 `null`）。
     doc: ?InternedId = null,
+    /// `@C` 修饰的 `struct`（`CType` 约束的复杂类型成员，参见跨语言互操作规范）。
+    is_c_type: bool = false,
 };
 
 /// 类型别名声明（`type Alias<T> = Target`）的完整头信息（分配于 `PackageState.arena`）。
@@ -185,10 +189,19 @@ pub const ExtendMemberIface = struct {
     implemented_iface: ?DefId,
 };
 
+/// 内建泛型扩展目标分类（`CPointer`、`VArray`、`RawArray` 与 `CFunc`）。
+pub const BuiltinExtendTarget = enum(u8) {
+    cpointer,
+    varray,
+    raw_array,
+    cfunc,
+};
+
 /// 被扩展目标类型的归类键（用于 `VisibleExtendIndex` 按主类型快速分组）。
 pub const ExtendTargetKind = union(enum) {
     nominal: DefId,
     prim: PrimKind,
+    builtin: BuiltinExtendTarget,
 };
 
 /// 单个 `extend` 声明的包级完整元数据。
@@ -221,6 +234,8 @@ pub const PackageState = struct {
     is_macro_pkg: bool = false,
     /// `true` 表示来自预编译只读索引（如内置 `std`），禁止被源码重建路径覆写。
     is_preloaded: bool = false,
+    /// `true` 表示内置最小引导 `std.core`；存在归属该包的源文件时由源码构建的包替换。
+    is_bootstrap: bool = false,
     /// 本包世代号（从 1 起递增，同步写入本包所有 `DefId.pkg_gen`）。
     generation: u32 = 1,
     arena: std.heap.ArenaAllocator,
@@ -245,6 +260,8 @@ pub const PackageState = struct {
     top_exports: std.AutoHashMapUnmanaged(InternedId, []const ExportEntry) = .empty,
     /// 按名称索引本包全部无限定枚举构造器。
     enum_ctors: std.AutoHashMapUnmanaged(InternedId, []const DefId) = .empty,
+    /// 按名称索引本包各文件导入的枚举类型构造器（包内任一文件导入的枚举，其构造器对整个包可见）。
+    imported_enum_ctors: std.AutoHashMapUnmanaged(InternedId, []const DefId) = .empty,
     /// 成员名称到所属容器类型列表的反向索引（支持无上下文 Lambda 参数类型反推 `TryInferFromSyntaxInfo`）。
     member_to_owners: std.AutoHashMapUnmanaged(InternedId, []const DefId) = .empty,
     /// 本包内所有 `extend` 记录。
@@ -264,14 +281,26 @@ pub const PackageState = struct {
         return self.top_exports.get(name) orelse &.{};
     }
 
+    /// 查找本包各文件导入的枚举类型构造器条目；返回切片借用自 `PackageState.arena`，调用者不得释放。
+    pub inline fn lookupImportedEnumCtors(self: *const PackageState, name: InternedId) []const DefId {
+        return self.imported_enum_ctors.get(name) orelse &.{};
+    }
+
+    /// 查找指定 `extend` 定义对应的条目；不存在时返回 `null`。
+    ///
+    /// 指针内存约定：返回指针借用自 `self.extends`，调用者不得释放。
+    pub fn findExtend(self: *const PackageState, extend_def: DefId) ?*const ExtendEntry {
+        for (self.extends) |*ext| {
+            if (DefId.eql(ext.def, extend_def)) return ext;
+        }
+        return null;
+    }
+
     /// 查找指定 `extend` 中某成员对应的实现接口 `DefId`；非接口实现成员返回 `null`。
     pub fn findImplementingInterface(self: *const PackageState, extend_def: DefId, member: DefId) ?DefId {
-        for (self.extends) |ext| {
-            if (!DefId.eql(ext.def, extend_def)) continue;
-            for (ext.member_ifaces) |mi| {
-                if (DefId.eql(mi.member, member)) return mi.implemented_iface;
-            }
-            return null;
+        const ext = self.findExtend(extend_def) orelse return null;
+        for (ext.member_ifaces) |mi| {
+            if (DefId.eql(mi.member, member)) return mi.implemented_iface;
         }
         return null;
     }

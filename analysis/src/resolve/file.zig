@@ -16,14 +16,17 @@ const scope_mod = @import("scope.zig");
 const package_mod = @import("package.zig");
 const access_mod = @import("access.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
+const when_mod = @import("../platform/When.zig");
 const literal_mod = @import("../typeck/literal.zig");
 
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
+const BuiltinExtendTarget = pkg_state_mod.BuiltinExtendTarget;
 const Database = db_mod.Database;
 const DefId = ids.DefId;
 const DefSourceInfo = scope_mod.DefSourceInfo;
 const EarlyCandidate = scope_mod.EarlyCandidate;
 const ExportEntry = pkg_state_mod.ExportEntry;
+const ExtendEntry = pkg_state_mod.ExtendEntry;
 const FileResolveData = scope_mod.FileResolveData;
 const InternedId = ids.InternedId;
 const LocalSymId = ids.LocalSymId;
@@ -110,6 +113,11 @@ const FileResolver = struct {
             .locals_len = 0,
         });
         return sid;
+    }
+
+    /// 构造当前文件的条件编译求值上下文（带诊断收集器）。
+    fn whenContext(self: *FileResolver) when_mod.Context {
+        return .{ .db = self.db, .file = self.file, .arena = self.arena, .diags = &self.diagnostics };
     }
 
     /// 构造当前上下文的 `TypeResolveEnv`。
@@ -331,17 +339,27 @@ const FileResolver = struct {
         return sym_id;
     }
 
-    /// 沿九级作用域链执行无限定名称查找，返回早绑定结果（确定符号或重载候选集）。
-    fn lookupUnqualified(
+    /// 局部符号查找结果（确定符号或重载候选集）；`found` 为 `false` 表示局部作用域链中无同名声明。
+    const LocalLookupResult = struct {
+        single: ?SymbolRef = null,
+        candidates: []const EarlyCandidate = &.{},
+
+        /// 是否在局部作用域链中命中至少一个同名声明。
+        fn found(self: LocalLookupResult) bool {
+            return self.single != null or self.candidates.len > 0;
+        }
+    };
+
+    /// 沿局部作用域链自内向外查找同名局部符号（按定义点可见性过滤并收集函数重载）。
+    fn lookupLocalSymbols(
         self: *FileResolver,
         scope_id: ScopeId,
         name_id: InternedId,
         use_offset: u32,
-    ) PlatformError!struct { single: ?SymbolRef = null, candidates: []const EarlyCandidate = &.{} } {
+    ) PlatformError!LocalLookupResult {
         var cands: std.ArrayListUnmanaged(EarlyCandidate) = .empty;
         defer cands.deinit(self.db.gpa);
 
-        // 1. 沿局部作用域链自内向外查找
         var cur_opt: ?ScopeId = scope_id;
         while (cur_opt) |cur_id| {
             const s = self.scopes.items[cur_id.idx];
@@ -365,7 +383,114 @@ const FileResolver = struct {
                     return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
                 }
             }
+            cur_opt = s.parent;
+        }
+        if (cands.items.len > 0) {
+            return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
+        }
+        return .{};
+    }
 
+    /// 在活跃泛型形参作用域链中自内向外查找同名类型形参。
+    fn lookupVisibleTypeParam(self: *const FileResolver, name_id: InternedId) ?TypeParamRef {
+        var i = self.tp_scopes.items.len;
+        while (i > 0) {
+            i -= 1;
+            const tps = self.tp_scopes.items[i];
+            for (tps.names, 0..) |nm, idx| {
+                if (nm == name_id) return tps.refs[idx];
+            }
+        }
+        return null;
+    }
+
+    /// 判定扩展块对当前文件是否可见：同包直通；跨包要求扩展已导出（std.core 对包外类型的直接扩展豁免）且导出级别可见。
+    fn isExtendVisibleToFile(self: *const FileResolver, ext_def: DefId, ext: ExtendEntry) bool {
+        const rel = self.db.pkg_interner.relation(self.pkg_state.pkg_id, ext_def.pkg);
+        if (rel == .same_package) return true;
+        if (!access_mod.isExtendExported(self.db, ext)) return false;
+        return access_mod.isVisibleInRelation(ext.export_vis, rel);
+    }
+
+    /// 从 `extend` 目标类型中提取具体化类型实参列表，用于替换同目标其它 extend 成员的泛型形参。
+    fn extendTargetArgs(self: *FileResolver, target_ty: TypeId) PlatformError!ids.TypeListId {
+        return switch (self.db.types.get(target_ty)) {
+            .nominal => |n| n.args,
+            .cpointer => |elem| try self.db.types.internList(&.{elem}),
+            .raw_array => |elem| try self.db.types.internList(&.{elem}),
+            .varray => |v| try self.db.types.internList(&.{v.elem}),
+            else => .empty,
+        };
+    }
+
+    /// 追加 `ext_defs` 中匹配 `name_id` 的可见 extend 成员候选：函数成员带成员类型形参/目标实参映射加入重载候选，
+    /// 首个非函数成员写入 `found_non_fn`；返回是否已找到非函数成员（调用方据此提前结束无限定查找）。
+    fn appendExtendMembers(
+        self: *FileResolver,
+        ext_defs: []const DefId,
+        exclude_ext: ?DefId,
+        target_args: ids.TypeListId,
+        name_id: InternedId,
+        cands: *std.ArrayListUnmanaged(EarlyCandidate),
+        found_non_fn: *?DefId,
+    ) PlatformError!bool {
+        for (ext_defs) |other_ext_def| {
+            if (exclude_ext) |ex| {
+                if (DefId.eql(ex, other_ext_def)) continue;
+            }
+            const other_oe = self.db.getDef(other_ext_def) catch continue;
+            const other_ps = self.db.packageState(other_ext_def.pkg) catch continue;
+            const other_ext = (other_ps.findExtend(other_ext_def) orelse continue).*;
+            if (!self.isExtendVisibleToFile(other_ext_def, other_ext)) continue;
+            const other_rel = self.db.pkg_interner.relation(self.pkg_state.pkg_id, other_ext_def.pkg);
+            for (other_oe.members) |om_def| {
+                const ome = self.db.getDef(om_def) catch continue;
+                if (ome.kind == .primary_ctor or ome.kind == .constructor or ome.kind == .finalizer) continue;
+                if (ome.name != name_id) continue;
+                if (ome.declared_vis == .private) continue;
+                if (!access_mod.isVisibleInRelation(ome.declared_vis, other_rel)) continue;
+                if (ome.kind == .method or ome.kind == .func_) {
+                    var duplicated = false;
+                    for (cands.items) |existing| {
+                        if (existing.ref == .def and DefId.eql(existing.ref.def, om_def)) {
+                            duplicated = true;
+                            break;
+                        }
+                    }
+                    if (!duplicated) {
+                        try cands.append(self.db.gpa, .{
+                            .ref = .{ .def = om_def },
+                            .scope_level = 1,
+                            .is_reexport = false,
+                            .member_type_params = other_ext.type_params,
+                            .member_type_args = target_args,
+                        });
+                    }
+                } else if (found_non_fn.* == null) {
+                    found_non_fn.* = om_def;
+                }
+            }
+        }
+        return found_non_fn.* != null;
+    }
+
+    /// 在调用者已完成的局部作用域查找 `local` 未命中时，沿九级作用域链执行无限定名称查找，
+    /// 返回早绑定结果（确定符号或重载候选集）。
+    fn lookupUnqualified(
+        self: *FileResolver,
+        scope_id: ScopeId,
+        name_id: InternedId,
+        local: LocalLookupResult,
+    ) PlatformError!LocalLookupResult {
+        if (local.found()) return local;
+
+        var cands: std.ArrayListUnmanaged(EarlyCandidate) = .empty;
+        defer cands.deinit(self.db.gpa);
+
+        // 1. 沿词法作用域链自内向外查找封闭类型及继承链中的可见成员
+        var cur_opt: ?ScopeId = scope_id;
+        while (cur_opt) |cur_id| {
+            const s = self.scopes.items[cur_id.idx];
             // 经过类型或扩展体作用域时收集封闭类型及继承链中的可见成员（仅在 extend 内查找其他 extend 成员）
             if (s.kind == .type_or_extend_body) {
                 if (s.owner_def) |owner_def| {
@@ -390,33 +515,79 @@ const FileResolver = struct {
                             if (cands.items.len == 0) return .{ .single = .{ .def = nf } };
                             return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
                         }
-                        // 在 extend 体内部时，同时查找被扩展目标名义类型自身成员（支持无限定访问字段与方法）
+                        // 在 extend 体内部时，同时查找被扩展目标自身成员与同目标其它 extend 成员（支持无限定访问字段与方法）
+                        var inheritance_root: ?DefId = null;
                         if (oe.kind == .extend_) {
-                            for (self.pkg_state.extends) |ext| {
-                                if (!DefId.eql(ext.def, owner_def)) continue;
-                                if (ext.target_kind == .nominal) {
-                                    if (self.db.getDef(ext.target_kind.nominal)) |target_oe| {
-                                        for (target_oe.members) |tm_def| {
-                                            const tme = self.db.getDef(tm_def) catch continue;
-                                            if (tme.kind == .primary_ctor or tme.kind == .constructor or tme.kind == .finalizer) continue;
-                                            if (tme.name != name_id) continue;
-                                            if (tme.kind == .method or tme.kind == .func_) {
-                                                try cands.append(self.db.gpa, .{
-                                                    .ref = .{ .def = tm_def },
-                                                    .scope_level = 1,
-                                                    .is_reexport = false,
-                                                });
-                                            } else if (found_non_fn == null) {
-                                                found_non_fn = tm_def;
+                            if (self.pkg_state.findExtend(owner_def)) |ext| {
+                                switch (ext.target_kind) {
+                                    .nominal => |target_def| {
+                                        if (self.db.getDef(target_def)) |target_oe| {
+                                            for (target_oe.members) |tm_def| {
+                                                const tme = self.db.getDef(tm_def) catch continue;
+                                                if (tme.kind == .primary_ctor or tme.kind == .constructor or tme.kind == .finalizer) continue;
+                                                if (tme.name != name_id) continue;
+                                                if (tme.kind == .method or tme.kind == .func_) {
+                                                    try cands.append(self.db.gpa, .{
+                                                        .ref = .{ .def = tm_def },
+                                                        .scope_level = 1,
+                                                        .is_reexport = false,
+                                                    });
+                                                } else if (found_non_fn == null) {
+                                                    found_non_fn = tm_def;
+                                                }
                                             }
-                                        }
-                                        if (found_non_fn) |nf| {
-                                            if (cands.items.len == 0) return .{ .single = .{ .def = nf } };
-                                            return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
-                                        }
-                                    } else |_| {}
+                                            if (found_non_fn == null) {
+                                                const target_args = try self.extendTargetArgs(ext.target_ty);
+                                                _ = try self.appendExtendMembers(
+                                                    self.visible_extends.getForNominal(target_def),
+                                                    owner_def,
+                                                    target_args,
+                                                    name_id,
+                                                    &cands,
+                                                    &found_non_fn,
+                                                );
+                                            }
+                                            inheritance_root = target_def;
+                                        } else |_| {}
+                                    },
+                                    .prim => |pk| {
+                                        _ = try self.appendExtendMembers(
+                                            self.visible_extends.getForPrim(pk),
+                                            owner_def,
+                                            .empty,
+                                            name_id,
+                                            &cands,
+                                            &found_non_fn,
+                                        );
+                                    },
+                                    .builtin => |bt| {
+                                        const target_args = try self.extendTargetArgs(ext.target_ty);
+                                        _ = try self.appendExtendMembers(
+                                            self.visible_extends.getForBuiltin(bt),
+                                            owner_def,
+                                            target_args,
+                                            name_id,
+                                            &cands,
+                                            &found_non_fn,
+                                        );
+                                    },
                                 }
-                                break;
+                            }
+                            if (found_non_fn) |nf| {
+                                if (cands.items.len == 0) return .{ .single = .{ .def = nf } };
+                                return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
+                            }
+                        } else {
+                            inheritance_root = owner_def;
+                        }
+                        // 沿继承链递归查找父类与父接口成员
+                        if (inheritance_root) |root_def| {
+                            var visited: std.AutoHashMapUnmanaged(DefId, void) = .empty;
+                            defer visited.deinit(self.db.gpa);
+                            try visited.put(self.db.gpa, root_def, {});
+                            if (try self.collectInheritedMembers(root_def, name_id, &cands, &visited)) |nf| {
+                                if (cands.items.len == 0) return .{ .single = .{ .def = nf } };
+                                return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
                             }
                         }
                     }
@@ -509,6 +680,151 @@ const FileResolver = struct {
         return .{};
     }
 
+    /// 沿名义类型声明头的 `supertypes` 递归收集与 `name_id` 匹配的继承成员：
+    /// 跳过构造器、终结器、主构造器与 `private` 成员，函数成员追加为同层重载候选，
+    /// 命中首个非函数成员时立即返回其 `DefId` 并停止继承链搜索；`visited` 记录已展开的父类型以阻断循环继承。
+    fn collectInheritedMembers(
+        self: *FileResolver,
+        nominal_def: DefId,
+        name_id: InternedId,
+        cands: *std.ArrayListUnmanaged(EarlyCandidate),
+        visited: *std.AutoHashMapUnmanaged(DefId, void),
+    ) PlatformError!?DefId {
+        const nh = self.db.nominalHeaderOf(nominal_def) catch return null;
+        for (nh.supertypes) |st_ty| {
+            const st_data = self.db.types.get(st_ty);
+            if (st_data != .nominal) continue;
+            const super_def = st_data.nominal.def;
+            if (visited.contains(super_def)) continue;
+            try visited.put(self.db.gpa, super_def, {});
+            const super_entry = self.db.getDef(super_def) catch continue;
+            const super_nh = self.db.nominalHeaderOf(super_def) catch null;
+            for (super_entry.members) |m_def| {
+                const me = self.db.getDef(m_def) catch continue;
+                if (me.kind == .primary_ctor or me.kind == .constructor or me.kind == .finalizer) continue;
+                if (me.declared_vis == .private) continue;
+                if (me.name != name_id) continue;
+                if (me.kind == .method or me.kind == .func_) {
+                    var duplicated = false;
+                    for (cands.items) |existing| {
+                        const same_def = switch (existing.ref) {
+                            .def => |d| DefId.eql(d, m_def),
+                            else => false,
+                        };
+                        if (same_def) {
+                            duplicated = true;
+                            break;
+                        }
+                    }
+                    if (!duplicated) {
+                        try cands.append(self.db.gpa, .{
+                            .ref = .{ .def = m_def },
+                            .scope_level = 1,
+                            .is_reexport = false,
+                            .member_type_params = if (super_nh) |sh| sh.type_params else &.{},
+                            .member_type_args = st_data.nominal.args,
+                        });
+                    }
+                } else {
+                    return m_def;
+                }
+            }
+            // 父类型自身的可见 extend 成员参与子类型的继承查找
+            var inherited_non_fn: ?DefId = null;
+            _ = try self.appendExtendMembers(
+                self.visible_extends.getForNominal(super_def),
+                null,
+                st_data.nominal.args,
+                name_id,
+                cands,
+                &inherited_non_fn,
+            );
+            if (inherited_non_fn) |nf| return nf;
+            if (try self.collectInheritedMembers(super_def, name_id, cands, visited)) |nf| return nf;
+        }
+        return null;
+    }
+
+    /// 判定条件表达式是否含 `&&` 链中的 `let` 解构节点。
+    fn exprContainsLetDestructor(expr: *const common.HirExpr) bool {
+        return switch (expr.*) {
+            .let_destructor => true,
+            .binary => |b| b.op == .logical_and and
+                (exprContainsLetDestructor(b.lhs) or exprContainsLetDestructor(b.rhs)),
+            else => false,
+        };
+    }
+
+    /// 按源码顺序遍历 `if`/`while` 条件链：`&&` 左右两侧递归处理，遇 `let` 解构时先遍历值再绑定模式到当前分支作用域，
+    /// 其余表达式按普通表达式遍历。`||` 及其他运算符整体走普通遍历，不绑定模式。
+    fn walkConditionExpr(
+        self: *FileResolver,
+        item_id: common.ItemId,
+        scope_id: ScopeId,
+        expr: *const common.HirExpr,
+    ) PlatformError!void {
+        switch (expr.*) {
+            .binary => |b| {
+                if (b.op == .logical_and) {
+                    try self.walkConditionExpr(item_id, scope_id, b.lhs);
+                    try self.walkConditionExpr(item_id, scope_id, b.rhs);
+                    return;
+                }
+            },
+            .let_destructor => |ld| {
+                try self.walkExpr(item_id, scope_id, ld.value);
+                for (ld.patterns) |*pat| {
+                    try self.bindPatternLocals(item_id, scope_id, pat, .{
+                        .visible_from = ld.range.end,
+                        .is_block_head = true,
+                        .enum_ctor_patterns = true,
+                    });
+                }
+                return;
+            },
+            else => {},
+        }
+        try self.walkExpr(item_id, scope_id, expr);
+    }
+
+    /// 遍历 `if`/`while` 条件并在引入 `let` 绑定时压入独立分支作用域，随后以对应作用域遍历分支体：
+    /// 条件为表达式且含 `&&` 链内 `let` 解构时，在 `branch_scope_kind` 分支作用域内遍历条件并绑定模式；
+    /// 条件直接为 `let` 解构时先在父作用域遍历取值表达式，再压入分支作用域绑定模式；
+    /// 不含 `let` 时条件在父作用域遍历，分支体使用新建块作用域。
+    fn walkConditionBranch(
+        self: *FileResolver,
+        item_id: common.ItemId,
+        scope_id: ScopeId,
+        condition: *const common.HirExpr,
+        branch_scope_kind: ScopeKind,
+        branch_range: common.TextRange,
+        body: *const common.BlockExpr,
+    ) PlatformError!void {
+        const parent_level = self.scopes.items[scope_id.idx].scope_level;
+        if (condition.* == .let_destructor) {
+            const ld = condition.let_destructor;
+            try self.walkExpr(item_id, scope_id, ld.value);
+            const branch_scope = try self.pushScope(branch_scope_kind, scope_id, null, branch_range, parent_level + 1);
+            for (ld.patterns) |*pat| {
+                try self.bindPatternLocals(item_id, branch_scope, pat, .{
+                    .visible_from = ld.range.end,
+                    .is_block_head = true,
+                    .enum_ctor_patterns = true,
+                });
+            }
+            try self.walkBlock(item_id, branch_scope, body, false);
+            return;
+        }
+        if (exprContainsLetDestructor(condition)) {
+            const branch_scope = try self.pushScope(branch_scope_kind, scope_id, null, branch_range, parent_level + 1);
+            try self.walkConditionExpr(item_id, branch_scope, condition);
+            try self.walkBlock(item_id, branch_scope, body, false);
+        } else {
+            try self.walkExpr(item_id, scope_id, condition);
+            try self.walkBlock(item_id, scope_id, body, true);
+        }
+    }
+
     /// 递归遍历表达式构建局部作用域、消解显式类型并记录早绑定。
     fn walkExpr(
         self: *FileResolver,
@@ -537,14 +853,12 @@ const FileResolver = struct {
                             // 若位于 extend 体中，`this` 指向被扩展目标类型以便 `this.` 补全与 `symbolAt` 定位准确识别接收者
                             if (self.db.getDef(enc)) |ee| {
                                 if (ee.kind == .extend_) {
-                                    for (self.pkg_state.extends) |ext| {
-                                        if (DefId.eql(ext.def, enc)) {
-                                            target_ref = switch (ext.target_kind) {
-                                                .nominal => |td| .{ .def = td },
-                                                .prim => |pk| .{ .prim = pk },
-                                            };
-                                            break;
-                                        }
+                                    if (self.pkg_state.findExtend(enc)) |ext| {
+                                        target_ref = switch (ext.target_kind) {
+                                            .nominal => |td| .{ .def = td },
+                                            .prim => |pk| .{ .prim = pk },
+                                            .builtin => .{ .def = enc },
+                                        };
                                     }
                                 }
                             } else |_| {}
@@ -555,7 +869,24 @@ const FileResolver = struct {
                     }
                 }
                 const seg0_id = try self.db.strings.intern(seg0.name.text);
-                const res = try self.lookupUnqualified(scope_id, seg0_id, seg0.name.range.start);
+                // 局部变量/形参优先于类型形参；类型形参优先于包顶层与导入（多段路径首段按类型形参限定符绑定）
+                const local = try self.lookupLocalSymbols(scope_id, seg0_id, seg0.name.range.start);
+                if (local.found()) {
+                    if (local.single) |sym| {
+                        try self.early_bindings.put(self.arena, .{ .item = item_id, .hir = p.id }, sym);
+                        try self.recordOcc(seg0.name.range, sym, .read, null);
+                    }
+                    if (local.candidates.len > 0) {
+                        try self.early_overloads.put(self.arena, .{ .item = item_id, .hir = p.id }, .{ .candidates = local.candidates });
+                    }
+                    return;
+                }
+                if (self.lookupVisibleTypeParam(seg0_id)) |tp| {
+                    try self.early_bindings.put(self.arena, .{ .item = item_id, .hir = p.id }, .{ .type_param = tp });
+                    try self.recordOcc(seg0.name.range, .{ .type_param = tp }, .type_ref, null);
+                    return;
+                }
+                const res = try self.lookupUnqualified(scope_id, seg0_id, local);
                 if (res.single) |sym| {
                     try self.early_bindings.put(self.arena, .{ .item = item_id, .hir = p.id }, sym);
                     try self.recordOcc(seg0.name.range, sym, .read, null);
@@ -595,6 +926,7 @@ const FileResolver = struct {
                 try self.walkExpr(item_id, scope_id, b.lhs);
                 try self.walkExpr(item_id, scope_id, b.rhs);
             },
+            .let_destructor => |ld| try self.walkExpr(item_id, scope_id, ld.value),
             .assign => |asg| {
                 try self.walkExpr(item_id, scope_id, asg.lhs);
                 try self.walkExpr(item_id, scope_id, asg.rhs);
@@ -636,21 +968,7 @@ const FileResolver = struct {
             },
             .block => |*blk| try self.walkBlock(item_id, scope_id, blk, true),
             .if_expr => |ie| {
-                switch (ie.condition) {
-                    .expr => |ce| {
-                        try self.walkExpr(item_id, scope_id, ce);
-                        try self.walkBlock(item_id, scope_id, ie.then_branch, true);
-                    },
-                    .let_destructor => |ld| {
-                        try self.walkExpr(item_id, scope_id, ld.value);
-                        const parent_level = self.scopes.items[scope_id.idx].scope_level;
-                        const branch_scope = try self.pushScope(.if_let_branch, scope_id, null, ie.then_branch.range, parent_level + 1);
-                        for (ld.patterns) |*pat| {
-                            try self.bindPatternLocals(item_id, branch_scope, pat, false, ld.range.end, true);
-                        }
-                        try self.walkBlock(item_id, branch_scope, ie.then_branch, false);
-                    },
-                }
+                try self.walkConditionBranch(item_id, scope_id, ie.condition, .if_let_branch, ie.then_branch.range, ie.then_branch);
                 if (ie.else_branch) |eb| try self.walkExpr(item_id, scope_id, eb);
             },
             .match_expr => |me| {
@@ -661,7 +979,11 @@ const FileResolver = struct {
                         .pattern => |pc| {
                             const case_scope = try self.pushScope(.match_case, scope_id, null, pc.range, parent_level + 1);
                             for (pc.patterns) |*pat| {
-                                try self.bindPatternLocals(item_id, case_scope, pat, false, pat.range().end, true);
+                                try self.bindPatternLocals(item_id, case_scope, pat, .{
+                                    .visible_from = pat.range().end,
+                                    .is_block_head = true,
+                                    .enum_ctor_patterns = true,
+                                });
                             }
                             if (pc.guard) |g| try self.walkExpr(item_id, case_scope, g);
                             try self.walkBlock(item_id, case_scope, pc.body, false);
@@ -674,21 +996,7 @@ const FileResolver = struct {
                 }
             },
             .while_expr => |we| {
-                switch (we.condition) {
-                    .expr => |ce| {
-                        try self.walkExpr(item_id, scope_id, ce);
-                        try self.walkBlock(item_id, scope_id, we.body, true);
-                    },
-                    .let_destructor => |ld| {
-                        try self.walkExpr(item_id, scope_id, ld.value);
-                        const parent_level = self.scopes.items[scope_id.idx].scope_level;
-                        const loop_scope = try self.pushScope(.while_let_branch, scope_id, null, we.body.range, parent_level + 1);
-                        for (ld.patterns) |*pat| {
-                            try self.bindPatternLocals(item_id, loop_scope, pat, false, ld.range.end, true);
-                        }
-                        try self.walkBlock(item_id, loop_scope, we.body, false);
-                    },
-                }
+                try self.walkConditionBranch(item_id, scope_id, we.condition, .while_let_branch, we.body.range, we.body);
             },
             .do_while_expr => |dw| {
                 try self.walkBlock(item_id, scope_id, dw.body, true);
@@ -698,7 +1006,10 @@ const FileResolver = struct {
                 try self.walkExpr(item_id, scope_id, fi.iterable);
                 const parent_level = self.scopes.items[scope_id.idx].scope_level;
                 const for_scope = try self.pushScope(.for_in_body, scope_id, null, fi.range, parent_level + 1);
-                try self.bindPatternLocals(item_id, for_scope, fi.pattern, false, fi.iterable.range().end, true);
+                try self.bindPatternLocals(item_id, for_scope, fi.pattern, .{
+                    .visible_from = fi.iterable.range().end,
+                    .is_block_head = true,
+                });
                 if (fi.guard) |g| try self.walkExpr(item_id, for_scope, g);
                 try self.walkBlock(item_id, for_scope, fi.body, false);
             },
@@ -720,12 +1031,18 @@ const FileResolver = struct {
                     switch (cl) {
                         .catch_ => |cc| {
                             const c_scope = try self.pushScope(.catch_or_handle_clause, scope_id, null, cc.range, parent_level + 1);
-                            try self.bindPatternLocals(item_id, c_scope, cc.pattern, false, cc.pattern.range().end, true);
+                            try self.bindPatternLocals(item_id, c_scope, cc.pattern, .{
+                                .visible_from = cc.pattern.range().end,
+                                .is_block_head = true,
+                            });
                             try self.walkBlock(item_id, c_scope, cc.body, false);
                         },
                         .handle => |hc| {
                             const h_scope = try self.pushScope(.catch_or_handle_clause, scope_id, null, hc.range, parent_level + 1);
-                            try self.bindPatternLocals(item_id, h_scope, hc.pattern, false, hc.pattern.range().end, true);
+                            try self.bindPatternLocals(item_id, h_scope, hc.pattern, .{
+                                .visible_from = hc.pattern.range().end,
+                                .is_block_head = true,
+                            });
                             try self.walkBlock(item_id, h_scope, hc.body, false);
                         },
                     }
@@ -738,6 +1055,7 @@ const FileResolver = struct {
                 const parent_level = self.scopes.items[scope_id.idx].scope_level;
                 const lam_scope = try self.pushScope(.param_list, scope_id, null, lam.range, parent_level + 1);
                 for (lam.params) |param| {
+                    if (!try when_mod.isParamActive(self.whenContext(), &param)) continue;
                     if (package_mod.unwrapHirParam(param)) |hp| {
                         var ann_ty: ?TypeId = null;
                         if (hp.ty) |pt| ann_ty = try self.resolveTypeNode(item_id, pt);
@@ -791,11 +1109,19 @@ const FileResolver = struct {
         for (blk.stmts) |*stmt| {
             switch (stmt.*) {
                 .binding => |b| {
+                    if (!try when_mod.isBindingActive(self.whenContext(), &b)) continue;
                     var ann_ty: ?TypeId = null;
                     if (b.ty) |t| ann_ty = try self.resolveTypeNode(item_id, t);
                     if (b.init) |ie| try self.walkExpr(item_id, block_scope, ie);
                     // 绑定在初始化表达式结束后生效，避免 `let x = x + 1` 自绑定
-                    try self.bindPatternLocals(item_id, block_scope, b.pattern, b.kind == .var_, b.range.end, false);
+                    const first_new_local: usize = self.locals.items.len;
+                    try self.bindPatternLocals(item_id, block_scope, b.pattern, .{
+                        .is_mut = b.kind == .var_,
+                        .visible_from = b.range.end,
+                    });
+                    if (b.kind == .let_ and b.init == null) {
+                        for (self.locals.items[first_new_local..]) |*loc| loc.is_uninitialized_let = true;
+                    }
                     if (ann_ty) |aty| {
                         // 单名绑定回填显式类型注解
                         if (b.pattern.* == .binding and self.locals.items.len > 0) {
@@ -805,6 +1131,7 @@ const FileResolver = struct {
                 },
                 .expr => |es| try self.walkExpr(item_id, block_scope, es.value),
                 .item => |*local_item| {
+                    if (!try when_mod.isItemActive(self.whenContext(), local_item)) continue;
                     if (local_item.* == .func) {
                         const f = local_item.func;
                         const fn_name = switch (f.name) {
@@ -858,6 +1185,7 @@ const FileResolver = struct {
         const param_scope = try self.pushScope(.param_list, parent_scope, null, body_range, parent_level + 1);
 
         for (params) |param| {
+            if (!try when_mod.isParamActive(self.whenContext(), &param)) continue;
             if (package_mod.unwrapHirParam(param)) |hp| {
                 var ann_ty: ?TypeId = null;
                 if (hp.ty) |pt| ann_ty = try self.resolveTypeNode(item_id, pt);
@@ -872,35 +1200,47 @@ const FileResolver = struct {
         }
     }
 
-    /// 递归绑定模式中的局部变量。
+    /// 模式局部符号绑定选项（替代多个同型布尔参数，明确各标志的语义）。
+    const PatternBindMode = struct {
+        /// 绑定变量是否可变（`var` 声明为 `true`，`let`/模式匹配为 `false`）。
+        is_mut: bool = false,
+        /// 绑定符号开始可见的字节偏移（通常为模式或初始化表达式末尾）。
+        visible_from: u32,
+        /// 绑定是否位于块头/分支头，参与与外层同级声明的重定义检查。
+        is_block_head: bool = false,
+        /// 是否把匹配可见枚举构造器的绑定名视为构造器模式而不创建局部符号。
+        enum_ctor_patterns: bool = false,
+    };
+
+    /// 递归绑定模式中的局部变量；`mode.enum_ctor_patterns` 为 true 时把匹配可见枚举构造器的绑定名视为构造器模式，
+    /// 不创建局部符号。声明绑定与 for-in 等名称位置始终创建局部符号。
     fn bindPatternLocals(
         self: *FileResolver,
         item_id: common.ItemId,
         scope_id: ScopeId,
         pat: *const common.HirPattern,
-        is_mut: bool,
-        visible_from: u32,
-        is_block_head: bool,
+        mode: PatternBindMode,
     ) PlatformError!void {
         const global_item: ids.GlobalItemId = .{ .file = self.file, .item = item_id };
         switch (pat.*) {
             .binding => |bp| {
-                _ = try self.addLocal(scope_id, global_item, .variable, bp.name, .{ .item = item_id, .hir = bp.id }, visible_from, is_mut, null, null, is_block_head);
+                if (mode.enum_ctor_patterns and try self.isVisibleEnumConstructor(bp.name)) return;
+                _ = try self.addLocal(scope_id, global_item, .variable, bp.name, .{ .item = item_id, .hir = bp.id }, mode.visible_from, mode.is_mut, null, null, mode.is_block_head);
             },
             .tuple => |tp| {
                 for (tp.elements) |*el| {
-                    try self.bindPatternLocals(item_id, scope_id, el, is_mut, visible_from, is_block_head);
+                    try self.bindPatternLocals(item_id, scope_id, el, mode);
                 }
             },
             .enum_ => |ep| {
                 for (ep.args) |*arg| {
-                    try self.bindPatternLocals(item_id, scope_id, arg, is_mut, visible_from, is_block_head);
+                    try self.bindPatternLocals(item_id, scope_id, arg, mode);
                 }
             },
             .typed => |tp| {
                 const ty = try self.resolveTypeNode(item_id, tp.ty);
                 if (tp.name) |n| {
-                    _ = try self.addLocal(scope_id, global_item, .variable, n, .{ .item = item_id, .hir = tp.id }, visible_from, is_mut, ty, null, is_block_head);
+                    _ = try self.addLocal(scope_id, global_item, .variable, n, .{ .item = item_id, .hir = tp.id }, mode.visible_from, mode.is_mut, ty, null, mode.is_block_head);
                 }
             },
             .except_type, .command_type => |cp| {
@@ -910,12 +1250,59 @@ const FileResolver = struct {
                     if (first_ty == null) first_ty = rt;
                 }
                 if (cp.name) |n| {
-                    _ = try self.addLocal(scope_id, global_item, .variable, n, .{ .item = item_id, .hir = cp.id }, visible_from, false, first_ty, null, is_block_head);
+                    _ = try self.addLocal(scope_id, global_item, .variable, n, .{ .item = item_id, .hir = cp.id }, mode.visible_from, false, first_ty, null, mode.is_block_head);
                 }
             },
             .const_ => |cp| try self.walkExpr(item_id, scope_id, cp.value),
             .wildcard => {},
         }
+    }
+
+    /// 判定名称是否为当前文件可见的无限定枚举构造器：当前包、显式导入条目与通配符导入包（含隐式 std.core）。
+    fn isVisibleEnumConstructor(self: *FileResolver, name: common.Name) PlatformError!bool {
+        const name_id = try self.db.strings.intern(name.text);
+        if (self.pkg_state.enum_ctors.get(name_id)) |ctors| {
+            for (ctors) |ctor_def| {
+                const de = self.pkg_state.getDef(ctor_def.idx) orelse continue;
+                if (de.effective_vis == .private and (de.source_file == null or !common.FileId.eql(de.source_file.?, self.file))) continue;
+                return true;
+            }
+        }
+        // 包内任一文件导入的枚举类型，其构造器对整个包可见
+        for (self.pkg_state.lookupImportedEnumCtors(name_id)) |ctor_def| {
+            const de = self.db.getDef(ctor_def) catch continue;
+            if (de.effective_vis == .private and (de.source_file == null or !common.FileId.eql(de.source_file.?, self.file))) continue;
+            return true;
+        }
+        if (self.explicit_imports.get(name_id)) |entries| {
+            for (entries) |exp| {
+                const de = self.db.getDef(exp.def) catch continue;
+                if (de.kind == .enum_variant) return true;
+            }
+        }
+        // 显式导入的枚举类型（含别名导入与指向枚举的类型别名）展开其构造器为当前文件可见的无限定名称
+        var imported_enum_it = self.explicit_imports.valueIterator();
+        while (imported_enum_it.next()) |entries| {
+            for (entries.*) |exp| {
+                const enum_def = (try self.db.enumDeclOf(exp.def)) orelse continue;
+                const enum_entry = self.db.getDef(enum_def) catch continue;
+                for (enum_entry.members) |m_def| {
+                    const me = self.db.getDef(m_def) catch continue;
+                    if (me.kind == .enum_variant and me.name == name_id) return true;
+                }
+            }
+        }
+        for (self.glob_import_pkgs.items) |gp| {
+            const ps = self.db.packageState(gp) catch continue;
+            const rel = self.db.pkg_interner.relation(self.pkg_state.pkg_id, gp);
+            const ctors = ps.enum_ctors.get(name_id) orelse continue;
+            for (ctors) |ctor_def| {
+                const de = ps.getDef(ctor_def.idx) orelse continue;
+                if (!access_mod.isVisibleInRelation(de.effective_vis, rel)) continue;
+                return true;
+            }
+        }
+        return false;
     }
 };
 
@@ -936,6 +1323,9 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
     };
     defer resolver.deinit();
 
+    // 校验本文件生效的条件配置（内置键取值、cjc_version 格式与自定义键）
+    try when_mod.validateFileConfig(resolver.whenContext());
+
     // 1. 收集文件级显式与通配符导入（含隐式 std.core.*）并记录导入段定位
     if (db.config.target.implicit_prelude) {
         if (db.types.known.std_core_pkg) |core_pkg| {
@@ -944,7 +1334,7 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
     }
     var flat_imps: std.ArrayListUnmanaged(package_mod.FlatImport) = .empty;
     for (lowered.hir_file.imports) |imp| {
-        try package_mod.flattenImportItem(db, a, imp, null, null, &.{}, &flat_imps);
+        try package_mod.flattenImportItem(resolver.whenContext(), a, imp, null, null, &.{}, &flat_imps);
     }
 
     var exp_acc: std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(ExportEntry)) = .empty;
@@ -1015,6 +1405,7 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
     const root_scope = try resolver.pushScope(.package_top, null, null, .{ .start = 0, .end = @intCast(content.len) }, 0);
 
     for (lowered.hir_file.items, 0..) |*item, idx| {
+        if (!try when_mod.isItemActive(resolver.whenContext(), item)) continue;
         const item_id = common.ItemId.fromIndex(@intCast(idx));
         try resolveTopItem(&resolver, root_scope, item_id, package_mod.unwrapMacroItem(item));
     }
@@ -1062,6 +1453,12 @@ fn buildVisibleExtendIndex(r: *FileResolver) PlatformError!void {
     defer candidate_pkgs.deinit(r.db.gpa);
 
     try candidate_pkgs.put(r.db.gpa, r.pkg_state.pkg_id, {});
+    // `std.core` 是每个仓颉源码文件隐式可见的基础包，其直接扩展即使未显式 import 也应参与成员查找。
+    if (r.db.types.known.std_core_pkg) |core_pkg| {
+        if (core_pkg != r.pkg_state.pkg_id) try candidate_pkgs.put(r.db.gpa, core_pkg, {});
+    }
+    // 包级直接依赖中声明的扩展对整个包的源码文件可见（`public import` 重导出类型时尤其需要）。
+    for (r.pkg_state.direct_deps) |dep| try candidate_pkgs.put(r.db.gpa, dep, {});
     for (r.glob_import_pkgs.items) |gp| try candidate_pkgs.put(r.db.gpa, gp, {});
     var pkg_it = r.explicit_pkg_imports.valueIterator();
     while (pkg_it.next()) |p| try candidate_pkgs.put(r.db.gpa, p.*, {});
@@ -1080,13 +1477,18 @@ fn buildVisibleExtendIndex(r: *FileResolver) PlatformError!void {
     defer {
         for (&prim_acc) |*list| list.deinit(r.db.gpa);
     }
+    var builtin_acc: [@typeInfo(BuiltinExtendTarget).@"enum".field_names.len]std.ArrayListUnmanaged(DefId) = @splat(.empty);
+    defer {
+        for (&builtin_acc) |*list| list.deinit(r.db.gpa);
+    }
 
     var p_it = candidate_pkgs.keyIterator();
     while (p_it.next()) |p_ptr| {
         const ps = r.db.packageState(p_ptr.*) catch continue;
         const is_same = p_ptr.* == r.pkg_state.pkg_id;
         for (ps.extends) |ext| {
-            if (!is_same and !ext.is_exported) continue;
+            // std.core 对包外可见类型的直接扩展默认导出（构建 std.core 时 KnownDefs 尚未绑定，is_exported 会偏低）
+            if (!is_same and !access_mod.isExtendExported(r.db, ext)) continue;
             switch (ext.target_kind) {
                 .nominal => |tdef| {
                     const gop = try nom_acc.getOrPut(r.db.gpa, tdef);
@@ -1095,6 +1497,9 @@ fn buildVisibleExtendIndex(r: *FileResolver) PlatformError!void {
                 },
                 .prim => |pk| {
                     try prim_acc[@backingInt(pk)].append(r.db.gpa, ext.def);
+                },
+                .builtin => |bt| {
+                    try builtin_acc[@backingInt(bt)].append(r.db.gpa, ext.def);
                 },
             }
         }
@@ -1107,6 +1512,11 @@ fn buildVisibleExtendIndex(r: *FileResolver) PlatformError!void {
     for (prim_acc, 0..) |list, idx| {
         if (list.items.len > 0) {
             r.visible_extends.by_prim[idx] = try a.dupe(DefId, list.items);
+        }
+    }
+    for (builtin_acc, 0..) |list, idx| {
+        if (list.items.len > 0) {
+            r.visible_extends.by_builtin[idx] = try a.dupe(DefId, list.items);
         }
     }
 }
@@ -1311,6 +1721,7 @@ fn resolveTopItem(
         },
         .foreign => |fg| {
             for (fg.members) |*mem| {
+                if (!try when_mod.isItemActive(r.whenContext(), mem)) continue;
                 if (mem.* == .func) {
                     const f = mem.func;
                     try r.walkFuncBody(item_id, root_scope, f.params, f.ret_type, null);
@@ -1358,6 +1769,7 @@ fn resolveContainerItem(
         }
     }
     for (variants) |*v| {
+        if (!try when_mod.isVariantActive(r.whenContext(), v)) continue;
         if (package_mod.unwrapEnumCtor(v)) |ctor| {
             for (ctor.payload) |pl| {
                 if (pl == .ty) {
@@ -1368,6 +1780,7 @@ fn resolveContainerItem(
     }
 
     for (members, 0..) |*mem, m_idx| {
+        if (!try when_mod.isItemActive(r.whenContext(), mem)) continue;
         switch (mem.*) {
             .func => |f| {
                 const m_def = findDefForMember(r.pkg_state, r.file, item_id, @intCast(m_idx));
@@ -1401,6 +1814,7 @@ fn resolveContainerItem(
                     const global_item: ids.GlobalItemId = .{ .file = r.file, .item = item_id };
                     const acc_scope = try r.pushScope(.param_list, body_scope, null, acc.range, 2);
                     for (acc.params) |param| {
+                        if (!try when_mod.isParamActive(r.whenContext(), &param)) continue;
                         if (package_mod.unwrapHirParam(param)) |hp| {
                             if (hp.name) |pn| {
                                 _ = try r.addLocal(acc_scope, global_item, .param, pn, .{ .item = item_id, .hir = hp.id }, pn.range.end, false, pty, null, true);

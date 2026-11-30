@@ -12,6 +12,7 @@ const type_interner_mod = @import("../interner/TypeInterner.zig");
 const solver_mod = @import("solver.zig");
 const subtype_mod = @import("subtype.zig");
 const package_mod = @import("../resolve/package.zig");
+const when_mod = @import("../platform/When.zig");
 
 const LocalSolver = solver_mod.LocalSolver;
 const PlatformError = file_state_mod.PlatformError;
@@ -55,6 +56,7 @@ pub fn checkLambda(
     const no_box: subtype_mod.SubtypeOptions = .{ .implicit_boxed = false, .allow_option_box = false };
     var idx: usize = 0;
     for (lam.params) |param| {
+        if (!try when_mod.isParamActive(.{ .db = db, .file = checker.global_item.file, .arena = checker.arena }, &param)) continue;
         if (package_mod.unwrapHirParam(param)) |hp| {
             const p_ty: TypeId = if (hp.ty) |ht| blk: {
                 const ann = checker.resolve_data.resolved_types.get(.{ .item = checker.global_item.item, .hir = ht.id() }) orelse TypeInterner.err_ty;
@@ -85,11 +87,20 @@ pub fn checkLambda(
         try checker.synthCallableBody(lam.body)
     else
         try checker.checkCallableBody(lam.body, tgt_ret);
+    // 期望返回类型可能带有求解中间态占位符（如 `(Int64) -> ?quest`）：此时若函数体给出了更具体的类型，
+    // 以函数体类型作为 Lambda 类型，避免占位符随 Lambda 类型泄漏到外层求解。
+    const ret_ty = if (tgt_ret == TypeInterner.quest_ty)
+        body_ret
+    else if (db.types.hasQuest(tgt_ret) and body_ret != TypeInterner.err_ty and !db.types.hasQuest(body_ret) and
+        try subtype_mod.isSubtype(db, checker.global_item.file, body_ret, tgt_ret, .{}))
+        body_ret
+    else
+        tgt_ret;
 
     const param_list = try db.types.internList(final_params[0..idx]);
     const fn_ty = try db.types.intern(.{ .func = .{
         .params = param_list,
-        .ret = if (tgt_ret == TypeInterner.quest_ty) body_ret else tgt_ret,
+        .ret = ret_ty,
         .is_cfunc = t_data.func.is_cfunc,
     } });
     checker.setNodeType(lam.id, fn_ty);
@@ -109,6 +120,7 @@ pub fn synthLambda(
 
     var idx: usize = 0;
     for (lam.params) |param| {
+        if (!try when_mod.isParamActive(.{ .db = db, .file = checker.global_item.file, .arena = checker.arena }, &param)) continue;
         if (package_mod.unwrapHirParam(param)) |hp| {
             const p_ty = if (hp.ty) |ht|
                 checker.resolve_data.resolved_types.get(.{ .item = checker.global_item.item, .hir = ht.id() }) orelse TypeInterner.err_ty
