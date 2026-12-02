@@ -3,3 +3,5 @@ zig-out/
 zig-pkg/
 .vscode/
 scratch/
+# 符号绑定探针的编译产物，源文件是 bindprobe.c
+macro-rt/tests/macroprobe/bindprobe
