@@ -18,6 +18,7 @@ const access_mod = @import("access.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const when_mod = @import("../platform/When.zig");
 const literal_mod = @import("../typeck/literal.zig");
+const expansion_mod = @import("../macro/Expansion.zig");
 
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
 const BuiltinExtendTarget = pkg_state_mod.BuiltinExtendTarget;
@@ -79,6 +80,9 @@ const FileResolver = struct {
     tp_scopes: std.ArrayListUnmanaged(TypeParamScope) = .empty,
     /// 当前封闭名义类型或扩展链（内层在尾部）。
     enclosing_defs: std.ArrayListUnmanaged(DefId) = .empty,
+    /// 是否正在早绑定宏调用输入子树：置位时 `@When` 不求值、不诊断（编译器对 `MACRO_EXPAND_*`
+    /// 一律 `SKIP_CHILDREN`）。仅顶层循环在处理 `.macro_expand` 项期间置位。
+    skip_when: bool = false,
 
     /// 释放临时缓冲容器（不释放已写入 `arena` 的产物）。
     fn deinit(self: *FileResolver) void {
@@ -117,7 +121,7 @@ const FileResolver = struct {
 
     /// 构造当前文件的条件编译求值上下文（带诊断收集器）。
     fn whenContext(self: *FileResolver) when_mod.Context {
-        return .{ .db = self.db, .file = self.file, .arena = self.arena, .diags = &self.diagnostics };
+        return .{ .db = self.db, .file = self.file, .arena = self.arena, .diags = &self.diagnostics, .skip_when = self.skip_when };
     }
 
     /// 构造当前上下文的 `TypeResolveEnv`。
@@ -1307,6 +1311,9 @@ const FileResolver = struct {
 };
 
 /// 文件级词法早绑定入口：在 `FileQueryState.sema_arena` 中构建不可变 `FileResolveData`，返回指针借用自 `sema_arena`。
+///
+/// 读路径不推展开：宏展开由写路径（`addWorkspaceFile`/`addExternalFile`/`updateFile`/`gcTypes`）
+/// 提前完成，`packageState` 会校验本包文件已准备好，未准备好返回 `error.ExpansionNotPrepared`。
 pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const FileResolveData {
     const fstate = db.file_states.get(file) orelse return error.InvalidFileId;
     const lowered = try db.lower(file);
@@ -1324,7 +1331,9 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
     defer resolver.deinit();
 
     // 校验本文件生效的条件配置（内置键取值、cjc_version 格式与自定义键）
-    try when_mod.validateFileConfig(resolver.whenContext());
+    // 合成源没有自己的条件配置，配置校验属于调用点文件。
+    const origin = db.source.expansionOrigin(file);
+    if (origin == null) try when_mod.validateFileConfig(resolver.whenContext());
 
     // 1. 收集文件级显式与通配符导入（含隐式 std.core.*）并记录导入段定位
     if (db.config.target.implicit_prelude) {
@@ -1332,66 +1341,18 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
             if (core_pkg != pkg_id) try resolver.glob_import_pkgs.append(a, core_pkg);
         }
     }
-    var flat_imps: std.ArrayListUnmanaged(package_mod.FlatImport) = .empty;
-    for (lowered.hir_file.imports) |imp| {
-        try package_mod.flattenImportItem(resolver.whenContext(), a, imp, null, null, &.{}, &flat_imps);
-    }
-
-    var exp_acc: std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(ExportEntry)) = .empty;
-    for (flat_imps.items) |fi| {
-        const full_segs = if (fi.kind == .glob)
-            fi.prefix
-        else blk: {
-            const tmp = try a.alloc(InternedId, fi.prefix.len + 1);
-            @memcpy(tmp[0..fi.prefix.len], fi.prefix);
-            tmp[fi.prefix.len] = fi.target_name;
-            break :blk tmp;
-        };
-        const as_pkg = package_mod.resolveImportPackage(db, fi.org, full_segs);
-        const parent_pkg = if (fi.prefix.len > 0) package_mod.resolveImportPackage(db, fi.org, fi.prefix) else null;
-
-        if (fi.kind == .glob) {
-            if (as_pkg) |tp| {
-                if (tp != pkg_id) try resolver.glob_import_pkgs.append(a, tp);
-            }
-            continue;
-        }
-        const bind_name = if (fi.kind == .alias) fi.alias_name else fi.target_name;
-        var matched_member = false;
-        if (parent_pkg) |tp| {
-            if (tp != pkg_id) {
-                if (db.packageState(tp)) |ts| {
-                    const rel = db.pkg_interner.relation(pkg_id, tp);
-                    const entries = ts.lookupTop(fi.target_name);
-                    if (entries.len > 0) {
-                        matched_member = true;
-                        for (entries) |e| {
-                            if (!access_mod.isVisibleInRelation(e.vis, rel)) continue;
-                            const gop = try exp_acc.getOrPut(a, bind_name);
-                            if (!gop.found_existing) gop.value_ptr.* = .empty;
-                            try gop.value_ptr.append(a, .{
-                                .def = e.def,
-                                .exported_name = bind_name,
-                                .vis = e.vis,
-                                .is_reexport = fi.modifier != null and fi.modifier.? != .private,
-                                .source_file = file,
-                            });
-                        }
-                    }
-                } else |_| {}
-            }
-        }
-        if (!matched_member) {
-            if (as_pkg) |ip| {
-                if (ip != pkg_id) try resolver.explicit_pkg_imports.put(a, bind_name, ip);
-            }
-        }
-    }
+    // 合成源文本里没有 `import`，导入项取自调用点文件。
+    var bindings = if (origin) |org| blk: {
+        const caller_lowered = try db.lower(org.file);
+        break :blk try collectImportBindings(db, a, file, caller_lowered.hir_file.imports);
+    } else try collectImportBindings(db, a, file, lowered.hir_file.imports);
+    defer bindings.deinit(db.gpa);
+    for (bindings.globs.items) |gp| try resolver.glob_import_pkgs.append(a, gp);
     {
-        var it = exp_acc.iterator();
-        while (it.next()) |kv| {
-            try resolver.explicit_imports.put(a, kv.key_ptr.*, kv.value_ptr.items);
-        }
+        var it = bindings.explicit.iterator();
+        while (it.next()) |kv| try resolver.explicit_imports.put(a, kv.key_ptr.*, kv.value_ptr.*);
+        var pkg_it = bindings.explicit_pkgs.iterator();
+        while (pkg_it.next()) |kv| try resolver.explicit_pkg_imports.put(a, kv.key_ptr.*, kv.value_ptr.*);
     }
 
     // 2. 构建当前文件 VisibleExtendIndex（本包 + 导入包 + 已引入类型所属包）
@@ -1407,8 +1368,15 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
     for (lowered.hir_file.items, 0..) |*item, idx| {
         if (!try when_mod.isItemActive(resolver.whenContext(), item)) continue;
         const item_id = common.ItemId.fromIndex(@intCast(idx));
+        // 宏调用输入子树不求值 `@When`：早绑定仍在输入声明上进行，但条件不参与过滤。
+        const prev_skip_when = resolver.skip_when;
+        resolver.skip_when = prev_skip_when or item.* == .macro_expand;
+        defer resolver.skip_when = prev_skip_when;
         try resolveTopItem(&resolver, root_scope, item_id, package_mod.unwrapMacroItem(item));
     }
+
+    // 5. 宏调用名解析：结果写入早绑定表与段级定位，供 `symbolAt`、`references` 与展开共用。
+    try resolveMacroCalls(&resolver);
 
     // 展平各作用域直属局部符号索引并回填精确的 locals_start / locals_len 连续区间
     var flat_indices: std.ArrayListUnmanaged(u32) = .empty;
@@ -1444,6 +1412,272 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
         .diagnostics = try resolver.diagnostics.toOwnedSlice(a),
     };
     return out;
+}
+
+/// 文件导入绑定：显式导入的导出条目、包别名与通配符导入包。
+const ImportBindings = struct {
+    explicit: std.AutoHashMapUnmanaged(InternedId, []const ExportEntry) = .empty,
+    explicit_pkgs: std.AutoHashMapUnmanaged(InternedId, PackageId) = .empty,
+    globs: std.ArrayListUnmanaged(PackageId) = .empty,
+
+    /// 释放三个容器；内部切片分配在构建用的 `arena`。
+    fn deinit(self: *ImportBindings, gpa: std.mem.Allocator) void {
+        self.explicit.deinit(gpa);
+        self.explicit_pkgs.deinit(gpa);
+        self.globs.deinit(gpa);
+    }
+};
+
+/// 展平文件级导入并生成绑定表；同包导入不写入结果（同包名字直接查包导出表）。
+///
+/// `imports` 是导入项的来源：普通文件取自身 `hir_file.imports`，合成源取调用点文件的
+/// 导入项（合成源文本里没有 `import`）。
+fn collectImportBindings(
+    db: *Database,
+    arena: std.mem.Allocator,
+    file: common.FileId,
+    imports: []const common.ImportItem,
+) PlatformError!ImportBindings {
+    const caller_pkg = try db.packageOfFile(file);
+    const ctx: when_mod.Context = .{ .db = db, .file = file, .arena = arena };
+    var out = ImportBindings{};
+    errdefer out.deinit(db.gpa);
+
+    var flat_imps: std.ArrayListUnmanaged(package_mod.FlatImport) = .empty;
+    for (imports) |imp| {
+        try package_mod.flattenImportItem(ctx, arena, imp, null, null, &.{}, &flat_imps);
+    }
+
+    var exp_acc: std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(ExportEntry)) = .empty;
+    // 列表缓冲分配在 `arena`，只释放映射自身的表。
+    defer exp_acc.deinit(db.gpa);
+    for (flat_imps.items) |fi| {
+        const full_segs = if (fi.kind == .glob)
+            fi.prefix
+        else blk: {
+            const tmp = try arena.alloc(InternedId, fi.prefix.len + 1);
+            @memcpy(tmp[0..fi.prefix.len], fi.prefix);
+            tmp[fi.prefix.len] = fi.target_name;
+            break :blk tmp;
+        };
+        const as_pkg = package_mod.resolveImportPackage(db, fi.org, full_segs);
+        const parent_pkg = if (fi.prefix.len > 0) package_mod.resolveImportPackage(db, fi.org, fi.prefix) else null;
+
+        if (fi.kind == .glob) {
+            if (as_pkg) |tp| {
+                if (tp != caller_pkg) try out.globs.append(db.gpa, tp);
+            }
+            continue;
+        }
+        const bind_name = if (fi.kind == .alias) fi.alias_name else fi.target_name;
+        var matched_member = false;
+        if (parent_pkg) |tp| {
+            if (tp != caller_pkg) {
+                if (db.packageState(tp)) |ts| {
+                    const rel = db.pkg_interner.relation(caller_pkg, tp);
+                    const entries = ts.lookupTop(fi.target_name);
+                    if (entries.len > 0) {
+                        matched_member = true;
+                        for (entries) |e| {
+                            if (!access_mod.isVisibleInRelation(e.vis, rel)) continue;
+                            const gop = try exp_acc.getOrPut(db.gpa, bind_name);
+                            if (!gop.found_existing) gop.value_ptr.* = .empty;
+                            try gop.value_ptr.append(arena, .{
+                                .def = e.def,
+                                .exported_name = bind_name,
+                                .vis = e.vis,
+                                .is_reexport = fi.modifier != null and fi.modifier.? != .private,
+                                .source_file = file,
+                            });
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+        if (!matched_member) {
+            if (as_pkg) |ip| {
+                if (ip != caller_pkg) try out.explicit_pkgs.put(db.gpa, bind_name, ip);
+            }
+        }
+    }
+    var it = exp_acc.iterator();
+    while (it.next()) |kv| {
+        try out.explicit.put(db.gpa, kv.key_ptr.*, kv.value_ptr.items);
+    }
+    return out;
+}
+
+/// 宏调用解析结果。
+pub const MacroResolution = union(enum) {
+    /// 解析到唯一的宏定义及其所属包。
+    found: struct { def: DefId, package: PackageId },
+    /// 同名候选多于一。
+    ambiguous,
+    /// 没有候选。
+    not_found,
+};
+
+/// 宏调用名解析器。
+///
+/// 按 `MACRO.md` 6.1 的查找顺序：包别名、显式导入、通配符导入、包顶层导出表。只使用调用点
+/// 文件的 HIR 导入环境，不依赖 `FileResolveData`：展开发生在包状态建立之前。同包宏只在包
+/// 状态已经存在时解析，避免在包构建中重入。
+pub const MacroResolver = struct {
+    db: *Database,
+    caller_pkg: PackageId,
+    bindings: ImportBindings,
+
+    /// 读取调用点文件的导入环境；`bindings` 的内容分配在 `arena`。
+    ///
+    /// 合成源上的宏调用沿用根调用点文件的导入环境：产物文本里通常没有 `import`，但它展开
+    /// 之后仍然处在该文件的词法环境里。
+    pub fn init(db: *Database, arena: std.mem.Allocator, file: common.FileId) PlatformError!MacroResolver {
+        var env_file = file;
+        while (db.source.expansionOrigin(env_file)) |origin| env_file = origin.file;
+        const lowered = try db.lower(env_file);
+        return .{
+            .db = db,
+            .caller_pkg = try db.packageOfFile(file),
+            .bindings = try collectImportBindings(db, arena, env_file, lowered.hir_file.imports),
+        };
+    }
+
+    /// 释放导入绑定容器。
+    pub fn deinit(self: *MacroResolver, gpa: std.mem.Allocator) void {
+        self.bindings.deinit(gpa);
+    }
+
+    /// 解析宏调用名。
+    ///
+    /// 同名宏按形参个数区分重载：带 `[...]` 属性时取两个形参的版本（`attr` 与 `input`），
+    /// 否则取一个形参的版本。两个候选形参个数相同仍然判定为歧义。
+    pub fn resolve(self: *const MacroResolver, call: *const common.MacroCall) MacroResolution {
+        const path = call.path;
+        if (path.len == 0) return .not_found;
+        const db = self.db;
+        const want_params: u8 = if (call.attributes != null) 2 else 1;
+
+        if (path.len == 1) {
+            const name = db.strings.intern(path[0].text) catch return .not_found;
+            var result: MacroResolution = .not_found;
+            var count: usize = 0;
+            if (self.bindings.explicit.get(name)) |entries| {
+                for (entries) |entry| {
+                    if (!self.isMacro(entry.def)) continue;
+                    count += self.matchCandidate(entry.def, want_params, &result);
+                }
+            }
+            for (self.bindings.globs.items) |pkg| {
+                count += self.countInPackage(pkg, name, want_params, &result);
+            }
+            if (db.packages.get(self.caller_pkg)) |ps| {
+                count += countMacroInState(ps, name, want_params, &result);
+            }
+            return if (count == 1) result else if (count > 1) .ambiguous else .not_found;
+        }
+
+        // 多段路径：前缀视作包路径，末段是宏名。
+        const name = db.strings.intern(path[path.len - 1].text) catch return .not_found;
+        const prefix = path[0 .. path.len - 1];
+        var result: MacroResolution = .not_found;
+        var count: usize = 0;
+
+        if (prefix.len == 1) {
+            const alias = db.strings.intern(prefix[0].text) catch return .not_found;
+            if (self.bindings.explicit_pkgs.get(alias)) |pkg| {
+                count += self.countInPackage(pkg, name, want_params, &result);
+            }
+        }
+
+        var segs: std.ArrayListUnmanaged(InternedId) = .empty;
+        defer segs.deinit(db.gpa);
+        var ok = true;
+        for (prefix) |seg| {
+            const id = db.strings.intern(seg.text) catch {
+                ok = false;
+                break;
+            };
+            segs.append(db.gpa, id) catch {
+                ok = false;
+                break;
+            };
+        }
+        if (ok) {
+            if (package_mod.resolveImportPackage(db, null, segs.items)) |pkg| {
+                if (pkg != self.caller_pkg) count += self.countInPackage(pkg, name, want_params, &result);
+            }
+        }
+        return if (count == 1) result else if (count > 1) .ambiguous else .not_found;
+    }
+
+    /// 判定定义是否为宏。
+    fn isMacro(self: *const MacroResolver, def: DefId) bool {
+        const ps = self.db.packages.get(def.pkg) orelse return false;
+        const entry = ps.getDef(def.idx) orelse return false;
+        return entry.kind == .macro_;
+    }
+
+    /// 判定单个已绑定候选是否满足形参个数要求，命中时写入 `out`。
+    fn matchCandidate(self: *const MacroResolver, def: DefId, want_params: u8, out: *MacroResolution) usize {
+        const ps = self.db.packages.get(def.pkg) orelse return 0;
+        const entry = ps.getDef(def.idx) orelse return 0;
+        if (entry.macro_params != want_params) return 0;
+        out.* = .{ .found = .{ .def = def, .package = def.pkg } };
+        return 1;
+    }
+
+    /// 在包导出表中查找宏名，命中时写入 `out` 并返回命中数。
+    fn countInPackage(self: *const MacroResolver, pkg: PackageId, name: InternedId, want_params: u8, out: *MacroResolution) usize {
+        if (pkg == self.caller_pkg) return 0;
+        const ps = self.db.packageState(pkg) catch return 0;
+        return countMacroInState(ps, name, want_params, out);
+    }
+};
+
+/// 在已构建的包状态中统计满足形参个数的同名宏候选。
+fn countMacroInState(ps: *const PackageState, name: InternedId, want_params: u8, out: *MacroResolution) usize {
+    var count: usize = 0;
+    for (ps.lookupTop(name)) |entry| {
+        const def = ps.getDef(entry.def.idx) orelse continue;
+        if (def.kind != .macro_) continue;
+        if (def.macro_params != want_params) continue;
+        count += 1;
+        out.* = .{ .found = .{ .def = entry.def, .package = entry.def.pkg } };
+    }
+    return count;
+}
+
+/// 宏调用名早绑定：只消费 `FileQueryState.macro_calls`，不再自己解析。
+///
+/// 解析结果由写路径在 `ensureExpansions` 里一次性写入（`MacroCallResolution`），这里只把
+/// `found` 写进早绑定表与段级定位、把 `ambiguous`/`not_found` 转成诊断。`same_package` 不在
+/// 这里发诊断：宏定义与宏调用同包由 `buildPackageState` 统一报一次。
+///
+/// 合成源没有自己的展开推进，它的 `macro_calls` 为空：产物里残留的宏调用已由展开记录报错。
+fn resolveMacroCalls(r: *FileResolver) PlatformError!void {
+    const a = r.arena;
+    const fs = r.db.file_states.get(r.file) orelse return error.InvalidFileId;
+    for (fs.macro_calls) |res| switch (res.result) {
+        .found => |def| {
+            try r.early_bindings.put(a, .{ .item = res.item, .hir = res.hir }, .{ .def = def });
+            try r.recordOcc(res.name_range, .{ .def = def }, .call, null);
+        },
+        .ambiguous => try r.diagnostics.append(a, .{
+            .file = r.file,
+            .range = res.name_range,
+            .severity = .err,
+            .source = .name_res,
+            .message = "宏调用存在多个同名候选",
+        }),
+        .not_found => try r.diagnostics.append(a, .{
+            .file = r.file,
+            .range = res.name_range,
+            .severity = .err,
+            .source = .name_res,
+            .message = "找不到宏定义",
+        }),
+        .same_package => {},
+    };
 }
 
 /// 收集当前文件可见扩展并按目标类型分组写入 `VisibleExtendIndex`。
@@ -1527,19 +1761,24 @@ fn collectFileDefSourceInfos(r: *FileResolver) PlatformError!void {
     for (file_defs) |def_id| {
         const entry = r.pkg_state.getDef(def_id.idx) orelse continue;
         const origin = entry.origin orelse continue;
-        const info = extractDefSourceInfo(r.lowered, origin) orelse continue;
+        const info = extractDefSourceInfo(r.db, origin) orelse continue;
         try r.def_source_infos.put(r.arena, def_id, info);
         try r.recordOcc(info.name_range, .{ .def = def_id }, .decl, entry.owner);
     }
 }
 
-/// 通过稳定结构路径 `DefOrigin` 从当前版本 `LoweredFile` 提取 `DefSourceInfo`。
-pub fn extractDefSourceInfo(lowered: *const frontend.LoweredFile, origin: pkg_state_mod.DefOrigin) ?DefSourceInfo {
+/// 通过稳定结构路径 `DefOrigin` 从来源文件的当前版本 `LoweredFile` 提取 `DefSourceInfo`。
+///
+/// 来源文件可能是调用点文件，也可能是合成源；返回的 `file` 就是两个区间所在的坐标系。
+pub fn extractDefSourceInfo(db: *Database, origin: pkg_state_mod.DefOrigin) ?DefSourceInfo {
+    const file = origin.fileId();
+    const lowered = db.lower(file) catch return null;
     switch (origin) {
         .top_item => |ti| {
             if (ti.item.index() >= lowered.lowered_items.len) return null;
             const item = package_mod.unwrapMacroItem(lowered.lowered_items[ti.item.index()].item);
             return .{
+                .file = file,
                 .hir_key = .{ .item = ti.item, .hir = item.id() },
                 .name_range = itemNameRange(item),
                 .decl_range = item.range(),
@@ -1550,6 +1789,7 @@ pub fn extractDefSourceInfo(lowered: *const frontend.LoweredFile, origin: pkg_st
             const top = package_mod.unwrapMacroItem(lowered.lowered_items[mi.item.index()].item);
             const mem = package_mod.getContainerMember(top, mi.member_idx) orelse return null;
             return .{
+                .file = file,
                 .hir_key = .{ .item = mi.item, .hir = mem.id() },
                 .name_range = itemNameRange(mem),
                 .decl_range = mem.range(),
@@ -1561,6 +1801,7 @@ pub fn extractDefSourceInfo(lowered: *const frontend.LoweredFile, origin: pkg_st
             if (top.* != .enum_ or ev.variant_idx >= top.enum_.variants.len) return null;
             const ctor = package_mod.unwrapEnumCtor(&top.enum_.variants[ev.variant_idx]) orelse return null;
             return .{
+                .file = file,
                 .hir_key = .{ .item = ev.item, .hir = ctor.id },
                 .name_range = ctor.name.range,
                 .decl_range = ctor.range,
@@ -1573,6 +1814,7 @@ pub fn extractDefSourceInfo(lowered: *const frontend.LoweredFile, origin: pkg_st
             if (mem.* != .primary_ctor or pcf.param_idx >= mem.primary_ctor.params.len) return null;
             const hp = package_mod.unwrapHirParam(mem.primary_ctor.params[pcf.param_idx]) orelse return null;
             return .{
+                .file = file,
                 .hir_key = .{ .item = pcf.item, .hir = hp.id },
                 .name_range = if (hp.name) |n| n.range else hp.range,
                 .decl_range = hp.range,
@@ -1584,6 +1826,7 @@ pub fn extractDefSourceInfo(lowered: *const frontend.LoweredFile, origin: pkg_st
             if (top.* != .foreign or fm.member_idx >= top.foreign.members.len) return null;
             const mem = &top.foreign.members[fm.member_idx];
             return .{
+                .file = file,
                 .hir_key = .{ .item = fm.item, .hir = mem.id() },
                 .name_range = itemNameRange(mem),
                 .decl_range = mem.range(),
@@ -1600,6 +1843,7 @@ pub fn extractDefSourceInfo(lowered: *const frontend.LoweredFile, origin: pkg_st
             var cursor: u32 = 0;
             const name_r = findPatternNameRangeAt(b_item.binding.pattern, bv.pat_ordinal, &cursor) orelse b_item.range();
             return .{
+                .file = file,
                 .hir_key = .{ .item = bv.item, .hir = b_item.id() },
                 .name_range = name_r,
                 .decl_range = b_item.range(),
@@ -1834,12 +2078,14 @@ fn resolveContainerItem(
 }
 
 /// 按 `(file, item_id)` 查找顶层声明对应的 `DefId`。
+///
+/// 产物项的 `item` 下标可能与调用点项重合，必须同时比较来源文件。
 fn findDefForTopItem(ps: *const PackageState, file: common.FileId, item_id: common.ItemId) ?DefId {
     const file_defs = ps.file_defs.get(file) orelse return null;
     for (file_defs) |def_id| {
         const entry = ps.getDef(def_id.idx) orelse continue;
         if (entry.origin) |orig| {
-            if (orig == .top_item and orig.top_item.item == item_id) return def_id;
+            if (orig == .top_item and common.FileId.eql(orig.top_item.file, file) and orig.top_item.item == item_id) return def_id;
         }
     }
     return null;
@@ -1851,8 +2097,62 @@ fn findDefForMember(ps: *const PackageState, file: common.FileId, item_id: commo
     for (file_defs) |def_id| {
         const entry = ps.getDef(def_id.idx) orelse continue;
         if (entry.origin) |orig| {
-            if (orig == .member and orig.member.item == item_id and orig.member.member_idx == member_idx) return def_id;
+            if (orig == .member and common.FileId.eql(orig.member.file, file) and orig.member.item == item_id and orig.member.member_idx == member_idx) return def_id;
         }
     }
     return null;
+}
+
+test "跨包宏调用解析到宏定义" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const macro_src =
+        \\macro package demo.macros
+        \\
+        \\public macro Derive(input: Tokens): Tokens {
+        \\    input
+        \\}
+    ;
+    const macro_file = try db.addWorkspaceFile("/macros/m.cj", macro_src, .{});
+    const macro_pkg = try db.packageOfFile(macro_file);
+
+    const caller_src =
+        \\package app
+        \\
+        \\import demo.macros.*
+        \\
+        \\@Derive
+        \\public class C {}
+    ;
+    const caller = try db.addWorkspaceFile("/app/a.cj", caller_src, .{});
+    _ = try db.packageState(try db.packageOfFile(caller));
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const lowered = try db.lower(caller);
+    var resolver = try MacroResolver.init(&db, arena, caller);
+    defer resolver.deinit(gpa);
+    const groups = try expansion_mod.collectRootCalls(arena, lowered);
+
+    var found: usize = 0;
+    for (groups) |group| {
+        for (group.calls) |call| {
+            switch (resolver.resolve(call.call)) {
+                .found => |res| {
+                    found += 1;
+                    try std.testing.expectEqual(macro_pkg, res.package);
+                    const ps = db.packages.get(res.package) orelse return error.MissingPackage;
+                    const entry = ps.getDef(res.def.idx) orelse return error.MissingDef;
+                    try std.testing.expectEqual(SymbolKind.macro_, entry.kind);
+                },
+                .ambiguous => return error.UnexpectedAmbiguous,
+                .not_found => return error.UnexpectedNotFound,
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), found);
 }

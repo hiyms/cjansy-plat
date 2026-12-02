@@ -52,6 +52,9 @@ pub const CompletionCandidate = struct {
 /// 定位单文件字节位置 `offset` 处的符号并返回只读 `SymbolView`（仅按需触发所在单个顶层声明项的 `typeCheckItem`）。
 /// 返回值内部字符串与切片借用自 `StringInterner` 或当前文件 `view_arena`，调用者不得释放。
 pub fn symbolAt(db: *Database, file: common.FileId, offset: u32) PlatformError!?SymbolView {
+    // 合成源是展开产物，对外不提供符号定位；调用点处的符号由调用点文件回答。
+    if (db.source.expansionOrigin(file) != null) return null;
+
     const lowered = try db.lower(file);
     const rd = try db.resolve(file);
 
@@ -92,13 +95,13 @@ pub fn references(
             for (rd.early_occurrences) |occ| {
                 if (!SymbolRef.eql(occ.target, target)) continue;
                 if (!include_decl and occ.kind == .decl) continue;
-                try locs.append(alloc, .{ .file = file, .range = occ.range });
+                try locs.append(alloc, mappedLocation(db, file, occ.range));
             }
             const tc = try db.typeCheckItem(loc_id.global_item);
             for (tc.late_occurrences) |occ| {
                 if (!SymbolRef.eql(occ.target, target)) continue;
                 if (!include_decl and occ.kind == .decl) continue;
-                try locs.append(alloc, .{ .file = file, .range = occ.range });
+                try locs.append(alloc, mappedLocation(db, file, occ.range));
             }
         },
         .def => |def_id| {
@@ -141,14 +144,14 @@ pub fn references(
                 for (rd.early_occurrences) |occ| {
                     if (!SymbolRef.eql(occ.target, target)) continue;
                     if (!include_decl and occ.kind == .decl) continue;
-                    try locs.append(alloc, .{ .file = fid, .range = occ.range });
+                    try locs.append(alloc, mappedLocation(db, fid, occ.range));
                 }
                 const lowered = try db.lower(fid);
                 for (0..lowered.lowered_items.len) |i| {
                     const tc = try db.typeCheckItem(.{ .file = fid, .item = common.ItemId.fromIndex(@intCast(i)) });
                     for (tc.outgoing_refs) |oref| {
                         if (!DefId.eql(oref.target, def_id)) continue;
-                        try locs.append(alloc, .{ .file = fid, .range = oref.range });
+                        try locs.append(alloc, mappedLocation(db, fid, oref.range));
                     }
                 }
             }
@@ -397,12 +400,21 @@ fn appendMembersOfDef(
 
 /// 聚合单文件全部阶段诊断（词法、语法、`lower`、包级、`resolve` 与本文件全部声明项 `typeck`），
 /// 按文件内位置优先 `(range.start, range.end, severity, source_order)` 稳定排序。
+///
 /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者通过 `alloc.free` 释放。
+/// 每条诊断的 `message` 与 `related[].message` 都深拷贝进本文件的 `FileQueryState.diag_arena`，
+/// 在以下两个事件中最先发生的那一个之前有效：再次对同一文件调用 `allDiagnostics`，
+/// 或 `Database.removeFile(file)`。跨这两个事件持有返回值即为悬垂读取。
 pub fn allDiagnostics(
     db: *Database,
     alloc: std.mem.Allocator,
     file: common.FileId,
 ) PlatformError![]common.Diagnostic {
+    const fs = db.file_states.get(file) orelse return error.InvalidFileId;
+    // 进入查询即重置诊断文本池：上一次返回的诊断文本到这里全部失效。
+    _ = fs.diag_arena.reset(.retain_capacity);
+    const diag_alloc = fs.diag_arena.allocator();
+
     _ = try db.parse(file);
     const lowered = try db.lower(file);
 
@@ -413,28 +425,133 @@ pub fn allDiagnostics(
 
     const rd = try db.resolve(file);
     const ps = try db.packageState(rd.pkg_id);
-    const fs = db.file_states.get(file) orelse return error.InvalidFileId;
 
     var out: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
     errdefer out.deinit(alloc);
 
-    try out.appendSlice(alloc, fs.parse_diagnostics);
-    try out.appendSlice(alloc, lowered.diagnostics);
+    try appendClonedDiagnostics(&out, alloc, diag_alloc, fs.parse_diagnostics);
+    try appendClonedDiagnostics(&out, alloc, diag_alloc, lowered.diagnostics);
     for (lowered.lowered_items) |li| {
-        try out.appendSlice(alloc, li.diagnostics);
+        try appendClonedDiagnostics(&out, alloc, diag_alloc, li.diagnostics);
     }
     for (ps.diagnostics) |d| {
-        if (common.FileId.eql(d.file, file)) try out.append(alloc, d);
+        if (!common.FileId.eql(d.file, file)) continue;
+        try out.append(alloc, try cloneDiagnostic(diag_alloc, d));
     }
-    try out.appendSlice(alloc, rd.diagnostics);
+    try appendClonedDiagnostics(&out, alloc, diag_alloc, rd.diagnostics);
+
+    // 展开记录里的诊断（宏体上报、失败原因）位置已在调用点坐标系。
+    for (fs.expansions) |maybe_record| {
+        const record = maybe_record orelse continue;
+        try appendClonedDiagnostics(&out, alloc, diag_alloc, record.diagnostics);
+    }
 
     for (0..lowered.lowered_items.len) |i| {
         const tc = try db.typeCheckItem(.{ .file = file, .item = common.ItemId.fromIndex(@intCast(i)) });
-        try out.appendSlice(alloc, tc.diagnostics);
+        try appendClonedDiagnostics(&out, alloc, diag_alloc, tc.diagnostics);
     }
+
+    // 合成源自身的各阶段诊断映射回调用点区间；原始产物位置保留在 `related` 里。
+    try appendSyntheticDiagnostics(db, alloc, diag_alloc, &out, file);
 
     std.mem.sort(common.Diagnostic, out.items, {}, diagnosticPosLessThan);
     return out.toOwnedSlice(alloc);
+}
+
+/// 把一组诊断逐条追加进 `out`，其中 `message` 与 `related[].message` 深拷贝进 `text_alloc`。
+///
+/// 指针内存约定：`out` 的条目数组由 `alloc` 分配，条目内的文本由 `text_alloc` 分配，
+/// 随 `text_alloc` 所属内存池释放。
+fn appendClonedDiagnostics(
+    out: *std.ArrayListUnmanaged(common.Diagnostic),
+    alloc: std.mem.Allocator,
+    text_alloc: std.mem.Allocator,
+    items: []const common.Diagnostic,
+) std.mem.Allocator.Error!void {
+    for (items) |item| try out.append(alloc, try cloneDiagnostic(text_alloc, item));
+}
+
+/// 深拷贝一条诊断的 `message` 与 `related[].message` 到 `text_alloc`。
+///
+/// `related` 里的文件与位置照抄；只有文本需要深拷贝。
+fn cloneDiagnostic(text_alloc: std.mem.Allocator, item: common.Diagnostic) std.mem.Allocator.Error!common.Diagnostic {
+    var cloned = item;
+    cloned.message = try text_alloc.dupe(u8, item.message);
+    if (item.related.len == 0) return cloned;
+    const related = try text_alloc.alloc(common.RelatedInfo, item.related.len);
+    for (item.related, related) |src, *dst| {
+        dst.* = src;
+        dst.message = try text_alloc.dupe(u8, src.message);
+    }
+    cloned.related = related;
+    return cloned;
+}
+
+/// 把出现位置映射回调用点文件；无法用单个区间表示时保留原位置。
+fn mappedLocation(db: *Database, file: common.FileId, range: common.TextRange) Location {
+    if (db.mapToOrigin(file, range)) |mapped| return .{ .file = mapped.file, .range = mapped.range };
+    return .{ .file = file, .range = range };
+}
+
+/// 收集调用点文件全部合成源的诊断，把主区间映射回调用点、原始产物位置放进 `related`。
+///
+/// 映射失败的诊断（产物区间与原文混在同一段内，无法用单个区间表示）丢弃：调用点一侧的
+/// 诊断已经能解释该次展开；保留合成源坐标会让对外位置落在不存在的文件区间上。
+///
+/// 指针内存约定：重映射后的文本直接写入调用方传入的 `text_alloc`（`FileQueryState.diag_arena`），
+/// 不再向合成源的 `expansion_arena` 追加，避免每次查询都让该内存池单调增长。
+fn appendSyntheticDiagnostics(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    text_alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(common.Diagnostic),
+    caller: common.FileId,
+) PlatformError!void {
+    var synthetic: std.ArrayListUnmanaged(common.FileId) = .empty;
+    defer synthetic.deinit(db.gpa);
+    var it = db.expansion_index.iterator();
+    while (it.next()) |kv| {
+        if (!common.FileId.eql(kv.value_ptr.*.caller, caller)) continue;
+        synthetic.append(db.gpa, kv.key_ptr.*) catch break;
+    }
+
+    for (synthetic.items) |sid| {
+        const lowered = try db.lower(sid);
+        const srd = try db.resolve(sid);
+        const sfs = db.file_states.get(sid) orelse continue;
+
+        var own: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
+        defer own.deinit(db.gpa);
+        try own.appendSlice(db.gpa, sfs.parse_diagnostics);
+        try own.appendSlice(db.gpa, lowered.diagnostics);
+        for (lowered.lowered_items) |li| try own.appendSlice(db.gpa, li.diagnostics);
+        try own.appendSlice(db.gpa, srd.diagnostics);
+        for (0..lowered.lowered_items.len) |i| {
+            const tc = try db.typeCheckItem(.{ .file = sid, .item = common.ItemId.fromIndex(@intCast(i)) });
+            try own.appendSlice(db.gpa, tc.diagnostics);
+        }
+
+        const origin = db.source.expansionOrigin(sid) orelse continue;
+        for (own.items) |diag| {
+            const mapped = db.mapToOrigin(sid, diag.range) orelse continue;
+            const message = try std.fmt.allocPrint(text_alloc, "{s}（宏 {s} 的产物）", .{ diag.message, origin.macro_name });
+            // `origin.macro_name` 借用合成源的 `File.arena`，与返回值寿命不一致，必须深拷贝。
+            const related = try text_alloc.alloc(common.RelatedInfo, 1);
+            related[0] = .{
+                .file = sid,
+                .range = diag.range,
+                .message = try text_alloc.dupe(u8, origin.macro_name),
+            };
+            try out.append(alloc, .{
+                .file = mapped.file,
+                .range = mapped.range,
+                .severity = diag.severity,
+                .source = diag.source,
+                .message = message,
+                .related = related,
+            });
+        }
+    }
 }
 
 /// 文件内诊断位置优先比较器：依次按 `range.start`、`range.end`、`severity`、来源阶段序号比较。

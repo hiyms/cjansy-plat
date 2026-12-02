@@ -10,10 +10,12 @@ const frontend = @import("frontend");
 const ids = @import("../ids.zig");
 const scope_mod = @import("../resolve/scope.zig");
 const checker_mod = @import("../typeck/checker.zig");
+const expansion_mod = @import("../macro/Expansion.zig");
 
 const PackageId = ids.PackageId;
 const FileResolveData = scope_mod.FileResolveData;
 const ItemTypeckData = checker_mod.ItemTypeckData;
+const ExpansionRecord = expansion_mod.ExpansionRecord;
 
 /// 平台级错误：仅用于句柄无效、参数范围非法或内存耗尽。
 /// 仓颉源码语法与语义缺陷一律产出 `common.Diagnostic` 与 `TypeInterner.err_ty`。
@@ -25,7 +27,36 @@ pub const PlatformError =
         InvalidDefId,
         InvalidScopeId,
         InvalidItemId,
+        /// 包内有文件尚未完成展开。展开只由写路径推进，读路径遇到这个错误说明调用方
+        /// 直接读了一个未经过 `addWorkspaceFile`/`addExternalFile`/`updateFile` 的文件。
+        ExpansionNotPrepared,
+        /// `typeCheckItem` 连续三轮都因 `sema_arena` 重置而拿不到稳定结果。
+        TypeCheckNotConverging,
     };
+
+/// 单次宏调用名的解析结果。
+///
+/// 由写路径在 `ensureExpansions` 里对每个调用点解析一次后落盘（分配于 `expansion_arena`），
+/// 展开（宏包绑定与根提交）和 `resolveFile`（早绑定与诊断）都只读这份结果，不再各自重解析。
+pub const MacroCallResolution = struct {
+    /// 调用所在的顶层声明项。
+    item: common.ItemId,
+    /// 调用节点在项内 HIR 中的句柄。
+    hir: common.HirId,
+    /// 宏名（末段名字）在源文件中的字节区间，诊断与段级定位以此为准。
+    name_range: common.TextRange,
+    /// 解析结果；`same_package` 表示单段调用名命中了本包声明的宏名。
+    result: union(enum) {
+        /// 解析到唯一的宏定义。
+        found: ids.DefId,
+        /// 同名候选多于一。
+        ambiguous,
+        /// 没有候选。
+        not_found,
+        /// 宏定义与宏调用位于同一包（编译器不允许，`src/Macro/MacroExpansion.cpp:37-52`）。
+        same_package,
+    },
+};
 
 /// 128 位声明头摘要指纹。
 ///
@@ -707,17 +738,40 @@ pub const FileQueryState = struct {
     sema_arena: std.heap.ArenaAllocator,
     /// 承载对外只读视图层生成的格式化签名与展示切片。
     view_arena: std.heap.ArenaAllocator,
+    /// 承载展开期产物：`ExpansionRecord`、产物文本副本、替换表与展开诊断。
+    ///
+    /// 只在文件内容变更、文件移除与 `gcTypes` 时重置；包重建不重跑宏展开。
+    expansion_arena: std.heap.ArenaAllocator,
+    /// 承载 `Queries.allDiagnostics` 返回值里的诊断文本（`message` 与 `related[].message` 的深拷贝）。
+    ///
+    /// 每次进入 `allDiagnostics` 时整体重置，因此上一次返回值里的文本到那时失效；
+    /// 展开与语义层的内存池重置不影响它。
+    diag_arena: std.heap.ArenaAllocator,
 
     syntax_tree: ?common.SyntaxTree = null,
     parse_diagnostics: []const common.Diagnostic = &.{},
     lowered: ?frontend.LoweredFile = null,
     green_to_hir: common.GreenToHirMap = .empty,
+    /// `parse` 阶段保留的词法单元序列，供宏输入与属性提取使用；分配于 `ast_hir_arena`。
+    tokens: []const common.Token = &.{},
+    /// 本文件各顶层项的展开记录，按 `caller_item` 索引；分配于 `expansion_arena`。
+    expansions: []const ?*const ExpansionRecord = &.{},
+    /// 本文件全部宏调用点的名字解析结果；分配于 `expansion_arena`，与 `expansions` 同寿命
+    /// （`rebuildExpansions` 深拷贝写入，`expansion_arena` 重置时一并作废）。
+    macro_calls: []const MacroCallResolution = &.{},
+    /// 已完成的展开对应的 `common.File.version`；`null` 表示尚未展开。
+    expanded_version: ?u32 = null,
 
     resolve_data: ?*const FileResolveData = null,
     /// 长度等于 `lowered.lowered_items.len`，按 `ItemId.index()` 懒加载填充。
     item_typeck: []?*const ItemTypeckData = &.{},
     /// 跨文件 `inferred_deps` 导致局部声明项失效重算的累计次数；超过阈值时触发整文件 `sema_arena` 重置以控制内存水位。
     sema_recheck_count: u32 = 0,
+    /// `sema_arena` 的重置世代号：`invalidateAll` 与 `invalidateSemaAndView` 各自增一次。
+    ///
+    /// 检查或推导过程中触发的重置会让这之前取得的切片（含 `inferred_deps`）与
+    /// `ItemTypeckData` 失效，消费方据此判定拿到的结果是否仍属于当前内存池。
+    sema_generation: u32 = 0,
 
     /// 初始化单文件状态；底层分配器统一传入 `Database.gpa`。
     pub fn init(gpa: std.mem.Allocator, file: common.FileId) FileQueryState {
@@ -726,11 +780,15 @@ pub const FileQueryState = struct {
             .ast_hir_arena = .init(gpa),
             .sema_arena = .init(gpa),
             .view_arena = .init(gpa),
+            .expansion_arena = .init(gpa),
+            .diag_arena = .init(gpa),
         };
     }
 
-    /// 释放三个内存池。
+    /// 释放五个内存池。
     pub fn deinit(self: *FileQueryState) void {
+        self.diag_arena.deinit();
+        self.expansion_arena.deinit();
         self.view_arena.deinit();
         self.sema_arena.deinit();
         self.ast_hir_arena.deinit();
@@ -738,25 +796,35 @@ pub const FileQueryState = struct {
     }
 
     /// 清空当前文件全部阶段产物并保留底层容量。
+    /// 清空当前文件的源码派生层与语义层，保留展开记录与 `expansion_arena`。
+    ///
+    /// 内容变更时只清 `expanded_version`，让 `ensureExpansions` 重新比对产物文本；比对结果一致时
+    /// 直接复用旧合成源与记录，不一致时由 `ensureExpansions` 销毁旧源并重置内存池。
     pub fn invalidateAll(self: *FileQueryState) void {
         self.cached_version = null;
         self.syntax_tree = null;
         self.parse_diagnostics = &.{};
         self.lowered = null;
         self.green_to_hir = .empty;
+        self.tokens = &.{};
+        self.expanded_version = null;
         self.resolve_data = null;
         self.item_typeck = &.{};
         self.sema_recheck_count = 0;
+        self.sema_generation +%= 1;
         _ = self.view_arena.reset(.retain_capacity);
         _ = self.sema_arena.reset(.retain_capacity);
         _ = self.ast_hir_arena.reset(.retain_capacity);
     }
 
     /// 仅失效语义分析与视图产物（用于上游包结构变更但本文件源码未变更的场景）。
+    ///
+    /// `expansion_arena` 与展开记录不受影响：包失效不重跑宏展开。
     pub fn invalidateSemaAndView(self: *FileQueryState) void {
         self.resolve_data = null;
         self.item_typeck = &.{};
         self.sema_recheck_count = 0;
+        self.sema_generation +%= 1;
         _ = self.view_arena.reset(.retain_capacity);
         _ = self.sema_arena.reset(.retain_capacity);
     }
@@ -796,4 +864,46 @@ fn computeTestFp(gpa: std.mem.Allocator, text: []const u8) !FileDeclFingerprint 
     const st: common.SyntaxTree = .{ .file = .{ .index = 0, .generation = 0 }, .version = 0, .tree = green };
     const lowered = try frontend.lowerFile(gpa, arena.allocator(), st, null);
     return computeDeclFingerprint(st, &lowered);
+}
+
+test "展开期字段在语义失效与内容失效时都保留，由销毁展开入口清理" {
+    const gpa = std.testing.allocator;
+    var fs = FileQueryState.init(gpa, .{ .index = 3, .generation = 0 });
+    defer fs.deinit();
+
+    const a = fs.expansion_arena.allocator();
+    const tokens = try a.alloc(common.Token, 2);
+    tokens[0] = .{ .tag = .identifier, .span = .{ .start = 0, .end = 1 } };
+    tokens[1] = .{ .tag = .end, .span = .{ .start = 1, .end = 1 } };
+    const expansions = try a.alloc(?*const ExpansionRecord, 2);
+    expansions[0] = null;
+    expansions[1] = null;
+
+    const macro_calls = try a.alloc(MacroCallResolution, 1);
+    macro_calls[0] = .{
+        .item = common.ItemId.fromIndex(0),
+        .hir = common.HirId.fromIndex(0),
+        .name_range = .{ .start = 0, .end = 1 },
+        .result = .not_found,
+    };
+
+    fs.tokens = tokens;
+    fs.expansions = expansions;
+    fs.macro_calls = macro_calls;
+    fs.expanded_version = 7;
+
+    fs.invalidateSemaAndView();
+    try std.testing.expectEqual(@as(usize, 2), fs.tokens.len);
+    try std.testing.expectEqual(@as(usize, 2), fs.expansions.len);
+    try std.testing.expectEqual(@as(usize, 1), fs.macro_calls.len);
+    try std.testing.expectEqual(@as(?u32, 7), fs.expanded_version);
+    try std.testing.expectEqual(@as(u32, 1), fs.sema_generation);
+
+    // 内容失效：源码派生层清空，但展开记录与解析结果保留，供 `ensureExpansions` 复用比较。
+    fs.invalidateAll();
+    try std.testing.expectEqual(@as(usize, 0), fs.tokens.len);
+    try std.testing.expectEqual(@as(usize, 2), fs.expansions.len);
+    try std.testing.expectEqual(@as(usize, 1), fs.macro_calls.len);
+    try std.testing.expectEqual(@as(?u32, null), fs.expanded_version);
+    try std.testing.expectEqual(@as(u32, 2), fs.sema_generation);
 }

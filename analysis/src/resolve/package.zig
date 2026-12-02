@@ -15,6 +15,7 @@ const db_mod = @import("../db/Database.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const when_mod = @import("../platform/When.zig");
 const access_mod = @import("access.zig");
+const expansion_mod = @import("../macro/Expansion.zig");
 const subtype_mod = @import("../typeck/subtype.zig");
 const literal_mod = @import("../typeck/literal.zig");
 
@@ -29,6 +30,7 @@ const ExportEntry = pkg_state_mod.ExportEntry;
 const ExtendEntry = pkg_state_mod.ExtendEntry;
 const ExtendMemberIface = pkg_state_mod.ExtendMemberIface;
 const ExtendTargetKind = pkg_state_mod.ExtendTargetKind;
+const FileQueryState = file_state_mod.FileQueryState;
 const GenericBoundSig = pkg_state_mod.GenericBoundSig;
 const InternedId = ids.InternedId;
 const NominalHeader = pkg_state_mod.NominalHeader;
@@ -70,6 +72,21 @@ const FileImportBundle = struct {
     explicit: std.AutoHashMapUnmanaged(InternedId, []const ExportEntry) = .empty,
     explicit_pkgs: std.AutoHashMapUnmanaged(InternedId, PackageId) = .empty,
     globs: std.ArrayListUnmanaged(PackageId) = .empty,
+};
+
+/// 容器成员登记来源：调用点或合成源的一批成员。
+///
+/// 归属方（`owner_def`、可见性、写入哪个 `file_defs`）由调用方给出；本结构只描述成员文本与
+/// 语法上下文。调用点与产物各构造一份，归属都记调用点文件。
+pub const MemberSource = struct {
+    /// 与 `syntax_tree` 对应的源文件。
+    file: common.FileId,
+    /// 成员所在的语法树；文档注释从它读取。
+    syntax_tree: common.SyntaxTree,
+    /// 与 `syntax_tree` 对应的 HIR 顶层项句柄。
+    item_id: common.ItemId,
+    /// 顶层项内的成员列表。
+    members: []const common.HirItem,
 };
 
 /// 包构建阶段按需求值同包 `type_alias` 的上下文。
@@ -296,7 +313,20 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
 
     const a = state.arena.allocator();
 
-    // 1. 收集归属当前包的全部源文件
+    // 1. 校验归属当前包的全部非合成源文件都已完成展开。展开由写路径推进（`addWorkspaceFile`/
+    //    `addExternalFile`/`updateFile`/`gcTypes`），读路径不再隐式展开；未准备好说明调用方绕过了
+    //    写入口。合成源本身是展开产物，不再参与展开推进。
+    {
+        var pre_it = db.source.iterator();
+        while (pre_it.next()) |entry| {
+            if (db.source.expansionOrigin(entry.id) != null) continue;
+            const f_pkg = try db.packageOfFile(entry.id);
+            if (f_pkg != pkg) continue;
+            const fstate = db.file_states.get(entry.id) orelse return error.InvalidFileId;
+            if (fstate.expanded_version == null) return error.ExpansionNotPrepared;
+        }
+    }
+
     var pkg_files: std.ArrayListUnmanaged(common.FileId) = .empty;
     var it = db.source.iterator();
     while (it.next()) |entry| {
@@ -318,8 +348,11 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
     var header_macro_seen: ?bool = null;
 
     for (state.files) |fid| {
+        // 合成源在第二遍按产物整体替换登记，避免与调用点项重复。
+        if (db.source.expansionOrigin(fid) != null) continue;
         const lowered = try db.lower(fid);
         const st = try db.parse(fid);
+        const fstate = db.file_states.get(fid) orelse return error.InvalidFileId;
         const file_obj = db.source.get(fid) orelse return error.InvalidFileId;
         const is_header_file = file_obj.extra.typ == .Header;
 
@@ -366,6 +399,10 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
 
         var file_def_list: std.ArrayListUnmanaged(DefId) = .empty;
         for (lowered.hir_file.items, 0..) |*item, item_idx| {
+            // 已被成功产物替换的项不再登记自身（含 `.macro_expand.wrapped`）：编译器在
+            // `ReplaceDecls` 里先 `erase` 宏调用节点再 `insert` 产物声明
+            // （`src/Macro/MacroExpansion.cpp:232-249`），产物项在 2b 步统一登记。
+            if (expansionReplacesItem(fstate, item_idx)) continue;
             try registerTopItem(
                 db,
                 a,
@@ -374,6 +411,7 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
                 st,
                 common.ItemId.fromIndex(@intCast(item_idx)),
                 item,
+                false,
                 is_header_file,
                 &defs_buf,
                 &file_def_list,
@@ -384,6 +422,15 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
         }
         try state.file_defs.put(a, fid, try file_def_list.toOwnedSlice(a));
     }
+
+    // 2b. 产物项整体替换调用点声明：逐个产物项按调用点文件归属登记。
+    for (state.files) |fid| {
+        if (db.source.expansionOrigin(fid) == null) continue;
+        try registerExpansionProducts(db, a, state, fid, &defs_buf, &top_export_lists, &enum_ctor_lists, &member_owner_lists);
+    }
+
+    // 2c. 宏语义校验：宏声明必须在宏包；宏定义与宏调用不能位于同一包。
+    try checkPackageMacros(db, a, state, &diags);
 
     state.defs = defs_buf.items;
 
@@ -798,6 +845,104 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
     return state;
 }
 
+/// 取顶层声明项的宏声明名字；声明不是宏时返回 `null`。
+///
+/// 声明位置上的宏调用（`.macro_expand`）在登记时被透明，这里同样穿透，使「宏声明必须在宏包」
+/// 与「同包宏名集合」不会漏掉被宏调用包裹的宏声明。
+///
+/// 指针内存约定：返回值是纯值结构，名字文本借用自 `item` 所属 `LoweredFile`。
+pub fn macroDeclName(item: *const common.HirItem) ?common.Name {
+    return switch (unwrapMacroItem(item).*) {
+        .macro_ => |mc| mc.name,
+        else => null,
+    };
+}
+
+/// 收集包内全部顶层 `macro` 声明的名字集合，供「宏定义与宏调用同包」判定。
+///
+/// 与编译器的 `CollectMacros` 口径一致：只看本包源文件里活跃（未注解过滤）的顶层 `macro` 项，
+/// 不收集展开产物里的声明（产物在宏展开前并不存在）；比较使用单段名字（`GetFullName()`）。
+///
+/// 指针内存约定：返回值是 `alloc` 分配的字符串表，调用方负责 `deinit(alloc)`；键切片借用各文件的
+/// `LoweredFile`（位于对应 `FileQueryState.ast_hir_arena`），随这些文件的内容变更失效。
+pub fn collectPackageMacroNames(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    pkg: PackageId,
+) PlatformError!std.StringHashMapUnmanaged(void) {
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer names.deinit(alloc);
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        if (db.source.expansionOrigin(entry.id) != null) continue;
+        if ((try db.packageOfFile(entry.id)) != pkg) continue;
+        const lowered = try db.lower(entry.id);
+        for (lowered.hir_file.items) |*item| {
+            const name = macroDeclName(item) orelse continue;
+            if (!try when_mod.isItemActive(.{ .db = db, .file = entry.id, .arena = alloc }, item)) continue;
+            try names.put(alloc, name.text, {});
+        }
+    }
+    return names;
+}
+
+/// 发射宏语义的两类包级诊断。
+///
+/// 1. 宏声明必须在宏包：文件所属包不是 `macro package` 时，每个顶层 `macro` 声明报一次
+///    （`src/Parse/ParseMacro.cpp:217-226`）。默认包（无包声明）同样属于「不是宏包」。
+/// 2. 宏定义与宏调用不能位于同一包：把本包宏定义名集合与每个调用的全名逐个比较，命中即报
+///    （`src/Macro/MacroExpansion.cpp:37-52`）。只比较单段调用名：与本包宏声明同包时编译器拿到的
+///    `GetFullName()` 就是裸标识符。
+///
+/// 这里是这两类诊断的唯一发射点：展开阶段（`ensureExpansions`）与名称解析（`resolveFile`）都只
+/// 记录判定结果，不重复报错。
+fn checkPackageMacros(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    var names = try collectPackageMacroNames(db, a, state.pkg_id);
+    defer names.deinit(a);
+
+    for (state.files) |fid| {
+        if (db.source.expansionOrigin(fid) != null) continue;
+        const lowered = try db.lower(fid);
+        if (!state.is_macro_pkg) {
+            for (lowered.hir_file.items) |*item| {
+                const name = macroDeclName(item) orelse continue;
+                if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a }, item)) continue;
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = name.range,
+                    .severity = .err,
+                    .source = .name_res,
+                    .message = "宏声明必须定义在宏包中",
+                });
+            }
+        }
+
+        if (names.count() == 0) continue;
+        const groups = expansion_mod.collectRootCalls(a, lowered) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        for (groups) |group| {
+            for (group.calls) |call| {
+                if (call.call.path.len != 1) continue;
+                const seg = call.call.path[0];
+                if (!names.contains(seg.text)) continue;
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = seg.range,
+                    .severity = .err,
+                    .source = .name_res,
+                    .message = "宏定义与宏调用不能位于同一包",
+                });
+            }
+        }
+    }
+}
+
 /// 尝试将导入路径解析为已知工作区包或预编译索引包 `PackageId`。
 /// 将导入枚举类型的单个构造器去重追加到包级导入构造器累加表。
 fn appendImportedEnumCtor(
@@ -840,7 +985,105 @@ pub fn resolveImportPackage(
     return null;
 }
 
+/// 判定顶层项是否已被成功产物整体替换：有合成源且替换表非空。
+///
+/// `substitutions` 为空说明本组没有任何根完成替换（全部失败或未支持），此时调用点声明必须
+/// 照常登记，否则声明会凭空消失。
+fn expansionReplacesItem(fs: *const FileQueryState, item_idx: usize) bool {
+    if (item_idx >= fs.expansions.len) return false;
+    const record = fs.expansions[item_idx] orelse return false;
+    if (!record.replaces) return false;
+    if (common.FileId.eql(record.product_file, common.FileId.invalid)) return false;
+    return record.substitutions.len != 0;
+}
+
+/// 把本次新增的声明改为归属 `attribute` 文件：改 `source_file`、改导出条目的来源、写入归属文件的声明表。
+fn attributeNewDefs(
+    a: std.mem.Allocator,
+    defs_buf: *std.ArrayListUnmanaged(DefEntry),
+    defs_before: usize,
+    new_ids: []const DefId,
+    attribute: common.FileId,
+    file_defs: *std.ArrayListUnmanaged(DefId),
+    top_exports: *std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(ExportEntry)),
+) std.mem.Allocator.Error!void {
+    var index = defs_before;
+    while (index < defs_buf.items.len) : (index += 1) defs_buf.items[index].source_file = attribute;
+    for (new_ids) |id| {
+        if (id.idx < defs_buf.items.len) {
+            const name = defs_buf.items[id.idx].name;
+            if (top_exports.get(name)) |list| {
+                for (list.items) |*entry| {
+                    if (DefId.eql(entry.def, id)) entry.source_file = attribute;
+                }
+            }
+        }
+        try file_defs.append(a, id);
+    }
+}
+
+/// 登记一个合成源的产物项：产物整体替换调用点声明。
+///
+/// 编译器先 `erase` 宏调用节点再 `insert` 产物声明（`src/Macro/MacroExpansion.cpp:232-249`），
+/// 因此调用点项已在 2a 步跳过，这里不再按名字与调用点项合并；每个产物项独立登记，并把
+/// `source_file` 与导出条目归属改写为调用点文件（保留 `origin` 指向合成源，供声明头消解）。
+fn registerExpansionProducts(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *PackageState,
+    synthetic: common.FileId,
+    defs_buf: *std.ArrayListUnmanaged(DefEntry),
+    top_exports: *std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(ExportEntry)),
+    enum_ctors: *std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)),
+    member_owners: *std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)),
+) PlatformError!void {
+    const record = db.expansion_index.get(synthetic) orelse return;
+    // 产物里残留宏调用时编译器放弃替换：调用点声明保留，产物声明不登记。
+    if (!record.replaces) return;
+    const caller = record.caller;
+    const lowered = try db.lower(synthetic);
+    const st = try db.parse(synthetic);
+    const caller_obj = db.source.get(caller) orelse return error.InvalidFileId;
+    const is_header = caller_obj.extra.typ == .Header;
+
+    var caller_file_defs: std.ArrayListUnmanaged(DefId) = .empty;
+    errdefer caller_file_defs.deinit(a);
+    if (state.file_defs.get(caller)) |existing| try caller_file_defs.appendSlice(a, existing);
+
+    for (record.product_items) |product_item_id| {
+        const index = product_item_id.index();
+        if (index >= lowered.lowered_items.len) continue;
+        const item = unwrapMacroItem(lowered.lowered_items[index].item);
+
+        var temp: std.ArrayListUnmanaged(DefId) = .empty;
+        defer temp.deinit(a);
+        const before = defs_buf.items.len;
+        try registerTopItem(
+            db,
+            a,
+            state,
+            synthetic,
+            st,
+            product_item_id,
+            item,
+            false,
+            is_header,
+            defs_buf,
+            &temp,
+            top_exports,
+            enum_ctors,
+            member_owners,
+        );
+        try attributeNewDefs(a, defs_buf, before, temp.items, caller, &caller_file_defs, top_exports);
+    }
+
+    try state.file_defs.put(a, caller, try caller_file_defs.toOwnedSlice(a));
+}
+
 /// 登记单个顶层声明项及其内部成员的 `DefEntry`。
+///
+/// `skip_when` 为 `true` 时当前项位于宏调用输入子树：子树的 `@When` 不求值（编译器条件编译阶段
+/// 对 `MACRO_EXPAND_DECL` 一律 `SKIP_CHILDREN`），因此下钻到 `me.wrapped` 时一律置位。
 fn registerTopItem(
     db: *Database,
     a: std.mem.Allocator,
@@ -849,6 +1092,7 @@ fn registerTopItem(
     st: common.SyntaxTree,
     item_id: common.ItemId,
     item: *const common.HirItem,
+    skip_when: bool,
     is_header_file: bool,
     defs_buf: *std.ArrayListUnmanaged(DefEntry),
     file_def_list: *std.ArrayListUnmanaged(DefId),
@@ -856,11 +1100,11 @@ fn registerTopItem(
     enum_ctors: *std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)),
     member_owners: *std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)),
 ) PlatformError!void {
-    if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a }, item)) return;
+    if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a, .skip_when = skip_when }, item)) return;
     switch (item.*) {
         .macro_expand => |me| {
             if (me.wrapped) |w| {
-                try registerTopItem(db, a, state, fid, st, item_id, w, is_header_file, defs_buf, file_def_list, top_exports, enum_ctors, member_owners);
+                try registerTopItem(db, a, state, fid, st, item_id, w, true, is_header_file, defs_buf, file_def_list, top_exports, enum_ctors, member_owners);
             }
         },
         .class => |c| {
@@ -882,7 +1126,7 @@ fn registerTopItem(
                 .is_header_decl = is_header_file,
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
-            const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, false, c.members, is_header_file, defs_buf, file_def_list, member_owners);
+            const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, false, c.members, skip_when, is_header_file, defs_buf, file_def_list, member_owners);
             defs_buf.items[def_id.idx].members = members;
         },
         .struct_ => |s| {
@@ -904,7 +1148,7 @@ fn registerTopItem(
                 .is_header_decl = is_header_file,
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
-            const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, false, s.members, is_header_file, defs_buf, file_def_list, member_owners);
+            const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, false, s.members, skip_when, is_header_file, defs_buf, file_def_list, member_owners);
             defs_buf.items[def_id.idx].members = members;
         },
         .interface => |i| {
@@ -926,7 +1170,7 @@ fn registerTopItem(
                 .is_header_decl = is_header_file,
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
-            const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, true, i.members, is_header_file, defs_buf, file_def_list, member_owners);
+            const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, true, i.members, skip_when, is_header_file, defs_buf, file_def_list, member_owners);
             defs_buf.items[def_id.idx].members = members;
         },
         .enum_ => |e| {
@@ -950,7 +1194,7 @@ fn registerTopItem(
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
             var all_members: std.ArrayListUnmanaged(DefId) = .empty;
             for (e.variants, 0..) |*v, v_idx| {
-                if (!try when_mod.isVariantActive(.{ .db = db, .file = fid, .arena = a }, v)) continue;
+                if (!try when_mod.isVariantActive(.{ .db = db, .file = fid, .arena = a, .skip_when = skip_when }, v)) continue;
                 if (unwrapEnumCtor(v)) |ctor| {
                     const v_name = try db.strings.intern(ctor.name.text);
                     const v_doc = try extractDocAtRange(db, st, ctor.range);
@@ -972,7 +1216,7 @@ fn registerTopItem(
                     try cgop.value_ptr.append(a, v_def);
                 }
             }
-            const extra_members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, false, e.members, is_header_file, defs_buf, file_def_list, member_owners);
+            const extra_members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, false, e.members, skip_when, is_header_file, defs_buf, file_def_list, member_owners);
             try all_members.appendSlice(a, extra_members);
             defs_buf.items[def_id.idx].members = try all_members.toOwnedSlice(a);
         },
@@ -992,7 +1236,7 @@ fn registerTopItem(
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
             });
-            const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, .public, false, ex.members, is_header_file, defs_buf, file_def_list, member_owners);
+            const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, .public, false, ex.members, skip_when, is_header_file, defs_buf, file_def_list, member_owners);
             defs_buf.items[def_id.idx].members = members;
         },
         .type_alias => |ta| {
@@ -1063,7 +1307,7 @@ fn registerTopItem(
         },
         .foreign => |fg| {
             for (fg.members, 0..) |*mem, m_idx| {
-                if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a }, mem)) continue;
+                if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a, .skip_when = skip_when }, mem)) continue;
                 if (mem.* == .func) {
                     const f = mem.func;
                     const fn_name_raw = switch (f.name) {
@@ -1104,6 +1348,7 @@ fn registerTopItem(
                 .doc = doc,
                 .flags = DefFlags.fromModifiers(mc.modifiers, true, mc.is_variadic),
                 .is_header_decl = is_header_file,
+                .macro_params = @intCast(@min(mc.params.len, 255)),
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
         },
@@ -1112,6 +1357,10 @@ fn registerTopItem(
 }
 
 /// 登记容器（`class`/`struct`/`enum`/`interface`/`extend`）内部成员的 `DefEntry`。
+///
+/// `skip_when` 与 `registerTopItem` 同义：`true` 表示成员位于宏调用输入子树，其 `@When` 不求值。
+///
+/// 指针内存约定：返回切片的元素是 `DefId` 值，切片由 `a` 分配，随包状态 arena 释放。
 fn registerContainerMembers(
     db: *Database,
     a: std.mem.Allocator,
@@ -1123,6 +1372,7 @@ fn registerContainerMembers(
     owner_vis: Visibility,
     is_interface: bool,
     members: []const common.HirItem,
+    skip_when: bool,
     is_header_file: bool,
     defs_buf: *std.ArrayListUnmanaged(DefEntry),
     file_def_list: *std.ArrayListUnmanaged(DefId),
@@ -1130,159 +1380,229 @@ fn registerContainerMembers(
 ) PlatformError![]const DefId {
     var out: std.ArrayListUnmanaged(DefId) = .empty;
     for (members, 0..) |*mem, m_idx| {
-        if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a }, mem)) continue;
-        const default_vis: Visibility = if (is_interface) .public else .internal;
-        switch (mem.*) {
-            .func => |f| {
-                const vis = if (is_interface) .public else Visibility.fromModifiers(f.modifiers, default_vis);
-                const eff = Visibility.min(vis, owner_vis);
-                const fn_name_raw = switch (f.name) {
-                    .ident, .operator => |n| n.text,
-                };
-                const name_id = try db.strings.intern(fn_name_raw);
-                const tps = try internNames(db, a, f.type_params);
-                const doc = try extractDocAtRange(db, st, f.range);
-                const d = try appendDef(a, state, defs_buf, file_def_list, .{
-                    .id = undefined,
-                    .kind = .method,
-                    .name = name_id,
-                    .origin = .{ .member = .{ .file = fid, .item = item_id, .member_idx = @intCast(m_idx) } },
-                    .source_file = fid,
-                    .declared_vis = vis,
-                    .effective_vis = eff,
-                    .owner = owner_def,
-                    .doc = doc,
-                    .flags = DefFlags.fromModifiers(f.modifiers, f.body != null, f.is_variadic),
-                    .type_param_names = tps,
-                    .is_header_decl = is_header_file,
-                });
-                try out.append(a, d);
-                try addMemberOwner(a, member_owners, name_id, owner_def);
-            },
-            .prop => |p| {
-                const vis = if (is_interface) .public else Visibility.fromModifiers(p.modifiers, default_vis);
-                const eff = Visibility.min(vis, owner_vis);
-                const name_id = try db.strings.intern(p.name.text);
-                const doc = try extractDocAtRange(db, st, p.range);
-                const d = try appendDef(a, state, defs_buf, file_def_list, .{
-                    .id = undefined,
-                    .kind = .prop,
-                    .name = name_id,
-                    .origin = .{ .member = .{ .file = fid, .item = item_id, .member_idx = @intCast(m_idx) } },
-                    .source_file = fid,
-                    .declared_vis = vis,
-                    .effective_vis = eff,
-                    .owner = owner_def,
-                    .doc = doc,
-                    .flags = DefFlags.fromModifiers(p.modifiers, p.accessors.len > 0, false),
-                    .is_header_decl = is_header_file,
-                });
-                try out.append(a, d);
-                try addMemberOwner(a, member_owners, name_id, owner_def);
-            },
-            .init => |in| {
-                const vis = Visibility.fromModifiers(in.modifiers, default_vis);
-                const eff = Visibility.min(vis, owner_vis);
-                const name_id = try db.strings.intern("init");
-                const doc = try extractDocAtRange(db, st, in.range);
-                const d = try appendDef(a, state, defs_buf, file_def_list, .{
-                    .id = undefined,
-                    .kind = .constructor,
-                    .name = name_id,
-                    .origin = .{ .member = .{ .file = fid, .item = item_id, .member_idx = @intCast(m_idx) } },
-                    .source_file = fid,
-                    .declared_vis = vis,
-                    .effective_vis = eff,
-                    .owner = owner_def,
-                    .doc = doc,
-                    .flags = DefFlags.fromModifiers(in.modifiers, true, in.is_variadic),
-                    .is_header_decl = is_header_file,
-                });
-                try out.append(a, d);
-            },
-            .primary_ctor => |pc| {
-                const vis = Visibility.fromModifiers(pc.modifiers, default_vis);
-                const eff = Visibility.min(vis, owner_vis);
-                const name_id = try db.strings.intern(pc.name.text);
-                const doc = try extractDocAtRange(db, st, pc.range);
-                const d = try appendDef(a, state, defs_buf, file_def_list, .{
-                    .id = undefined,
-                    .kind = .primary_ctor,
-                    .name = name_id,
-                    .origin = .{ .member = .{ .file = fid, .item = item_id, .member_idx = @intCast(m_idx) } },
-                    .source_file = fid,
-                    .declared_vis = vis,
-                    .effective_vis = eff,
-                    .owner = owner_def,
-                    .doc = doc,
-                    .flags = DefFlags.fromModifiers(pc.modifiers, true, pc.is_variadic),
-                    .is_header_decl = is_header_file,
-                });
-                try out.append(a, d);
+        if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a, .skip_when = skip_when }, mem)) continue;
+        const registered = try registerContainerMember(
+            db,
+            a,
+            state,
+            fid,
+            st,
+            item_id,
+            m_idx,
+            owner_def,
+            owner_vis,
+            is_interface,
+            mem,
+            is_header_file,
+            defs_buf,
+            file_def_list,
+            member_owners,
+        );
+        try out.appendSlice(a, registered);
+    }
+    return try out.toOwnedSlice(a);
+}
 
-                // 主构造器带 let/var 绑定的参数自动注册为所属容器的成员字段
-                for (pc.params, 0..) |param, p_idx| {
-                    if (!try when_mod.isParamActive(.{ .db = db, .file = fid, .arena = a }, &param)) continue;
-                    if (unwrapHirParam(param)) |hp| {
-                        if (hp.binding) |bk| {
-                            if (hp.name) |pn| {
-                                const f_vis = Visibility.fromModifiers(hp.modifiers, .internal);
-                                const f_eff = Visibility.min(f_vis, owner_vis);
-                                const f_name = try db.strings.intern(pn.text);
-                                var f_flags = DefFlags.fromModifiers(hp.modifiers, false, false);
-                                if (bk == .var_) f_flags.is_mut = true;
-                                if (bk == .const_) f_flags.is_const = true;
-                                const f_def = try appendDef(a, state, defs_buf, file_def_list, .{
-                                    .id = undefined,
-                                    .kind = .field,
-                                    .name = f_name,
-                                    .origin = .{ .primary_ctor_field = .{
-                                        .file = fid,
-                                        .item = item_id,
-                                        .member_idx = @intCast(m_idx),
-                                        .param_idx = @intCast(p_idx),
-                                    } },
-                                    .source_file = fid,
-                                    .declared_vis = f_vis,
-                                    .effective_vis = f_eff,
-                                    .owner = owner_def,
-                                    .flags = f_flags,
-                                    .is_header_decl = is_header_file,
-                                });
-                                try out.append(a, f_def);
-                                try addMemberOwner(a, member_owners, f_name, owner_def);
-                            }
+/// 登记容器内下标为 `m_idx` 的单个成员的 `DefEntry`。
+///
+/// 成员是宏调用（`.macro_expand`）时递归登记被修饰的成员：成功展开的成员其外层容器已被产物
+/// 整体替换（见 `registerExpansionProducts`），走不到这里；走到这里说明该成员没有成功展开
+/// （失败或未支持），不登记会让成员凭空消失。
+///
+/// 被包裹成员属于宏调用输入，其 `@When` 不求值（编译器对 `MACRO_EXPAND_DECL` 一律 `SKIP_CHILDREN`）。
+///
+/// 指针内存约定：返回切片的元素是 `DefId` 值，切片由 `a` 分配，随包状态 arena 释放。
+fn registerContainerMember(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *PackageState,
+    fid: common.FileId,
+    st: common.SyntaxTree,
+    item_id: common.ItemId,
+    m_idx: usize,
+    owner_def: DefId,
+    owner_vis: Visibility,
+    is_interface: bool,
+    mem: *const common.HirItem,
+    is_header_file: bool,
+    defs_buf: *std.ArrayListUnmanaged(DefEntry),
+    file_def_list: *std.ArrayListUnmanaged(DefId),
+    member_owners: *std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)),
+) PlatformError![]const DefId {
+    var out: std.ArrayListUnmanaged(DefId) = .empty;
+    const default_vis: Visibility = if (is_interface) .public else .internal;
+    switch (mem.*) {
+        .macro_expand => |me| {
+            if (me.wrapped) |w| {
+                const nested = try registerContainerMember(
+                    db,
+                    a,
+                    state,
+                    fid,
+                    st,
+                    item_id,
+                    m_idx,
+                    owner_def,
+                    owner_vis,
+                    is_interface,
+                    w,
+                    is_header_file,
+                    defs_buf,
+                    file_def_list,
+                    member_owners,
+                );
+                try out.appendSlice(a, nested);
+            }
+        },
+        .func => |f| {
+            const vis = if (is_interface) .public else Visibility.fromModifiers(f.modifiers, default_vis);
+            const eff = Visibility.min(vis, owner_vis);
+            const fn_name_raw = switch (f.name) {
+                .ident, .operator => |n| n.text,
+            };
+            const name_id = try db.strings.intern(fn_name_raw);
+            const tps = try internNames(db, a, f.type_params);
+            const doc = try extractDocAtRange(db, st, f.range);
+            const d = try appendDef(a, state, defs_buf, file_def_list, .{
+                .id = undefined,
+                .kind = .method,
+                .name = name_id,
+                .origin = .{ .member = .{ .file = fid, .item = item_id, .member_idx = @intCast(m_idx) } },
+                .source_file = fid,
+                .declared_vis = vis,
+                .effective_vis = eff,
+                .owner = owner_def,
+                .doc = doc,
+                .flags = DefFlags.fromModifiers(f.modifiers, f.body != null, f.is_variadic),
+                .type_param_names = tps,
+                .is_header_decl = is_header_file,
+            });
+            try out.append(a, d);
+            try addMemberOwner(a, member_owners, name_id, owner_def);
+        },
+        .prop => |p| {
+            const vis = if (is_interface) .public else Visibility.fromModifiers(p.modifiers, default_vis);
+            const eff = Visibility.min(vis, owner_vis);
+            const name_id = try db.strings.intern(p.name.text);
+            const doc = try extractDocAtRange(db, st, p.range);
+            const d = try appendDef(a, state, defs_buf, file_def_list, .{
+                .id = undefined,
+                .kind = .prop,
+                .name = name_id,
+                .origin = .{ .member = .{ .file = fid, .item = item_id, .member_idx = @intCast(m_idx) } },
+                .source_file = fid,
+                .declared_vis = vis,
+                .effective_vis = eff,
+                .owner = owner_def,
+                .doc = doc,
+                .flags = DefFlags.fromModifiers(p.modifiers, p.accessors.len > 0, false),
+                .is_header_decl = is_header_file,
+            });
+            try out.append(a, d);
+            try addMemberOwner(a, member_owners, name_id, owner_def);
+        },
+        .init => |in| {
+            const vis = Visibility.fromModifiers(in.modifiers, default_vis);
+            const eff = Visibility.min(vis, owner_vis);
+            const name_id = try db.strings.intern("init");
+            const doc = try extractDocAtRange(db, st, in.range);
+            const d = try appendDef(a, state, defs_buf, file_def_list, .{
+                .id = undefined,
+                .kind = .constructor,
+                .name = name_id,
+                .origin = .{ .member = .{ .file = fid, .item = item_id, .member_idx = @intCast(m_idx) } },
+                .source_file = fid,
+                .declared_vis = vis,
+                .effective_vis = eff,
+                .owner = owner_def,
+                .doc = doc,
+                .flags = DefFlags.fromModifiers(in.modifiers, true, in.is_variadic),
+                .is_header_decl = is_header_file,
+            });
+            try out.append(a, d);
+        },
+        .primary_ctor => |pc| {
+            const vis = Visibility.fromModifiers(pc.modifiers, default_vis);
+            const eff = Visibility.min(vis, owner_vis);
+            const name_id = try db.strings.intern(pc.name.text);
+            const doc = try extractDocAtRange(db, st, pc.range);
+            const d = try appendDef(a, state, defs_buf, file_def_list, .{
+                .id = undefined,
+                .kind = .primary_ctor,
+                .name = name_id,
+                .origin = .{ .member = .{ .file = fid, .item = item_id, .member_idx = @intCast(m_idx) } },
+                .source_file = fid,
+                .declared_vis = vis,
+                .effective_vis = eff,
+                .owner = owner_def,
+                .doc = doc,
+                .flags = DefFlags.fromModifiers(pc.modifiers, true, pc.is_variadic),
+                .is_header_decl = is_header_file,
+            });
+            try out.append(a, d);
+
+            // 主构造器带 let/var 绑定的参数自动注册为所属容器的成员字段
+            for (pc.params, 0..) |param, p_idx| {
+                if (!try when_mod.isParamActive(.{ .db = db, .file = fid, .arena = a }, &param)) continue;
+                if (unwrapHirParam(param)) |hp| {
+                    if (hp.binding) |bk| {
+                        if (hp.name) |pn| {
+                            const f_vis = Visibility.fromModifiers(hp.modifiers, .internal);
+                            const f_eff = Visibility.min(f_vis, owner_vis);
+                            const f_name = try db.strings.intern(pn.text);
+                            var f_flags = DefFlags.fromModifiers(hp.modifiers, false, false);
+                            if (bk == .var_) f_flags.is_mut = true;
+                            if (bk == .const_) f_flags.is_const = true;
+                            const f_def = try appendDef(a, state, defs_buf, file_def_list, .{
+                                .id = undefined,
+                                .kind = .field,
+                                .name = f_name,
+                                .origin = .{ .primary_ctor_field = .{
+                                    .file = fid,
+                                    .item = item_id,
+                                    .member_idx = @intCast(m_idx),
+                                    .param_idx = @intCast(p_idx),
+                                } },
+                                .source_file = fid,
+                                .declared_vis = f_vis,
+                                .effective_vis = f_eff,
+                                .owner = owner_def,
+                                .flags = f_flags,
+                                .is_header_decl = is_header_file,
+                            });
+                            try out.append(a, f_def);
+                            try addMemberOwner(a, member_owners, f_name, owner_def);
                         }
                     }
                 }
-            },
-            .finalizer => |fin| {
-                const name_id = try db.strings.intern("~init");
-                const doc = try extractDocAtRange(db, st, fin.range);
-                const d = try appendDef(a, state, defs_buf, file_def_list, .{
-                    .id = undefined,
-                    .kind = .finalizer,
-                    .name = name_id,
-                    .origin = .{ .member = .{ .file = fid, .item = item_id, .member_idx = @intCast(m_idx) } },
-                    .source_file = fid,
-                    .declared_vis = .private,
-                    .effective_vis = .private,
-                    .owner = owner_def,
-                    .doc = doc,
-                    .flags = DefFlags.fromModifiers(fin.modifiers, true, false),
-                    .is_header_decl = is_header_file,
-                });
-                try out.append(a, d);
-            },
-            .binding => |b| {
-                const vis = Visibility.fromModifiers(b.modifiers, default_vis);
-                const eff = Visibility.min(vis, owner_vis);
-                const doc = try extractDocAtRange(db, st, b.range);
-                var ordinal: u32 = 0;
-                try registerBindingPatternDefs(db, a, state, fid, item_id, @intCast(m_idx), owner_def, vis, eff, b.kind, b.modifiers, doc, b.pattern, is_header_file, &ordinal, defs_buf, file_def_list, null, &out, member_owners);
-            },
-            else => {},
-        }
+            }
+        },
+        .finalizer => |fin| {
+            const name_id = try db.strings.intern("~init");
+            const doc = try extractDocAtRange(db, st, fin.range);
+            const d = try appendDef(a, state, defs_buf, file_def_list, .{
+                .id = undefined,
+                .kind = .finalizer,
+                .name = name_id,
+                .origin = .{ .member = .{ .file = fid, .item = item_id, .member_idx = @intCast(m_idx) } },
+                .source_file = fid,
+                .declared_vis = .private,
+                .effective_vis = .private,
+                .owner = owner_def,
+                .doc = doc,
+                .flags = DefFlags.fromModifiers(fin.modifiers, true, false),
+                .is_header_decl = is_header_file,
+            });
+            try out.append(a, d);
+        },
+        .binding => |b| {
+            const vis = Visibility.fromModifiers(b.modifiers, default_vis);
+            const eff = Visibility.min(vis, owner_vis);
+            const doc = try extractDocAtRange(db, st, b.range);
+            var ordinal: u32 = 0;
+            try registerBindingPatternDefs(db, a, state, fid, item_id, @intCast(m_idx), owner_def, vis, eff, b.kind, b.modifiers, doc, b.pattern, is_header_file, &ordinal, defs_buf, file_def_list, null, &out, member_owners);
+        },
+        else => {},
     }
     return try out.toOwnedSlice(a);
 }

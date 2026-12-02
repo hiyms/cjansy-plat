@@ -71,6 +71,10 @@ pub const LocalSymbol = struct {
 
 /// 当前文件版本中包级声明的易漂移源码位置信息（分配于 `FileQueryState.sema_arena`，随单文件编辑自动刷新）。
 pub const DefSourceInfo = struct {
+    /// `name_range` 与 `decl_range` 所在坐标系的文件。
+    ///
+    /// 产物声明的区间在写入时已映射回调用点文件，而 `hir_key` 仍指向合成源项。
+    file: common.FileId,
     hir_key: common.HirKey,
     name_range: common.TextRange,
     decl_range: common.TextRange,

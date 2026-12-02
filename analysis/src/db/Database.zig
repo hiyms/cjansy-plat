@@ -12,6 +12,7 @@ const ids = @import("../ids.zig");
 const string_interner_mod = @import("../interner/StringInterner.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const file_state_mod = @import("FileState.zig");
+const expansion_store_mod = @import("ExpansionStore.zig");
 const pkg_state_mod = @import("PackageState.zig");
 const preload_mod = @import("PreloadIndex.zig");
 const scope_mod = @import("../resolve/scope.zig");
@@ -23,12 +24,16 @@ const symbol_view_mod = @import("../view/SymbolView.zig");
 const scope_view_mod = @import("../view/ScopeView.zig");
 const queries_mod = @import("../view/Queries.zig");
 const when_config_mod = @import("../platform/WhenConfig.zig");
+const when_mod = @import("../platform/When.zig");
+const macro_mod = @import("../macro/Provider.zig");
+const expansion_mod = @import("../macro/Expansion.zig");
 
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
 const CallableRef = ids.CallableRef;
 const CompletionCandidate = queries_mod.CompletionCandidate;
 const DefEntry = pkg_state_mod.DefEntry;
 const DefId = ids.DefId;
+const ExpansionRecord = expansion_mod.ExpansionRecord;
 const FileQueryState = file_state_mod.FileQueryState;
 const FileResolveData = scope_mod.FileResolveData;
 const GlobalItemId = ids.GlobalItemId;
@@ -122,6 +127,8 @@ pub const DatabaseConfig = struct {
     sema_recheck_reset_threshold: u32 = 32,
     /// `TypeInterner` 驻留类型数超过该上限时自动在下次 `updateFile` 边界触发 `gcTypes` 回收历史世代类型。
     type_interner_gc_threshold: u32 = 131072,
+    /// 宏展开提供方；为 `null` 时宏调用保持未展开并产生诊断。
+    macro: ?macro_mod.Provider = null,
 };
 
 /// 面向 LSP、格式化与静态检查平台的增量按需语义分析数据库。
@@ -134,6 +141,8 @@ pub const Database = struct {
     types: TypeInterner,
 
     file_states: std.AutoHashMapUnmanaged(common.FileId, *FileQueryState) = .empty,
+    /// 合成源到其展开记录的索引；记录本身分配在调用点文件的 `expansion_arena`。
+    expansion_index: std.AutoHashMapUnmanaged(common.FileId, *const ExpansionRecord) = .empty,
     packages: std.AutoHashMapUnmanaged(PackageId, *PackageState) = .empty,
     /// 记录各包的最新世代号（即使旧 `PackageState` 已销毁仍单调递增，避免重建复用旧世代号）。
     pkg_generations: std.AutoHashMapUnmanaged(PackageId, u32) = .empty,
@@ -184,6 +193,7 @@ pub const Database = struct {
             self.gpa.destroy(fs.*);
         }
         self.file_states.deinit(self.gpa);
+        self.expansion_index.deinit(self.gpa);
 
         var pkg_it = self.packages.valueIterator();
         while (pkg_it.next()) |ps| {
@@ -301,21 +311,39 @@ pub const Database = struct {
         }
     }
 
-    /// 回收历史世代残留类型，依次执行四步清理：
-    /// 1. 清空推导与别名缓存，对全部活动文件调用 `invalidateSemaAndView()`；
+    /// 回收历史世代残留类型，依次执行五步清理：
+    /// 1. 清空推导与别名缓存，销毁全部合成源并对全部活动文件失效语义层与视图层；
     /// 2. 销毁 `Database.packages` 中全部 `PackageState` 并对非预编译包递增 `pkg_generations`；
     /// 3. 调用 `types.resetKeepingBuiltins()` 并重置 `types.known`；
-    /// 4. 重新挂载 `std.core` 并重新绑定核心 `types.known` 句柄。
+    /// 4. 重新挂载 `std.core` 并重新绑定核心 `types.known` 句柄；
+    /// 5. 对全部非合成源逐个重建展开。
     pub fn gcTypes(self: *Database) PlatformError!void {
-        // 1. 清空推导缓存并失效全部文件语义层与视图层
+        // 1. 清空推导缓存、销毁全部合成源并失效全部文件语义层与视图层
         self.inferred_ret_cache.clearRetainingCapacity();
         self.inferred_var_cache.clearRetainingCapacity();
         self.active_infer_chain.clearRetainingCapacity();
         self.cyclic_inferred_defs.clearRetainingCapacity();
         self.type_alias_cache.clearRetainingCapacity();
 
+        {
+            var synthetic: std.ArrayListUnmanaged(common.FileId) = .empty;
+            defer synthetic.deinit(self.gpa);
+            var idx_it = self.source.iterator();
+            while (idx_it.next()) |entry| {
+                if (self.source.expansionOrigin(entry.id) == null) continue;
+                try synthetic.append(self.gpa, entry.id);
+            }
+            for (synthetic.items) |fid| try expansion_store_mod.destroySyntheticFile(self, fid);
+        }
+
         var fs_it = self.file_states.valueIterator();
-        while (fs_it.next()) |fs| fs.*.invalidateSemaAndView();
+        while (fs_it.next()) |fs| {
+            fs.*.expansions = &.{};
+            fs.*.macro_calls = &.{};
+            fs.*.expanded_version = null;
+            _ = fs.*.expansion_arena.reset(.retain_capacity);
+            fs.*.invalidateSemaAndView();
+        }
 
         // 2. 先预留并更新全部非预编译包的世代号，再无失败地销毁全部 PackageState 与反向依赖图
         try self.pkg_generations.ensureUnusedCapacity(self.gpa, @intCast(self.packages.count()));
@@ -344,6 +372,17 @@ pub const Database = struct {
 
         // 4. 重新挂载 std.core 并重新绑定核心 KnownDefs
         try self.mountStdCore();
+
+        // 5. 基础类型已重建，逐个文件推展开（合成源已在第 1 步全部销毁）
+        var prepare: std.ArrayListUnmanaged(common.FileId) = .empty;
+        defer prepare.deinit(self.gpa);
+        var prep_it = self.source.iterator();
+        while (prep_it.next()) |entry| {
+            if (self.source.expansionOrigin(entry.id) != null) continue;
+            try prepare.append(self.gpa, entry.id);
+        }
+        for (prepare.items) |fid| try self.ensureExpansions(fid);
+
         self.revision +%= 1;
     }
 
@@ -386,16 +425,14 @@ pub const Database = struct {
         return fid;
     }
 
-    /// 为新加入文件创建 `FileQueryState` 并对其所属包及其下游执行结构失效。
+    /// 为新加入文件创建 `FileQueryState`，对其所属包及其下游执行结构失效，并推进本文件的展开。
     fn attachNewFileState(self: *Database, fid: common.FileId) PlatformError!void {
-        const fs = try self.gpa.create(FileQueryState);
-        fs.* = FileQueryState.init(self.gpa, fid);
+        const fs = try self.createFileState(fid);
         errdefer {
+            _ = self.file_states.fetchRemove(fid);
             fs.deinit();
             self.gpa.destroy(fs);
         }
-        try self.file_states.put(self.gpa, fid, fs);
-        errdefer _ = self.file_states.fetchRemove(fid);
 
         const pkg = try self.packageOfFile(fid);
         fs.last_pkg = pkg;
@@ -406,24 +443,138 @@ pub const Database = struct {
         const lowered = try self.lower(fid);
         fs.last_decl_fp = file_state_mod.computeDeclFingerprint(st, lowered);
 
-        try self.invalidatePackageTransitive(pkg);
+        try self.invalidatePackageDecls(pkg);
+        // 写路径负责推进展开：读路径（`resolve`/`packageState`/`typeCheckItem`）只消费已准备好的结果。
+        try self.ensureExpansions(fid);
+        // 新文件声明了宏：同包其它文件的「宏定义与宏调用同包」判定发生变化，逐个重算展开。
+        if (try self.fileDeclaresMacro(fid)) try self.refreshSamePackageExpansions(pkg, fid);
         self.revision +%= 1;
     }
 
+    /// 判定文件是否声明了顶层宏（`macro` 项）。
+    ///
+    /// 只用于判断宏声明的增减是否需要刷新同包其它文件的展开，因此与包级宏名校集的收集口径一致：
+    /// 只看活跃（注解未被 `@When` 过滤）的顶层宏声明。
+    fn fileDeclaresMacro(self: *Database, file: common.FileId) PlatformError!bool {
+        const lowered = try self.lower(file);
+        for (lowered.hir_file.items) |*item| {
+            if (package_mod.macroDeclName(item) == null) continue;
+            if (!try when_mod.isItemActive(.{ .db = self, .file = file, .arena = self.gpa }, item)) continue;
+            return true;
+        }
+        return false;
+    }
+
+    /// 把包内其它文件的 `expanded_version` 置空后逐个重算展开。
+    ///
+    /// 宏声明的增减会改变「宏调用名是否命中本包宏名」的判定，而已登记的展开只由本文件版本号驱动，
+    /// 因此必须显式失效同包其它文件。`invalidatePackageDecls` 不动 `expanded_version`，每轮刷新只推进
+    /// 一层，不会递归扩散。
+    ///
+    /// 合成源不重算：它们不推展开，产物里的宏调用只报诊断。
+    fn refreshSamePackageExpansions(self: *Database, pkg: PackageId, skip: common.FileId) PlatformError!void {
+        var files: std.ArrayListUnmanaged(common.FileId) = .empty;
+        defer files.deinit(self.gpa);
+        // 先收集再推进：推进展开会新建合成源，使 `Source` 的迭代器失效。
+        var it = self.source.iterator();
+        while (it.next()) |entry| {
+            if (self.source.expansionOrigin(entry.id) != null) continue;
+            if (common.FileId.eql(entry.id, skip)) continue;
+            if ((try self.packageOfFile(entry.id)) != pkg) continue;
+            try files.append(self.gpa, entry.id);
+        }
+        for (files.items) |fid| {
+            const fs = self.file_states.get(fid) orelse continue;
+            fs.expanded_version = null;
+            try self.ensureExpansions(fid);
+        }
+    }
+
+    /// 创建并登记文件状态，不触发包失效与展开推进。
+    ///
+    /// 供合成源登记使用：合成源不推展开（产物里残留的宏调用只报诊断），它的 `expanded_version`
+    /// 始终为 `null`，`buildPackageState` 的展开前置校验跳过合成源。
+    ///
+    /// 内部接口：合成源登记位于 `db/ExpansionStore.zig`。
+    pub fn createFileState(self: *Database, fid: common.FileId) PlatformError!*FileQueryState {
+        const fs = try self.gpa.create(FileQueryState);
+        errdefer self.gpa.destroy(fs);
+        fs.* = FileQueryState.init(self.gpa, fid);
+        errdefer fs.deinit();
+        try self.file_states.put(self.gpa, fid, fs);
+        return fs;
+    }
+
+    /// 销毁调用点文件的全部合成源，并作废它在本文件里的展开记录。
+    ///
+    /// 实现位于 `db/ExpansionStore.zig`。
+    pub fn destroyExpansions(self: *Database, caller: common.FileId) PlatformError!void {
+        return expansion_store_mod.destroyExpansions(self, caller);
+    }
+
+    /// 把文件内区间映射回调用点文件。
+    ///
+    /// 实现位于 `db/ExpansionStore.zig`。
+    pub fn mapToOrigin(self: *Database, file: common.FileId, range: common.TextRange) ?expansion_mod.OriginLocation {
+        return expansion_store_mod.mapToOrigin(self, file, range);
+    }
+
+    /// 确保文件展开已完成：收集根调用、逐个提交 provider、按顶层项组装合成文本并登记合成源。
+    ///
+    /// 实现位于 `db/ExpansionStore.zig`。
+    pub fn ensureExpansions(self: *Database, file: common.FileId) PlatformError!void {
+        return expansion_store_mod.ensureExpansions(self, file);
+    }
+
+    /// 把包路径拼成 `org::a.b.c`。
+    ///
+    /// 指针内存约定：返回值由 `alloc` 分配，调用方负责释放。
+    pub fn packageFullName(self: *Database, alloc: std.mem.Allocator, pkg: PackageId) PlatformError![]const u8 {
+        const info = self.pkg_interner.getPackage(pkg);
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        if (info.org) |org| {
+            try out.appendSlice(alloc, self.strings.get(org));
+            try out.appendSlice(alloc, "::");
+        }
+        for (info.segments, 0..) |segment, index| {
+            if (index != 0) try out.append(alloc, '.');
+            try out.appendSlice(alloc, self.strings.get(segment));
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
     /// 移除文件，清理其推导缓存、文件状态并对受影响包及其传递下游包执行失效。
+    ///
+    /// 合成源走 `destroySyntheticFile`：它的文件状态、`expansion_index` 条目与源槽位必须一起移除，
+    /// 否则索引会留下指向已删除文件的记录，把调用点一侧的诊断查询整个搞挂。删除合成源会作废
+    /// 调用点文件的 `expanded_version`，因此紧接着由写路径重建该调用点的展开，否则下一次读路径
+    /// 会以 `error.ExpansionNotPrepared` 失败。
+    ///
+    /// 被移除的工作区文件声明了宏时，同包其它文件的「宏定义与宏调用同包」判定发生变化，
+    /// 与新增/编辑一侧一样刷新它们的展开。
     pub fn removeFile(self: *Database, file: common.FileId) PlatformError!void {
         const fs = self.file_states.get(file) orelse return error.InvalidFileId;
         const old_pkg = fs.last_pkg;
         if (old_pkg) |op| {
             self.purgeFileInferredCaches(op, file);
         }
-        _ = self.file_states.fetchRemove(file);
-        fs.deinit();
-        self.gpa.destroy(fs);
-
-        try self.source.remove(file);
+        const origin = self.source.expansionOrigin(file);
+        const had_macro = try self.fileDeclaresMacro(file);
+        if (origin) |og| {
+            try expansion_store_mod.destroySyntheticFile(self, file);
+            // 调用点自身是合成源时不再推展开：产物里的宏调用只报诊断（见 `ensureExpansions`），
+            // 且合成源不参与展开前置校验。
+            if (self.source.expansionOrigin(og.file) == null) try self.ensureExpansions(og.file);
+        } else {
+            try self.destroyExpansions(file);
+            _ = self.file_states.fetchRemove(file);
+            fs.deinit();
+            self.gpa.destroy(fs);
+            try self.source.remove(file);
+        }
         if (old_pkg) |op| {
-            try self.invalidatePackageTransitive(op);
+            try self.invalidatePackageDecls(op);
+            if (had_macro and origin == null) try self.refreshSamePackageExpansions(op, file);
         }
         self.revision +%= 1;
     }
@@ -452,14 +603,16 @@ pub const Database = struct {
         }
         if (all_same) return;
 
-        // 2. 清理本文件在推导缓存中的旧条目
+        // 2. 清理本文件在推导缓存中的旧条目；同时记录编辑前是否声明了宏，
+        // 宏声明的增减会改变同包其它文件的「宏定义与宏调用同包」判定。
         const old_pkg = fs.last_pkg;
         const old_fp = fs.last_decl_fp;
+        const had_macro = try self.fileDeclaresMacro(file);
         if (old_pkg) |op| {
             self.purgeFileInferredCaches(op, file);
         }
 
-        // 3. 写入源码并重置本文件三级隔离内存池
+        // 3. 写入源码并重置本文件三级隔离内存池。合成源先保留，由 `ensureExpansions` 根据新文本决定复用还是重建。
         try self.source.applyEdits(file, edits);
         fs.invalidateAll();
         self.revision +%= 1;
@@ -485,12 +638,22 @@ pub const Database = struct {
         const same_fp = old_fp != null and old_fp.? == new_fp;
 
         if (!same_pkg or !same_fp) {
-            if (old_pkg) |op| try self.invalidatePackageTransitive(op);
-            if (!same_pkg) try self.invalidatePackageTransitive(new_pkg);
+            if (old_pkg) |op| try self.invalidatePackageDecls(op);
+            if (!same_pkg) try self.invalidatePackageDecls(new_pkg);
         } else if (old_pkg) |op| {
             // 快速路径：PackageState 与 DefId 保持有效，但清理本包及下游包的省略类型推导缓存，
             // 使跨文件引用被修改函数体的省略类型声明在下次查询时能观察到最新推导结果。
             try self.purgeTransitiveInferredCaches(op);
+        }
+
+        // 6. 重跑展开比较：产物文本未变则复用旧合成源，否则重建（内部自行失效包声明）。
+        try self.ensureExpansions(file);
+
+        // 7. 新旧任一侧声明了宏：同包其它文件需要重算展开（包归属可能同时变化，两侧都刷）。
+        if (had_macro or try self.fileDeclaresMacro(file)) {
+            if (old_pkg) |op| try self.refreshSamePackageExpansions(op, file);
+            const new_pkg_differs = if (old_pkg) |op| op != new_pkg else true;
+            if (new_pkg_differs) try self.refreshSamePackageExpansions(new_pkg, file);
         }
     }
 
@@ -544,7 +707,13 @@ pub const Database = struct {
 
     /// 沿 `reverse_pkg_deps` 计算传递可达下游包集合，销毁其中全部非预编译 `PackageState`、
     /// 清理相关推导缓存并对其下所有文件调用 `invalidateSemaAndView()`。
-    fn invalidatePackageTransitive(self: *Database, root_pkg: PackageId) std.mem.Allocator.Error!void {
+    ///
+    /// 语义只覆盖包声明层：不销毁任何合成源、也不清空 `expanded_version`。展开只依赖本文件文本
+    /// 与宏包声明，跨包宏声明变更导致已登记产物的失效不在本设计的处理范围（需要时由调用方对调
+    /// 用点文件显式重建展开）。
+    ///
+    /// 内部接口：供包括 `db/ExpansionStore.zig` 在内的写路径调用。
+    pub fn invalidatePackageDecls(self: *Database, root_pkg: PackageId) std.mem.Allocator.Error!void {
         var affected: std.AutoHashMapUnmanaged(PackageId, void) = .empty;
         defer affected.deinit(self.gpa);
         var queue: std.ArrayListUnmanaged(PackageId) = .empty;
@@ -584,15 +753,20 @@ pub const Database = struct {
             }
         }
 
-        // 对受影响包下的所有文件执行语义层与视图层失效
+        // 对受影响包下的所有文件失效语义层与视图层；合成源与调用点文件一视同仁，
+        // 但展开结果本身保留（见函数文档）。
+        var affected_files: std.ArrayListUnmanaged(common.FileId) = .empty;
+        defer affected_files.deinit(self.gpa);
         var fs_it = self.file_states.valueIterator();
         while (fs_it.next()) |fs_ptr| {
             const fs = fs_ptr.*;
             if (fs.last_pkg) |lp| {
-                if (affected.contains(lp)) {
-                    fs.invalidateSemaAndView();
-                }
+                if (affected.contains(lp)) try affected_files.append(self.gpa, fs.file);
             }
+        }
+        for (affected_files.items) |fid| {
+            const fs = self.file_states.get(fid) orelse continue;
+            fs.invalidateSemaAndView();
         }
     }
 
@@ -688,6 +862,7 @@ pub const Database = struct {
         fs.cached_version = src_file.version;
         fs.syntax_tree = st;
         fs.parse_diagnostics = try diags.toOwnedSlice(a);
+        fs.tokens = try a.dupe(common.Token, tokens.items);
         return st;
     }
 
@@ -711,7 +886,10 @@ pub const Database = struct {
     }
 
     /// 查询文件所属 `PackageId`（无 `package` 头时归入 `config.default_pkg_name`）。
+    ///
+    /// 合成源归属调用点文件所属的包。
     pub fn packageOfFile(self: *Database, file: common.FileId) PlatformError!PackageId {
+        if (self.source.expansionOrigin(file)) |origin| return self.packageOfFile(origin.file);
         const lowered = try self.lower(file);
         if (lowered.hir_file.package) |ph| {
             const org_id: ?InternedId = if (ph.org) |o| try self.strings.intern(o.text) else null;
@@ -778,7 +956,7 @@ pub const Database = struct {
             self.std_core_source_pending = false;
             return bootstrap;
         }
-        try self.invalidatePackageTransitive(pkg);
+        try self.invalidatePackageDecls(pkg);
         _ = self.packages.fetchRemove(pkg);
         bootstrap.deinit();
         self.gpa.destroy(bootstrap);
@@ -995,42 +1173,62 @@ pub const Database = struct {
 
     /// 对单个顶层声明项执行双向类型检查与晚绑定（缓存命中前校验全部 `inferred_deps`）。
     /// 返回指针借用自所属 `FileQueryState.sema_arena`，调用者不得释放。
+    ///
+    /// 检查与推导过程中的包级失效会重置 `sema_arena`（`FileQueryState.sema_generation` 随之自增），
+    /// 让本轮取得的缓存、`deps` 与结果悬垂。因此每轮先记录世代号，写缓存或返回前重新取状态比对；
+    /// 世代变化就丢弃本轮结果重做，三轮仍未稳定返回 `error.TypeCheckNotConverging`。
     pub fn typeCheckItem(self: *Database, global_item: GlobalItemId) PlatformError!*const ItemTypeckData {
-        const lowered = try self.lower(global_item.file);
-        const fs = self.file_states.get(global_item.file) orelse return error.InvalidFileId;
+        const file = global_item.file;
         const idx = global_item.item.index();
-        if (idx >= lowered.lowered_items.len) return error.InvalidItemId;
+        var attempt: usize = 0;
+        while (attempt < 3) : (attempt += 1) {
+            const lowered = try self.lower(file);
+            if (idx >= lowered.lowered_items.len) return error.InvalidItemId;
+            const item_count = lowered.lowered_items.len;
+            const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+            const gen = fs.sema_generation;
+            if (fs.item_typeck.len != item_count) fs.item_typeck = try blankTypeckSlots(fs, item_count);
 
-        if (fs.item_typeck.len != lowered.lowered_items.len) {
-            const slots = try fs.sema_arena.allocator().alloc(?*const ItemTypeckData, lowered.lowered_items.len);
-            @memset(slots, null);
-            fs.item_typeck = slots;
-        }
-
-        if (fs.item_typeck[idx]) |cached| {
-            if (cached.verified_revision == self.revision) return cached;
-            if (try self.verifyInferredDeps(cached.inferred_deps)) {
-                @constCast(cached).verified_revision = self.revision;
-                return cached;
+            if (fs.item_typeck[idx]) |cached| {
+                if (cached.verified_revision == self.revision) return cached;
+                if (try self.verifyInferredDeps(cached.inferred_deps, fs, gen)) {
+                    const fs_now = self.file_states.get(file) orelse return error.InvalidFileId;
+                    if (fs_now.sema_generation != gen) continue;
+                    @constCast(cached).verified_revision = self.revision;
+                    return cached;
+                }
+                // 跨项省略类型发生变化，局部重算；若累计次数超过阈值则重置整文件 sema_arena 控制水位
+                fs.sema_recheck_count += 1;
+                if (fs.sema_recheck_count > self.config.sema_recheck_reset_threshold) {
+                    fs.invalidateSemaAndView();
+                    continue;
+                }
             }
-            // 跨项省略类型发生变化，局部重算；若累计次数超过阈值则重置整文件 sema_arena 控制水位
-            fs.sema_recheck_count += 1;
-            if (fs.sema_recheck_count > self.config.sema_recheck_reset_threshold) {
-                fs.invalidateSemaAndView();
-                const slots = try fs.sema_arena.allocator().alloc(?*const ItemTypeckData, lowered.lowered_items.len);
-                @memset(slots, null);
-                fs.item_typeck = slots;
-            }
-        }
 
-        const data = try checker_mod.typeCheckItem(self, global_item);
-        fs.item_typeck[idx] = data;
-        return data;
+            const data = try checker_mod.typeCheckItem(self, global_item);
+            const fs_after = self.file_states.get(file) orelse return error.InvalidFileId;
+            if (fs_after.sema_generation != gen) continue;
+            if (fs_after.item_typeck.len != item_count) fs_after.item_typeck = try blankTypeckSlots(fs_after, item_count);
+            fs_after.item_typeck[idx] = data;
+            return data;
+        }
+        return error.TypeCheckNotConverging;
+    }
+
+    /// 在文件 `sema_arena` 中分配并清零长度等于顶层项数的类型检查槽位数组。
+    fn blankTypeckSlots(fs: *FileQueryState, count: usize) std.mem.Allocator.Error![]?*const ItemTypeckData {
+        const slots = try fs.sema_arena.allocator().alloc(?*const ItemTypeckData, count);
+        @memset(slots, null);
+        return slots;
     }
 
     /// 核验缓存声明项记录的全部 `inferred_deps` 是否仍与最新推导结果一致。
-    fn verifyInferredDeps(self: *Database, deps: []const InferredDep) PlatformError!bool {
+    ///
+    /// 每次读取 `deps` 元素之前先比较 `fs.sema_generation == gen`：一次 `returnTypeOf`/`varTypeOf`
+    /// 调用就可能重置 `sema_arena` 让 `deps` 本身悬垂，世代不一致立即返回 false。
+    fn verifyInferredDeps(self: *Database, deps: []const InferredDep, fs: *const FileQueryState, gen: u32) PlatformError!bool {
         for (deps) |dep| {
+            if (fs.sema_generation != gen) return false;
             const latest = switch (dep.kind) {
                 .return_ty => self.returnTypeOf(dep.def) catch return false,
                 .var_ty => self.varTypeOf(dep.def) catch return false,
@@ -1083,7 +1281,11 @@ pub const Database = struct {
     }
 
     /// 聚合单文件全部阶段诊断并按文件内位置优先稳定排序。
-    /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者释放；每条诊断的 `message` 与 `related` 借用自对应阶段内存池。
+    ///
+    /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者释放。每条诊断的 `message` 与
+    /// `related[].message` 已深拷贝进本文件的 `diag_arena`，在以下两个事件中最先发生的那一个之前有效：
+    /// 再次对同一文件调用 `allDiagnostics`，或 `removeFile(file)`。跨这两个事件持有返回值
+    /// 即为悬垂读取；需要更长寿命时由调用方自行复制文本。
     pub fn allDiagnostics(
         self: *Database,
         alloc: std.mem.Allocator,
@@ -1250,4 +1452,1395 @@ test "源码替换引导 std.core 不使其它预编译包的类型句柄失效"
     const base_data = db.types.get(base_ty_after);
     try std.testing.expect(base_data == .nominal);
     try std.testing.expect(DefId.eql(base_data.nominal.def, base_def));
+}
+
+test "合成源跟随来源归属包，销毁后从源与状态表移除" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile("/m/caller.cj", "package m\npublic func f(): Int64 { 1 }\n", .{});
+    const caller_pkg = try db.packageOfFile(caller);
+
+    const synthetic = try db.source.addExpansion("public func g(): Int64 { 2 }\n", .{
+        .file = caller,
+        .call_range = .{ .start = 0, .end = 9 },
+        .macro_name = "m.G",
+        .expansion_id = 0,
+    }, .{});
+    const fs = try db.createFileState(synthetic);
+    fs.last_pkg = caller_pkg;
+
+    try std.testing.expectEqual(caller_pkg, try db.packageOfFile(synthetic));
+
+    const origin = db.mapToOrigin(synthetic, .{ .start = 0, .end = 5 }) orelse return error.UnexpectedNull;
+    try std.testing.expect(common.FileId.eql(caller, origin.file));
+    try std.testing.expectEqual(@as(u32, 0), origin.range.start);
+    try std.testing.expectEqual(@as(u32, 9), origin.range.end);
+
+    const identity = db.mapToOrigin(caller, .{ .start = 3, .end = 6 }) orelse return error.UnexpectedNull;
+    try std.testing.expect(common.FileId.eql(caller, identity.file));
+    try std.testing.expectEqual(@as(u32, 3), identity.range.start);
+
+    try db.destroyExpansions(caller);
+    try std.testing.expect(db.source.get(synthetic) == null);
+    try std.testing.expect(db.file_states.get(synthetic) == null);
+}
+
+test "产物整体替换调用点声明并归属调用点文件" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .emit_class = true };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/macros/m.cj",
+        "macro package demo.macros\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    // 调用点声明自带成员 `original`，产物只带 `generated`：编译器先 `erase` 宏调用节点再
+    // `insert` 产物声明（`src/Macro/MacroExpansion.cpp:232-249`），`original` 必须消失。
+    const caller = try db.addWorkspaceFile(
+        "/app/b.cj",
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {\n    public func original(): Int64 { 2 }\n}\n",
+        .{},
+    );
+
+    try db.ensureExpansions(caller);
+    const ps = try db.packageState(try db.packageOfFile(caller));
+
+    // 同名定义只有一条，且整条来自产物。
+    const base_name = try db.strings.intern("Base");
+    const base_entries = ps.lookupTop(base_name);
+    try std.testing.expectEqual(@as(usize, 1), base_entries.len);
+    const base_id = base_entries[0].def;
+    const base_entry = ps.getDef(base_id.idx) orelse return error.MissingDef;
+    try std.testing.expect(base_entry.source_file != null);
+    try std.testing.expect(common.FileId.eql(base_entry.source_file.?, caller));
+
+    const s_original = try db.strings.intern("original");
+    const s_generated = try db.strings.intern("generated");
+    var has_generated = false;
+    var has_original = false;
+    for (base_entry.members) |member| {
+        const member_entry = ps.getDef(member.idx) orelse continue;
+        if (member_entry.name == s_generated) has_generated = true;
+        if (member_entry.name == s_original) has_original = true;
+    }
+    try std.testing.expect(has_generated);
+    try std.testing.expect(!has_original);
+
+    // 调用点文件的声明表只有一条 `Base`，来自产物。
+    const file_defs = ps.file_defs.get(caller) orelse return error.MissingFileDefs;
+    var base_count: usize = 0;
+    for (file_defs) |id| {
+        const entry = ps.getDef(id.idx) orelse continue;
+        if (entry.name == base_name) base_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), base_count);
+}
+
+test "成员级宏调用的产物整体替换容器并保留成员" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile(
+        "/app/member.cj",
+        "package app\n\nimport demo.macros.*\n\npublic class C {\n    @Derive\n    public func f(): Int64 { 1 }\n}\n",
+        .{},
+    );
+
+    try std.testing.expect(syntheticOf(&db, caller) != null);
+    const ps = try db.packageState(try db.packageOfFile(caller));
+
+    // 产物落在容器声明内部：外层容器作为产物项整体登记，成员级调用点成员不再出现。
+    const c_name = try db.strings.intern("C");
+    const c_entries = ps.lookupTop(c_name);
+    try std.testing.expectEqual(@as(usize, 1), c_entries.len);
+    const c_entry = ps.getDef(c_entries[0].def.idx) orelse return error.MissingDef;
+
+    const s_stubbed = try db.strings.intern("stubbed");
+    const s_f = try db.strings.intern("f");
+    var has_stubbed = false;
+    var has_f = false;
+    for (c_entry.members) |member| {
+        const member_entry = ps.getDef(member.idx) orelse continue;
+        if (member_entry.name == s_stubbed) has_stubbed = true;
+        if (member_entry.name == s_f) has_f = true;
+    }
+    try std.testing.expect(has_stubbed);
+    try std.testing.expect(!has_f);
+}
+
+test "同一顶层项的两个成员级根一次批量提交且两个产物都进入包状态" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .emit_member_from_name = true };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile(
+        "/app/batch_members.cj",
+        "package app\n\nimport demo.macros.*\n\npublic class C {\n    @Derive\n    public func f(): Int64 { 1 }\n\n    @Other\n    public func g(): Int64 { 2 }\n}\n",
+        .{},
+    );
+
+    // 两个成员级调用同属一个顶层项、互不包含：两个最外层根作为一批请求提交一次。
+    try std.testing.expectEqual(@as(usize, 1), stub.batch_calls);
+    try std.testing.expectEqual(@as(usize, 2), stub.calls);
+
+    // 两个产物都进了包状态：成员名由各自的根宏名派生。
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    const c_entries = ps.lookupTop(try db.strings.intern("C"));
+    try std.testing.expectEqual(@as(usize, 1), c_entries.len);
+    const class_c = try db.getDef(c_entries[0].def);
+    const s_derive_gen = try db.strings.intern("Derive_gen");
+    const s_other_gen = try db.strings.intern("Other_gen");
+    var has_derive = false;
+    var has_other = false;
+    for (class_c.members) |member| {
+        const entry = ps.getDef(member.idx) orelse continue;
+        if (entry.name == s_derive_gen) has_derive = true;
+        if (entry.name == s_other_gen) has_other = true;
+    }
+    try std.testing.expect(has_derive);
+    try std.testing.expect(has_other);
+}
+
+test "批量提交时一个根的失败不吞掉兄弟根的产物与诊断" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    const caller_src = "package app\n\nimport demo.macros.*\n\npublic class C {\n    @Derive\n    public func f(): Int64 { 1 }\n\n    @Other\n    public func g(): Int64 { 2 }\n}\n";
+    // `@Other` 的会话级失败只占它自己的槽位；`@Derive` 照常产出并上报宏体诊断。
+    var stub = StubMacroProvider{
+        .arena = &provider_arena,
+        .fail_names = &.{"Other"},
+        .diagnostic = .{
+            .severity = .warning,
+            // `Derive` 在第 6 行第 6 列开始，到第 12 列结束（1 基）。
+            .begin = .{ .line = 6, .column = 6 },
+            .end = .{ .line = 6, .column = 12 },
+            .message = "宏体诊断",
+            .file_id = 1,
+        },
+    };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile("/app/batch_partial.cj", caller_src, .{});
+
+    try std.testing.expectEqual(@as(usize, 1), stub.batch_calls);
+
+    // 成功根（`@Derive`）的产物照常进入包状态，失败根（`@Other`）保留调用点成员。
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    const c_entries = ps.lookupTop(try db.strings.intern("C"));
+    try std.testing.expectEqual(@as(usize, 1), c_entries.len);
+    const class_c = try db.getDef(c_entries[0].def);
+    const s_stubbed = try db.strings.intern("stubbed");
+    const s_g = try db.strings.intern("g");
+    var has_stubbed = false;
+    var has_g = false;
+    for (class_c.members) |member| {
+        const entry = ps.getDef(member.idx) orelse continue;
+        if (entry.name == s_stubbed) has_stubbed = true;
+        if (entry.name == s_g) has_g = true;
+    }
+    try std.testing.expect(has_stubbed);
+    try std.testing.expect(has_g);
+
+    // 兄弟根的诊断不会被失败根盖掉：既有 `@Other` 的失败，也有 `@Derive` 的宏体诊断。
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    var failure = false;
+    var body = false;
+    for (diags) |d| {
+        if (std.mem.indexOf(u8, d.message, "宏展开失败：stub failure") != null) failure = true;
+        if (std.mem.eql(u8, d.message, "宏体诊断")) body = true;
+    }
+    try std.testing.expect(failure);
+    try std.testing.expect(body);
+}
+
+test "批量入口整体失败时为每个根各记一条含错误名的诊断" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{
+        .arena = &provider_arena,
+        .emit_member_from_name = true,
+        .batch_error = error.WorkerUnavailable,
+    };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile(
+        "/app/batch_failed.cj",
+        "package app\n\nimport demo.macros.*\n\npublic class C {\n    @Derive\n    public func f(): Int64 { 1 }\n\n    @Other\n    public func g(): Int64 { 2 }\n}\n",
+        .{},
+    );
+
+    // 整批不可用不退回逐根重跑：`expand` 一次都没有被调用。
+    try std.testing.expectEqual(@as(usize, 1), stub.batch_calls);
+    try std.testing.expectEqual(@as(usize, 0), stub.calls);
+
+    // 两个根各一条 error 诊断，消息带错误名。
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    var failures: usize = 0;
+    for (diags) |d| {
+        if (std.mem.indexOf(u8, d.message, "宏展开失败：WorkerUnavailable") == null) continue;
+        try std.testing.expectEqual(common.Severity.err, d.severity);
+        failures += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), failures);
+}
+
+test "提供方未实现批量入口时同一项的多个根逐根提交" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .emit_member_from_name = true, .supports_batch = false };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile(
+        "/app/serial_members.cj",
+        "package app\n\nimport demo.macros.*\n\npublic class C {\n    @Derive\n    public func f(): Int64 { 1 }\n\n    @Other\n    public func g(): Int64 { 2 }\n}\n",
+        .{},
+    );
+
+    // 没有批量入口：两个根各提交一次，产物顺序与根顺序一致。
+    try std.testing.expectEqual(@as(usize, 0), stub.batch_calls);
+    try std.testing.expectEqual(@as(usize, 2), stub.calls);
+
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    const c_entries = ps.lookupTop(try db.strings.intern("C"));
+    try std.testing.expectEqual(@as(usize, 1), c_entries.len);
+    const class_c = try db.getDef(c_entries[0].def);
+    const s_derive_gen = try db.strings.intern("Derive_gen");
+    const s_other_gen = try db.strings.intern("Other_gen");
+    var has_derive = false;
+    var has_other = false;
+    for (class_c.members) |member| {
+        const entry = ps.getDef(member.idx) orelse continue;
+        if (entry.name == s_derive_gen) has_derive = true;
+        if (entry.name == s_other_gen) has_other = true;
+    }
+    try std.testing.expect(has_derive);
+    try std.testing.expect(has_other);
+}
+
+test "成员级宏调用未展开时仍登记被修饰成员" {
+    const gpa = std.testing.allocator;
+    // 未接入 provider：成员级调用没有任何产物，外层容器从调用点源登记。
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile(
+        "/app/member_unsupported.cj",
+        "package app\n\npublic class C {\n    @Derive\n    public func f(): Int64 { 1 }\n}\n",
+        .{},
+    );
+
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    const c_entries = ps.lookupTop(try db.strings.intern("C"));
+    try std.testing.expectEqual(@as(usize, 1), c_entries.len);
+    const c_entry = ps.getDef(c_entries[0].def.idx) orelse return error.MissingDef;
+
+    var has_f = false;
+    for (c_entry.members) |member| {
+        const member_entry = ps.getDef(member.idx) orelse continue;
+        if (std.mem.eql(u8, db.strings.get(member_entry.name), "f")) has_f = true;
+    }
+    try std.testing.expect(has_f);
+}
+
+test "成员级嵌套宏只作为外层声明宏的根提交" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .echo_name = true };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile(
+        "/app/nested_member.cj",
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {\n    @Other\n    public func member(): Int64 { 1 }\n}\n",
+        .{},
+    );
+
+    // 成员级调用落在 `@Derive` 的输入区间内，只提交外层根：`@Other` 由 worker 在父会话内展开。
+    try std.testing.expectEqual(@as(usize, 1), stub.calls);
+
+    // 产物来自外层宏（`echo_name` 让产物带上根宏名），输入声明已被整体替换。
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("DeriveGen")).len);
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("Base")).len);
+}
+
+test "括号输入中的嵌套宏只作为外层根提交" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .product_override = "42" };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile(
+        "/app/nested_paren.cj",
+        "package app\n\nimport demo.macros.*\n\npublic func paren(): Int64 {\n    @Derive(@Other(1))\n}\n",
+        .{},
+    );
+
+    // `@Other(1)` 只作为 `@Derive` 的输入 token 交给 worker，不单独提交。
+    try std.testing.expectEqual(@as(usize, 1), stub.calls);
+    const synthetic = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+    const product = try db.fileContent(synthetic);
+    try std.testing.expect(std.mem.indexOf(u8, product, "42") != null);
+}
+
+test "无提供方时记录未接入状态且不创建合成源" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // 写路径已完成展开：这里不再需要手动调 `ensureExpansions`。
+    const caller = try db.addWorkspaceFile(
+        "/expansion/unsupported.cj",
+        "package exp\n\n@Derive\npublic class Base {}\n",
+        .{},
+    );
+
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    try std.testing.expect(fs.expanded_version != null);
+
+    var has_synthetic = false;
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        if (db.source.expansionOrigin(entry.id) != null) has_synthetic = true;
+    }
+    try std.testing.expect(!has_synthetic);
+
+    var records: usize = 0;
+    var has_info = false;
+    for (fs.expansions) |slot| {
+        const record = slot orelse continue;
+        records += 1;
+        try std.testing.expect(common.FileId.eql(record.product_file, common.FileId.invalid));
+        for (record.diagnostics) |d| {
+            // 未接入 provider 是集成状态，不是源码缺陷，因此用 info 级诊断。
+            try std.testing.expectEqual(common.Severity.info, d.severity);
+            if (std.mem.eql(u8, d.message, "未接入宏展开提供方，宏调用保持未展开")) has_info = true;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), records);
+    try std.testing.expect(has_info);
+
+    // 幂等：版本未变时直接返回，不重建记录。
+    try db.ensureExpansions(caller);
+    try std.testing.expect(common.FileId.eql(fs.expansions[0].?.product_file, common.FileId.invalid));
+}
+
+test "内置宏在调用点直接展开为字面量且不依赖提供方" {
+    const gpa = std.testing.allocator;
+    // 未接入 provider：内置宏仍然展开，只有非内置调用才报「未接入宏展开提供方」。
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile(
+        "/builtin/b.cj",
+        "package demo.builtin\n" ++
+            "\n" ++
+            "public func pkgName(): String { @sourcePackage() }\n" ++
+            "\n" ++
+            "public func fileName(): String { @sourceFile() }\n" ++
+            "\n" ++
+            "public func lineNo(): Int64 { @sourceLine() }\n",
+        .{},
+    );
+
+    // 三个根各自生成一个合成源，产物就是把调用点换成字面量后的顶层项文本。
+    try std.testing.expectEqual(@as(usize, 3), syntheticCount(&db, caller));
+    var has_package = false;
+    var has_file = false;
+    var has_line = false;
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        const origin = db.source.expansionOrigin(entry.id) orelse continue;
+        if (!common.FileId.eql(origin.file, caller)) continue;
+        const text = try db.fileContent(entry.id);
+        if (std.mem.indexOf(u8, text, "\"demo.builtin\"") != null) has_package = true;
+        if (std.mem.indexOf(u8, text, "\"/builtin/b.cj\"") != null) has_file = true;
+        // `@sourceLine()` 在第 7 行。
+        if (std.mem.indexOf(u8, text, "{ 7 }") != null) has_line = true;
+    }
+    try std.testing.expect(has_package);
+    try std.testing.expect(has_file);
+    try std.testing.expect(has_line);
+
+    // 内置宏不进解析表：既无「找不到宏定义」，也无「未接入宏展开提供方」。
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    try std.testing.expectEqual(@as(usize, 0), fs.macro_calls.len);
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "内置宏带属性参数或实参时各报一条 error 但仍然展开" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile(
+        "/builtin/noisy.cj",
+        "package demo.builtin\n" ++
+            "\n" ++
+            "public func noisy(): Unit {\n" ++
+            "    let a = @sourceLine[abc]()\n" ++
+            "    let b = @sourceFile(1)\n" ++
+            "}\n",
+        .{},
+    );
+
+    var attr_errors: usize = 0;
+    var param_errors: usize = 0;
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        if (d.severity != .err) continue;
+        if (std.mem.eql(u8, d.message, "内置宏不支持属性参数")) attr_errors += 1;
+        if (std.mem.eql(u8, d.message, "内置宏不支持参数")) param_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), attr_errors);
+    try std.testing.expectEqual(@as(usize, 1), param_errors);
+
+    // 与参考实现一致：报了错仍照常产出字面量（同一元内两个根共用一条合成源）。
+    try std.testing.expectEqual(@as(usize, 1), syntheticCount(&db, caller));
+    const synthetic = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+    const product = try db.fileContent(synthetic);
+    try std.testing.expect(std.mem.indexOf(u8, product, "let a = 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, product, "let b = \"/builtin/noisy.cj\"") != null);
+}
+
+test "内置宏 @sourceFile 在调用点没有路径时产出空串" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile(
+        null,
+        "package demo.noname\n\npublic func fileName(): String { @sourceFile() }\n",
+        .{},
+    );
+
+    const synthetic = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+    const product = try db.fileContent(synthetic);
+    try std.testing.expect(std.mem.indexOf(u8, product, "String { \"\" }") != null);
+}
+
+test "属性里的内置宏在请求中替换成字面量词法单元" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .product_override = "public class Derived {}" };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    // 带 `[...]` 属性的宏调用取两个形参的宏定义。
+    _ = try db.addWorkspaceFile(
+        "/macros/attr.cj",
+        "macro package demo.macros\n\npublic macro Derive(attr: Tokens, input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    _ = try db.addWorkspaceFile(
+        "/app/attr.cj",
+        "package app\n\nimport demo.macros.*\n\n@Derive[@sourceLine() @sourceFile() @sourcePackage()]\npublic class Base {}\n",
+        .{},
+    );
+
+    // 三个内置宏调用各缩成一枚字面量，值分别取 `@` 行号、调用点路径与包全名。
+    try std.testing.expectEqual(@as(usize, 1), stub.calls);
+    try std.testing.expectEqual(@as(usize, 3), stub.attr_tokens.len);
+    try std.testing.expectEqual(common.TokenTag.integer_literal, stub.attr_tokens[0].tag);
+    try std.testing.expectEqualStrings("5", stub.attr_tokens[0].value);
+    try std.testing.expectEqual(common.TokenTag.string_literal, stub.attr_tokens[1].tag);
+    try std.testing.expectEqualStrings("/app/attr.cj", stub.attr_tokens[1].value);
+    try std.testing.expectEqual(common.TokenTag.string_literal, stub.attr_tokens[2].tag);
+    try std.testing.expectEqualStrings("app", stub.attr_tokens[2].value);
+}
+
+/// 测试用提供方：对任何根调用返回固定产物文本，并记录调用次数。
+const StubMacroProvider = struct {
+    arena: *std.heap.ArenaAllocator,
+    /// 已处理的根请求数（`expand` 与 `expand_many` 合计）。
+    calls: usize = 0,
+    /// `expand_many` 被调用的次数。
+    batch_calls: usize = 0,
+    /// 是否在虚表里提供批量入口；`false` 时 `expand_many` 保持 `null`，调用方逐根提交。
+    supports_batch: bool = true,
+    /// 批量入口整体返回的错误，用于构造「整批不可用」的情形。
+    batch_error: ?macro_mod.Error = null,
+    /// 产物形态：顶层函数，或与调用点同名的类（含一个新增成员）。
+    emit_class: bool = false,
+    /// 产物文本带上宏名（`<name>Gen`），用于验证「改宏调用 → 产物变化 → 重建」。
+    echo_name: bool = false,
+    /// 产物是带上宏名的成员函数（`<name>_gen`），用于区分同一顶层项内的多个产物。
+    emit_member_from_name: bool = false,
+    /// 指定的产物文本（优先于其它形态），用于构造带残留宏调用或指定声明形状的产物。
+    product_override: ?[]const u8 = null,
+    /// 宏体上报的诊断位置区间；`null` 表示不上报诊断。
+    diagnostic: ?macro_mod.MacroDiagnostic = null,
+    /// 名字命中这些宏的调用返回失败，用于构造同一项内部分根失败的情形。
+    fail_names: []const []const u8 = &.{},
+    /// 最近一次请求根调用的属性词法单元，文本一并复制进本提供方的内存池供断言。
+    attr_tokens: []const macro_mod.WireToken = &.{},
+
+    /// 构造单个请求的产物。调用方负责先重置 `arena`：同一批请求共用一个重置点。
+    fn productFor(self: *StubMacroProvider, a: std.mem.Allocator, request: macro_mod.Request) macro_mod.Error!macro_mod.Product {
+        const captured = try a.alloc(macro_mod.WireToken, request.root.attr_tokens.len);
+        for (request.root.attr_tokens, 0..) |token, i| {
+            captured[i] = token;
+            captured[i].value = try a.dupe(u8, token.value);
+        }
+        self.attr_tokens = captured;
+        var failed = false;
+        for (self.fail_names) |name| {
+            if (std.mem.eql(u8, request.root.name, name)) failed = true;
+        }
+        const text = if (failed)
+            ""
+        else if (self.product_override) |override|
+            try a.dupe(u8, override)
+        else if (self.echo_name)
+            try std.fmt.allocPrint(a, "public class {s}Gen {{ }}", .{request.root.name})
+        else if (self.emit_member_from_name)
+            try std.fmt.allocPrint(a, "public func {s}_gen(): Int64 {{ 1 }}", .{request.root.name})
+        else
+            try a.dupe(u8, if (self.emit_class)
+                "public class Base {\n    public func generated(): Int64 { 1 }\n}"
+            else
+                "public func stubbed(): Int64 { 1 }");
+        const calls = try a.alloc(macro_mod.CallOutcome, 1);
+        calls[0] = .{
+            .name = request.root.name,
+            .range = request.root.range,
+            .status = if (failed) .failed else .expanded,
+            .reason = if (failed) "stub failure" else null,
+        };
+        const diagnostics = try a.alloc(macro_mod.MacroDiagnostic, if (self.diagnostic == null) 0 else 1);
+        if (self.diagnostic) |diagnostic| diagnostics[0] = diagnostic;
+        return .{
+            .product_text = text,
+            .product_events = &.{},
+            .calls = calls,
+            .diagnostics = diagnostics,
+        };
+    }
+
+    fn expand(ptr: *anyopaque, db: *Database, request: macro_mod.Request) macro_mod.Error!macro_mod.Product {
+        _ = db;
+        const self: *StubMacroProvider = @ptrCast(@alignCast(ptr));
+        _ = self.arena.reset(.retain_capacity);
+        self.calls += 1;
+        return self.productFor(self.arena.allocator(), request);
+    }
+
+    /// 批量入口：只重置一次 arena，按请求顺序把产物填满 `out`。
+    fn expandMany(ptr: *anyopaque, db: *Database, requests: []const macro_mod.Request, out: []macro_mod.Product) macro_mod.Error!void {
+        _ = db;
+        const self: *StubMacroProvider = @ptrCast(@alignCast(ptr));
+        std.debug.assert(out.len == requests.len);
+        self.batch_calls += 1;
+        if (self.batch_error) |err| return err;
+        _ = self.arena.reset(.retain_capacity);
+        self.calls += requests.len;
+        const a = self.arena.allocator();
+        for (requests, out) |request, *slot| slot.* = try self.productFor(a, request);
+    }
+
+    /// 两种虚表各一份常量：带批量入口与只带逐根入口。
+    ///
+    /// 按运行时条件构造的匿名结构体字面量会被分配在栈上，返回它的指针会在 `provider()`
+    /// 返回后悬空，因此两种形态都声明为容器级常量。
+    const vtable_with_batch: macro_mod.Provider.VTable = .{ .expand = expand, .expand_many = expandMany };
+    const vtable_expand_only: macro_mod.Provider.VTable = .{ .expand = expand };
+
+    fn provider(self: *StubMacroProvider) macro_mod.Provider {
+        return .{
+            .ptr = self,
+            .vtable = if (self.supports_batch) &vtable_with_batch else &vtable_expand_only,
+        };
+    }
+};
+
+test "有提供方时生成合成源并登记展开记录" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/macros/m.cj",
+        "macro package demo.macros\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    const caller = try db.addWorkspaceFile(
+        "/app/a.cj",
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {}\n",
+        .{},
+    );
+
+    try db.ensureExpansions(caller);
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    try std.testing.expect(fs.expanded_version != null);
+    try std.testing.expectEqual(@as(usize, 1), stub.calls);
+
+    var synthetic: ?common.FileId = null;
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        const origin = db.source.expansionOrigin(entry.id) orelse continue;
+        if (common.FileId.eql(origin.file, caller)) synthetic = entry.id;
+    }
+    const sid = synthetic orelse return error.MissingSynthetic;
+    const text = try db.source.content(sid);
+    try std.testing.expect(std.mem.indexOf(u8, text, "stubbed") != null);
+
+    var records: usize = 0;
+    for (fs.expansions) |slot| {
+        const record = slot orelse continue;
+        records += 1;
+        try std.testing.expect(common.FileId.eql(record.product_file, sid));
+        try std.testing.expectEqual(@as(usize, 1), record.substitutions.len);
+    }
+    try std.testing.expectEqual(@as(usize, 1), records);
+
+    // 幂等：文本未变时只更新版本，不重新提交展开。
+    try db.ensureExpansions(caller);
+    try std.testing.expectEqual(@as(usize, 1), stub.calls);
+}
+
+test "宏体诊断的 1 基行列区间换算成调用点字节区间" {
+    const gpa = std.testing.allocator;
+    const caller_src = "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {}\n";
+
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{
+        .arena = &provider_arena,
+        .diagnostic = .{
+            .severity = .warning,
+            .file_id = 1,
+            // `Derive` 在第 5 行第 2 列开始，到第 8 列结束（1 基）。
+            .begin = .{ .line = 5, .column = 2 },
+            .end = .{ .line = 5, .column = 8 },
+            .message = "宏体诊断",
+            .hint = "提示",
+        },
+    };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/macros/m.cj",
+        "macro package demo.macros\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    const caller = try db.addWorkspaceFile("/app/a.cj", caller_src, .{});
+
+    try db.ensureExpansions(caller);
+
+    const expected_start: u32 = @intCast(std.mem.indexOf(u8, caller_src, "Derive").?);
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    var found = false;
+    for (fs.expansions) |slot| {
+        const record = slot orelse continue;
+        for (record.diagnostics) |d| {
+            if (!std.mem.eql(u8, d.message, "宏体诊断（提示）")) continue;
+            found = true;
+            try std.testing.expectEqual(common.Severity.warning, d.severity);
+            try std.testing.expectEqual(expected_start, d.range.start);
+            try std.testing.expectEqual(expected_start + "Derive".len, d.range.end);
+        }
+    }
+    try std.testing.expect(found);
+}
+
+test "宏体诊断位置无法换算时返回内部错误" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{
+        .arena = &provider_arena,
+        .diagnostic = .{
+            .severity = .err,
+            // 行列从 1 起；0 行说明两侧对坐标的理解不一致。
+            .begin = .{ .line = 0, .column = 0 },
+            .end = .{ .line = 0, .column = 0 },
+            .message = "越界诊断",
+        },
+    };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/macros/m.cj",
+        "macro package demo.macros\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    // 展开由写路径推进，坐标不一致的错误从 `addWorkspaceFile` 向上返回。
+    try std.testing.expectError(error.InvalidPosition, db.addWorkspaceFile(
+        "/app/b.cj",
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {}\n",
+        .{},
+    ));
+}
+
+test "合成源中的 @When 只发 warning 且保留声明" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile(
+        "/expansion/when.cj",
+        "package exp\n\npublic class Kept {}\n",
+        .{},
+    );
+    const product_src =
+        \\@When[os == "Windows"]
+        \\public class Dropped {}
+        \\
+        \\public class Added {}
+    ;
+    const synthetic = try db.source.addExpansion(product_src, .{
+        .file = caller,
+        .call_range = .{ .start = 0, .end = 1 },
+        .macro_name = "exp.M",
+        .expansion_id = 0,
+    }, .{});
+    _ = try db.createFileState(synthetic);
+
+    // 合成源按展开记录的 `product_items` 整体替换登记；手工给出覆盖全部产物项的记录。
+    const caller_fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    caller_fs.expanded_version = (db.source.get(caller) orelse return error.InvalidFileId).version;
+    const rec_arena = caller_fs.expansion_arena.allocator();
+    const lowered_syn = try db.lower(synthetic);
+    const product_items = try rec_arena.alloc(common.ItemId, lowered_syn.hir_file.items.len);
+    for (product_items, 0..) |*slot, index| slot.* = common.ItemId.fromIndex(@intCast(index));
+    const record = try rec_arena.create(ExpansionRecord);
+    record.* = .{
+        .caller = caller,
+        .caller_item = common.ItemId.fromIndex(0),
+        .product_file = synthetic,
+        .substitutions = &.{},
+        .product_items = product_items,
+        .diagnostics = &.{},
+    };
+    try db.expansion_index.put(gpa, synthetic, record);
+    const slots = try rec_arena.alloc(?*const ExpansionRecord, 1);
+    slots[0] = record;
+    caller_fs.expansions = slots;
+
+    const pkg = try db.packageOfFile(caller);
+    const ps = try db.packageState(pkg);
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("Kept")).len);
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("Added")).len);
+    // 产物里的 `@When` 不删除声明：编译器只报 `conditional_compilation_unexpected_after_macro`
+    // （`src/Macro/MacroExpansion.cpp:116-128`），条件不参与过滤。
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("Dropped")).len);
+
+    const rd = try db.resolve(synthetic);
+    var when_warnings: usize = 0;
+    for (rd.diagnostics) |d| {
+        if (!std.mem.eql(u8, d.message, "宏展开产物中的 @When 不会被求值")) continue;
+        try std.testing.expectEqual(common.Severity.warning, d.severity);
+        when_warnings += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), when_warnings);
+}
+
+test "展开记录诊断并入文件诊断，合成源不提供符号定位" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile(
+        "/expansion/diag.cj",
+        "package exp\n\npublic class Base {}\n",
+        .{},
+    );
+
+    // 写入一条展开记录：宏体诊断的位置已在调用点坐标系。先标记展开已完成，避免重新展开覆盖手工记录。
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    fs.expanded_version = (db.source.get(caller) orelse return error.InvalidFileId).version;
+    const a = fs.expansion_arena.allocator();
+    const record = try a.create(ExpansionRecord);
+    record.* = .{
+        .caller = caller,
+        .caller_item = common.ItemId.fromIndex(0),
+        .product_file = caller,
+        .substitutions = &.{},
+        .product_items = &.{},
+        .diagnostics = try a.dupe(common.Diagnostic, &.{.{
+            .file = caller,
+            .range = .{ .start = 0, .end = 5 },
+            .severity = .err,
+            .source = .name_res,
+            .message = "宏体报告的问题",
+        }}),
+    };
+    const expansions = try a.alloc(?*const ExpansionRecord, 1);
+    expansions[0] = record;
+    fs.expansions = expansions;
+
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    var found = false;
+    for (diags) |d| {
+        if (std.mem.eql(u8, d.message, "宏体报告的问题")) found = true;
+    }
+    try std.testing.expect(found);
+
+    // 合成源不提供符号定位。
+    const synthetic = try db.source.addExpansion("public class Extra {}\n", .{
+        .file = caller,
+        .call_range = .{ .start = 0, .end = 1 },
+        .macro_name = "exp.M",
+        .expansion_id = 0,
+    }, .{});
+    _ = try db.createFileState(synthetic);
+    try std.testing.expect(try db.symbolAt(synthetic, 0) == null);
+}
+
+test "合成源诊断映射回调用点区间并保留 related" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile(
+        "/expansion/syn.cj",
+        "package exp\n\npublic class Kept {}\n",
+        .{},
+    );
+    const product_src = "public class Broken { let }";
+    const synthetic = try db.source.addExpansion(product_src, .{
+        .file = caller,
+        .call_range = .{ .start = 10, .end = 20 },
+        .macro_name = "exp.M",
+        .expansion_id = 0,
+    }, .{});
+    _ = try db.createFileState(synthetic);
+
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    fs.expanded_version = (db.source.get(caller) orelse return error.InvalidFileId).version;
+    const a = fs.expansion_arena.allocator();
+    const lowered_syn = try db.lower(synthetic);
+    const product_items = try a.alloc(common.ItemId, lowered_syn.hir_file.items.len);
+    for (product_items, 0..) |*slot, index| slot.* = common.ItemId.fromIndex(@intCast(index));
+    const substitutions = try a.dupe(expansion_mod.Substitution, &.{.{
+        .call_range = .{ .start = 10, .end = 20 },
+        .product_range = .{ .start = 0, .end = @intCast(product_src.len) },
+        .status = .expanded,
+    }});
+    const record = try a.create(ExpansionRecord);
+    record.* = .{
+        .caller = caller,
+        .caller_item = common.ItemId.fromIndex(0),
+        .product_file = synthetic,
+        .substitutions = substitutions,
+        .product_items = product_items,
+        .diagnostics = &.{},
+    };
+    try db.expansion_index.put(gpa, synthetic, record);
+    const slots = try a.alloc(?*const ExpansionRecord, 1);
+    slots[0] = record;
+    fs.expansions = slots;
+
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    var found = false;
+    for (diags) |diag| {
+        if (std.mem.indexOf(u8, diag.message, "宏 exp.M 的产物") == null) continue;
+        try std.testing.expect(common.FileId.eql(diag.file, caller));
+        try std.testing.expectEqual(@as(u32, 10), diag.range.start);
+        try std.testing.expectEqual(@as(u32, 20), diag.range.end);
+        try std.testing.expectEqual(@as(usize, 1), diag.related.len);
+        const related_file = diag.related[0].file orelse return error.MissingRelatedFile;
+        try std.testing.expect(common.FileId.eql(related_file, synthetic));
+        found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "连续两次 allDiagnostics 不向展开内存池追加且消息一致" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile(
+        "/expansion/stable.cj",
+        "package exp\n\npublic class Kept {}\n",
+        .{},
+    );
+    const product_src = "public class Broken { let }";
+    const synthetic = try db.source.addExpansion(product_src, .{
+        .file = caller,
+        .call_range = .{ .start = 10, .end = 20 },
+        .macro_name = "exp.M",
+        .expansion_id = 0,
+    }, .{});
+    _ = try db.createFileState(synthetic);
+
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    fs.expanded_version = (db.source.get(caller) orelse return error.InvalidFileId).version;
+    const a = fs.expansion_arena.allocator();
+    const lowered_syn = try db.lower(synthetic);
+    const product_items = try a.alloc(common.ItemId, lowered_syn.hir_file.items.len);
+    for (product_items, 0..) |*slot, index| slot.* = common.ItemId.fromIndex(@intCast(index));
+    const substitutions = try a.dupe(expansion_mod.Substitution, &.{.{
+        .call_range = .{ .start = 10, .end = 20 },
+        .product_range = .{ .start = 0, .end = @intCast(product_src.len) },
+        .status = .expanded,
+    }});
+    const record = try a.create(ExpansionRecord);
+    record.* = .{
+        .caller = caller,
+        .caller_item = common.ItemId.fromIndex(0),
+        .product_file = synthetic,
+        .substitutions = substitutions,
+        .product_items = product_items,
+        .diagnostics = &.{},
+    };
+    try db.expansion_index.put(gpa, synthetic, record);
+    const slots = try a.alloc(?*const ExpansionRecord, 1);
+    slots[0] = record;
+    fs.expansions = slots;
+
+    // 第一次查询：合成源诊断要真的出现，否则本测试覆盖不到重映射路径。
+    const first = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(first);
+    var first_messages: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (first_messages.items) |message| gpa.free(message);
+        first_messages.deinit(gpa);
+    }
+    var remapped = false;
+    for (first) |diag| {
+        try first_messages.append(gpa, try gpa.dupe(u8, diag.message));
+        if (std.mem.indexOf(u8, diag.message, "宏 exp.M 的产物") != null) remapped = true;
+    }
+    try std.testing.expect(remapped);
+    const capacity_after_first = fs.expansion_arena.queryCapacity();
+
+    // 第二次查询：诊断文本已迁到 `diag_arena`，展开内存池不得再增长。
+    const second = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(second);
+    try std.testing.expectEqual(capacity_after_first, fs.expansion_arena.queryCapacity());
+    try std.testing.expectEqual(first_messages.items.len, second.len);
+    for (second, first_messages.items) |diag, message| {
+        try std.testing.expectEqualStrings(message, diag.message);
+    }
+}
+
+test "包路径拼成宏包全名" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const org = try db.strings.intern("myorg");
+    const first = try db.strings.intern("a");
+    const second = try db.strings.intern("b");
+    const pkg = try db.pkg_interner.internPackage(org, &.{ first, second });
+
+    const name = try db.packageFullName(gpa, pkg);
+    defer gpa.free(name);
+    try std.testing.expectEqualStrings("myorg::a.b", name);
+}
+
+test "无 org 的包路径只有点号分隔段" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const first = try db.strings.intern("std");
+    const second = try db.strings.intern("core");
+    const pkg = try db.pkg_interner.internPackage(null, &.{ first, second });
+
+    const name = try db.packageFullName(gpa, pkg);
+    defer gpa.free(name);
+    try std.testing.expectEqualStrings("std.core", name);
+}
+
+/// 调用点文件的合成源（预期至多一个）。
+fn syntheticOf(db: *Database, caller: common.FileId) ?common.FileId {
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        const origin = db.source.expansionOrigin(entry.id) orelse continue;
+        if (common.FileId.eql(origin.file, caller)) return entry.id;
+    }
+    return null;
+}
+
+/// 指定调用点文件名下的合成源个数。
+fn syntheticCount(db: *Database, caller: common.FileId) usize {
+    var count: usize = 0;
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        const origin = db.source.expansionOrigin(entry.id) orelse continue;
+        if (common.FileId.eql(origin.file, caller)) count += 1;
+    }
+    return count;
+}
+
+/// 测试用宏包源码：声明 `Derive` 与 `Other` 两个单形参宏。
+const test_macro_pkg_src =
+    "macro package demo.macros\n\n" ++
+    "public macro Derive(input: Tokens): Tokens {\n    input\n}\n\n" ++
+    "public macro Other(input: Tokens): Tokens {\n    input\n}\n";
+
+test "增量：非宏项的函数体编辑不重建合成源，宏输入变化重建，删除调用后移除" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .echo_name = true };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/macros/m.cj",
+        "macro package demo.macros\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n\npublic macro Other(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    const caller_src =
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Kept {}\n\npublic func plain(): Int64 { 1 }\n";
+    const caller = try db.addWorkspaceFile("/app/j4.cj", caller_src, .{});
+
+    try db.ensureExpansions(caller);
+    const first = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+
+    // 1. 只改非宏项的函体：合成文本不变，复用同一 FileId。
+    const body_at = std.mem.indexOf(u8, try db.fileContent(caller), "{ 1 }").? + 2;
+    try db.updateFile(caller, &.{.{
+        .range = .{ .start = @intCast(body_at), .end = @intCast(body_at + 1) },
+        .new_text = "2",
+    }});
+    {
+        const diags = try db.allDiagnostics(gpa, caller);
+        gpa.free(diags);
+    }
+    const reused = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+    try std.testing.expect(common.FileId.eql(first, reused));
+
+    // 2. 改宏调用（换成另一个宏）：产物文本变化 → 重建合成源，旧源移除。
+    const call_at = std.mem.indexOf(u8, try db.fileContent(caller), "@Derive").?;
+    try db.updateFile(caller, &.{.{
+        .range = .{ .start = @intCast(call_at), .end = @intCast(call_at + "@Derive".len) },
+        .new_text = "@Other",
+    }});
+    {
+        const diags = try db.allDiagnostics(gpa, caller);
+        gpa.free(diags);
+    }
+    const rebuilt = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+    try std.testing.expect(!common.FileId.eql(first, rebuilt));
+    try std.testing.expect(db.source.get(first) == null);
+
+    // 3. 删除宏调用：没有根调用 → 合成源消失。
+    const call_at_2 = std.mem.indexOf(u8, try db.fileContent(caller), "@Other\n").?;
+    try db.updateFile(caller, &.{.{
+        .range = .{ .start = @intCast(call_at_2), .end = @intCast(call_at_2 + "@Other".len + 1) },
+        .new_text = "",
+    }});
+    {
+        const diags = try db.allDiagnostics(gpa, caller);
+        gpa.free(diags);
+    }
+    try std.testing.expect(syntheticOf(&db, caller) == null);
+}
+
+test "同包两个文件各自展开，只查包状态时两个产物都在" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .echo_name = true };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const qa = try db.addWorkspaceFile(
+        "/app/qa.cj",
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class A {}\n",
+        .{},
+    );
+    _ = try db.addWorkspaceFile("/app/qb.cj", "package app\n\nimport demo.macros.*\n\n@Other\npublic class B {}\n", .{});
+
+    // 只查询包状态：写路径已为两个文件各自完成展开，包级失效不得删掉同包其它文件的产物。
+    const ps = try db.packageState(try db.packageOfFile(qa));
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("DeriveGen")).len);
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("OtherGen")).len);
+
+    // 两个调用点各自保有一个合成源，没有哪个被包级失效连带删掉。
+    var synthetics: usize = 0;
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        if (db.source.expansionOrigin(entry.id) != null) synthetics += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), synthetics);
+
+    // 包级失效不重跑展开：每个文件只提交过一次 provider，产物靠 `expanded_version` 保留。
+    try std.testing.expectEqual(@as(usize, 2), stub.calls);
+}
+
+test "读路径不推进展开：resolve/typeCheckItem/allDiagnostics 不改变产物" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .echo_name = true };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile(
+        "/app/stable.cj",
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class A {}\n\npublic func plain(): Int64 { 1 }\n",
+        .{},
+    );
+
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    const version = fs.expanded_version orelse return error.MissingExpansion;
+    try std.testing.expectEqual(@as(usize, 1), syntheticCount(&db, caller));
+    const calls_before = stub.calls;
+
+    for (0..3) |_| {
+        _ = try db.resolve(caller);
+        _ = try db.typeCheckItem(.{ .file = caller, .item = common.ItemId.fromIndex(0) });
+        const diags = try db.allDiagnostics(gpa, caller);
+        gpa.free(diags);
+    }
+
+    try std.testing.expectEqual(version, db.file_states.get(caller).?.expanded_version.?);
+    try std.testing.expectEqual(@as(usize, 1), syntheticCount(&db, caller));
+    try std.testing.expectEqual(calls_before, stub.calls);
+}
+
+test "产物残留宏调用报错且不再递归展开" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .product_override = "public class Base {\n    public func productOnly(): Int64 { 1 }\n}\n@Inner(x)" };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile(
+        "/app/residual.cj",
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {}\n",
+        .{},
+    );
+
+    // 产物里的宏调用只报错、不再生成第二层合成源。
+    try std.testing.expectEqual(@as(usize, 1), stub.calls);
+    try std.testing.expectEqual(@as(usize, 1), syntheticCount(&db, caller));
+    const synthetic = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+    const product = try db.fileContent(synthetic);
+    try std.testing.expect(std.mem.indexOf(u8, product, "@Inner(x)") != null);
+    const caller_len: u32 = @intCast((try db.fileContent(caller)).len);
+
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    var found = false;
+    for (fs.expansions) |slot| {
+        const record = slot orelse continue;
+        for (record.diagnostics) |d| {
+            if (!std.mem.eql(u8, d.message, "宏展开产物中不允许出现宏调用")) continue;
+            try std.testing.expectEqual(common.Severity.err, d.severity);
+            try std.testing.expect(common.FileId.eql(d.file, caller));
+            try std.testing.expect(d.range.end <= caller_len and d.range.start <= d.range.end);
+            found = true;
+        }
+    }
+    try std.testing.expect(found);
+
+    // 编译器放弃替换：调用点声明保留，产物声明（含 productOnly 成员）不登记。
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    const entries = ps.lookupTop(try db.strings.intern("Base"));
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    const base = try db.getDef(entries[0].def);
+    const base_origin = base.origin orelse return error.MissingOrigin;
+    try std.testing.expect(base_origin == .top_item);
+    try std.testing.expect(common.FileId.eql(base_origin.top_item.file, caller));
+    for (base.members) |member| {
+        const member_entry = ps.getDef(member.idx) orelse continue;
+        try std.testing.expect(!std.mem.eql(u8, db.strings.get(member_entry.name), "productOnly"));
+    }
+}
+
+test "同一项内部分根失败时成功产物仍然登记且输入成员保留" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .fail_names = &.{"B"} };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/macros/m.cj",
+        "macro package demo.macros\n\npublic macro A(input: Tokens): Tokens {\n    input\n}\n\npublic macro B(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    const caller = try db.addWorkspaceFile(
+        "/app/partial.cj",
+        "package app\n\nimport demo.macros.*\n\nclass C {\n    @A func a(): Unit {}\n    @B func b(): Unit {}\n}\n",
+        .{},
+    );
+
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    const entries = ps.lookupTop(try db.strings.intern("C"));
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    const class_c = try db.getDef(entries[0].def);
+
+    var has_stubbed = false;
+    var has_b = false;
+    for (class_c.members) |member| {
+        const entry = ps.getDef(member.idx) orelse continue;
+        const name = db.strings.get(entry.name);
+        if (std.mem.eql(u8, name, "stubbed")) has_stubbed = true;
+        if (std.mem.eql(u8, name, "b")) has_b = true;
+    }
+    try std.testing.expect(has_stubbed);
+    try std.testing.expect(has_b);
+
+    // 失败的兄弟根不是「产物残留宏调用」，只应有它自己的展开失败诊断。
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    var residual = false;
+    var failure = false;
+    for (diags) |d| {
+        if (std.mem.eql(u8, d.message, "宏展开产物中不允许出现宏调用")) residual = true;
+        if (std.mem.indexOf(u8, d.message, "宏展开失败") != null) failure = true;
+    }
+    try std.testing.expect(!residual);
+    try std.testing.expect(failure);
+}
+
+test "对合成源调用 removeFile 后展开索引清理且调用点展开重建" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile(
+        "/app/remove_syn.cj",
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {}\n",
+        .{},
+    );
+    const synthetic = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+    try std.testing.expect(db.expansion_index.get(synthetic) != null);
+
+    try db.removeFile(synthetic);
+    try std.testing.expect(db.expansion_index.get(synthetic) == null);
+    try std.testing.expect(db.file_states.get(synthetic) == null);
+    try std.testing.expect(db.source.get(synthetic) == null);
+
+    // 合成源与展开记录是同一不变量：删除后由写路径立即重建调用点的展开，
+    // `expanded_version` 不留在作废状态，读路径不会报 `ExpansionNotPrepared`。
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    try std.testing.expect(fs.expanded_version != null);
+    try std.testing.expectEqual(@as(usize, 1), syntheticCount(&db, caller));
+
+    const diags = try db.allDiagnostics(gpa, caller);
+    gpa.free(diags);
+    var index_it = db.expansion_index.keyIterator();
+    while (index_it.next()) |sid| try std.testing.expect(!common.FileId.eql(sid.*, synthetic));
+}
+
+test "调用点是 .cj.d 头文件时产物声明标记为头文件声明" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addExternalFile(
+        "/app/base.cj.d",
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {}\n",
+        .{ .typ = .Header },
+    );
+
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    const stubbed = ps.lookupTop(try db.strings.intern("stubbed"));
+    try std.testing.expectEqual(@as(usize, 1), stubbed.len);
+    try std.testing.expect((try db.getDef(stubbed[0].def)).is_header_decl);
+
+    // 合成源自身也复制了调用点的文件附加信息。
+    const synthetic = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+    const synthetic_file = db.source.get(synthetic) orelse return error.InvalidFileId;
+    try std.testing.expectEqual(common.FileType.Header, synthetic_file.extra.typ);
+}
+
+test "gcTypes 重建基础类型后写路径重建展开" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .echo_name = true };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller = try db.addWorkspaceFile(
+        "/app/gc.cj",
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class A {}\n",
+        .{},
+    );
+    const first = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+
+    try db.gcTypes();
+
+    // 旧合成源已随之销毁，写路径已用新产物重建：
+    // `expanded_version` 重新就绪，新合成源存在，包状态可正常构建。
+    try std.testing.expect(db.source.get(first) == null);
+    try std.testing.expect(db.file_states.get(caller).?.expanded_version != null);
+    try std.testing.expectEqual(@as(usize, 1), syntheticCount(&db, caller));
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("DeriveGen")).len);
 }

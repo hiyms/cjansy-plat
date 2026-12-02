@@ -14,7 +14,9 @@
   - `FileState.zig`：`PlatformError`、`FileDeclFingerprint`、文档注释提取与 `FileQueryState` 三级内存池
   - `PackageState.zig`：`PackageState`、`DefOrigin`、`DefEntry`、`NominalHeader`、`TypeAliasHeader`、`CallableHeaderSig`
   - `PreloadIndex.zig`：`PackageIndexProvider` 预编译索引接入协议与内置 `std.core` 引导
-  - `Database.zig`：`Database` 增量编排、两级失效、三色推导缓存与聚合查询入口
+  - `Database.zig`：`Database` 增量编排、两级失效、三色推导缓存与聚合查询入口；展开编排的
+    `ensureExpansions`/`destroyExpansions`/`mapToOrigin` 只转发到 `ExpansionStore.zig`
+  - `ExpansionStore.zig`：宏展开编排（根调用解析与提交、合成源登记与销毁、`mapToOrigin` 位置回溯）
 - `analysis/src/resolve/`
   - `access.zig`：包/成员/扩展访问权限检查与公开签名低可见性暴露检查
   - `scope.zig`：九级词法作用域树、`VisibleExtendIndex` 与 `FileResolveData`
@@ -32,6 +34,7 @@
   - `builtin_expr.zig`：数组字面量、`??`、`Range`、`for-in`、字符串插值、`try`、`spawn`、`synchronized`
   - `overload.zig`：分级重载决议与无限定枚举构造器过滤
   - `checker.zig`：`ItemChecker` 与 `typeCheckItem` 项级双向检查与晚绑定
+- `analysis/src/tools/project_check.zig`：包级检查命令行（解析、消解、类型检查、宏展开与诊断汇总）
 - `analysis/src/view/`
   - `SyntaxNode.zig`：只读语法树节点视图
   - `SymbolView.zig`：`SymbolView`、`TypeView`（含文档注释）、`ParamView`、`FnSigView`

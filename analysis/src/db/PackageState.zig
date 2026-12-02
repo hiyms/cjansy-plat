@@ -120,6 +120,9 @@ pub const DefEntry = struct {
     members: []const DefId = &.{},
     /// 是否由 `FileType.Header` 或预编译索引提供（允许无函数体声明）。
     is_header_decl: bool = false,
+    /// 宏定义的形参个数；其他符号为 `0`。同名宏重载按它区分：带属性时取 2 个形参的版本，
+    /// 否则取 1 个形参的版本（`cangjie_compiler` 的 `MACRO_ATTR_ARGS` / `MACRO_COMMON_ARGS`）。
+    macro_params: u8 = 0,
 };
 
 /// 泛型 `where` 约束上界签名（不含绝对字节区间，定位源码位置时通过 `DefOrigin` 从当前版本 `LoweredFile` 按约束下标读取）。

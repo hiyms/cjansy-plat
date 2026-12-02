@@ -10,6 +10,9 @@
         .frontend = .{
             .path = "../frontend",
         },
+        .macro_rt = .{
+            .path = "../macro-rt",
+        },
     },
     .paths = .{
         "build.zig",

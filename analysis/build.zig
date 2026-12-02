@@ -43,4 +43,49 @@ pub fn build(b: *std.Build) void {
     });
     const check_step = b.step("check", "Compile-check analysis module (supports wasm32-freestanding)");
     check_step.dependOn(&check_obj.step);
+
+    // 原生适配层：`wasm32-freestanding` 不引入，宏调用在那里保持未展开。
+    if (target.result.os.tag != .freestanding) {
+        const macro_rt_dep = b.dependency("macro_rt", .{
+            .target = target,
+            .optimize = optimize,
+        });
+        const macro_mod = b.addModule("analysis_macro", .{
+            .root_source_file = b.path("src/macro/native.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "analysis", .module = mod },
+                .{ .name = "common", .module = common_dep.module("common") },
+                .{ .name = "frontend", .module = frontend_dep.module("frontend") },
+                .{ .name = "macro-rt", .module = macro_rt_dep.module("macro-rt") },
+            },
+        });
+
+        const macro_tests = b.addTest(.{ .root_module = macro_mod });
+        const run_macro_tests = b.addRunArtifact(macro_tests);
+        test_step.dependOn(&run_macro_tests.step);
+
+        const macro_check = b.addObject(.{
+            .name = "analysis_macro_check",
+            .root_module = macro_mod,
+        });
+        check_step.dependOn(&macro_check.step);
+
+        // 包级检查工具：按目录登记源码，跑完整流水线并打印诊断。
+        const tool_mod = b.createModule(.{
+            .root_source_file = b.path("src/tools/project_check.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "analysis", .module = mod },
+                .{ .name = "analysis_macro", .module = macro_mod },
+                .{ .name = "common", .module = common_dep.module("common") },
+                .{ .name = "frontend", .module = frontend_dep.module("frontend") },
+            },
+        });
+        const tool = b.addExecutable(.{ .name = "project_check", .root_module = tool_mod });
+        tool.root_module.link_libc = true;
+        b.installArtifact(tool);
+    }
 }

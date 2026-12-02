@@ -33,6 +33,12 @@ pub const Context = struct {
     arena: std.mem.Allocator,
     /// 诊断收集器；为 `null` 时静默求值（用于包级与类型检查阶段的重复求值）。
     diags: ?*std.ArrayListUnmanaged(common.Diagnostic) = null,
+    /// 为 `true` 时表示当前位于宏调用输入子树：`@When` 不求值也不诊断。
+    ///
+    /// 编译器条件编译阶段对 `MACRO_EXPAND_DECL/EXPR/PARAM` 一律 `SKIP_CHILDREN`
+    /// （`src/ConditionalCompilation/ConditionalCompilation.cpp:626-630`），输入里的 `@When`
+    /// 不参与条件过滤；登记与解析路径进入 `me.wrapped` 子树时置位。
+    skip_when: bool = false,
 };
 
 /// `@When` 条件表达式的求值结果。
@@ -76,14 +82,28 @@ inline fn stringLiteralText(lit: common.StringLit) []const u8 {
 
 /// 返回该文件显式配置的逐文件取值；未配置时返回 `null`。
 ///
+/// 合成源没有路径，按 `expansionOrigin` 改取调用点文件的路径。
+///
 /// 指针内存约定：返回指针借用自 `Database.config.when.files`，调用者不得释放。
 fn fileValues(ctx: Context) ?*const Values {
     const source_file = ctx.db.source.get(ctx.file) orelse return null;
-    const path = source_file.path orelse return null;
+    const path = source_file.path orelse blk: {
+        const origin = ctx.db.source.expansionOrigin(ctx.file) orelse return null;
+        const caller = ctx.db.source.get(origin.file) orelse return null;
+        break :blk caller.path orelse return null;
+    };
     for (ctx.db.config.when.files) |*entry| {
         if (std.mem.eql(u8, entry.path, path)) return &entry.values;
     }
     return null;
+}
+
+/// 判定当前求值文件是否为宏展开产物。
+///
+/// 产物属于宏展开之后的代码，其中的 `@When` 对应编译器的
+/// `conditional_compilation_unexpected_after_macro`。
+inline fn inExpansion(ctx: Context) bool {
+    return ctx.db.source.expansionOrigin(ctx.file) != null;
 }
 
 /// 返回全局默认取值。
@@ -259,8 +279,23 @@ fn validateCustomKeys(ctx: Context, custom: []const CustomKey) PlatformError!voi
 
 /// 判定全部注解是否活跃：多个 `@When` 之间按逻辑与组合，重复出现时发射 error 诊断。
 ///
+/// 宏展开产物里的 `@When` 已在宏展开之后：编译器只报
+/// `conditional_compilation_unexpected_after_macro`，且不删除声明
+/// （`src/Macro/MacroExpansion.cpp:116-128`）。这里同样只对每个 `@When` 发一条 warning，
+/// 然后按活跃返回，既不参与条件过滤也不报重复注解。
+///
 /// 指针内存约定：`ctx` 与 `annotations` 仅作只读借用，不转移所有权。
 pub fn isAnnotationsActive(ctx: Context, annotations: []const common.Annotation) PlatformError!bool {
+    // 宏调用输入子树的 `@When` 与编译器一样不求值，也不产生诊断。
+    if (ctx.skip_when) return true;
+    if (inExpansion(ctx)) {
+        for (annotations) |annotation| {
+            if (!isWhenAnnotation(annotation)) continue;
+            try emit(ctx, annotation.range, .warning, "宏展开产物中的 @When 不会被求值", .{});
+        }
+        return true;
+    }
+
     var active = true;
     var when_count: usize = 0;
     for (annotations) |annotation| {
@@ -290,364 +325,19 @@ fn isWhenAnnotationActive(ctx: Context, annotation: common.Annotation) PlatformE
     };
 }
 
-/// 判定声明项是否对当前目标平台活跃；外层宏展开项与其包裹声明均需活跃。
+/// 判定声明项是否对当前目标平台活跃。
 ///
-/// 宏调用输入中的 `@When` 在编译器里属于宏展开后的代码，会报告
-/// `conditional_compilation_unexpected_after_macro`；此处同样发射 error 并过滤整棵子树。
+/// 宏调用项只求值宏调用自身的注解（`me.annotations`），不进入 `me.wrapped` 的子树：
+/// 编译器条件编译阶段对 `MACRO_EXPAND_DECL/EXPR/PARAM` 一律 `SKIP_CHILDREN`
+/// （`src/ConditionalCompilation/ConditionalCompilation.cpp:626-630`），输入里的 `@When`
+/// 不求值、不产生诊断，也不删除被包裹的声明。
 ///
 /// 指针内存约定：`ctx` 与 `item` 仅作只读借用，不转移所有权。
 pub fn isItemActive(ctx: Context, item: *const common.HirItem) PlatformError!bool {
     switch (item.*) {
-        .macro_expand => |me| {
-            if (!try isAnnotationsActive(ctx, me.annotations)) return false;
-            const wrapped = me.wrapped orelse return true;
-            if (try emitWhenInsideMacro(ctx, wrapped)) return false;
-            return isItemActive(ctx, wrapped);
-        },
+        .macro_expand => |me| return isAnnotationsActive(ctx, me.annotations),
         inline else => |payload| return isAnnotationsActive(ctx, payload.annotations),
     }
-}
-
-/// 取声明项上的注解切片。
-fn itemAnnotations(item: *const common.HirItem) []const common.Annotation {
-    return switch (item.*) {
-        inline else => |payload| payload.annotations,
-    };
-}
-
-/// 为注解切片中的每个 `@When` 发射「宏展开内不支持」诊断；返回是否发现 `@When`。
-fn emitWhenInAnnotations(ctx: Context, annotations: []const common.Annotation) PlatformError!bool {
-    var found = false;
-    for (annotations) |annotation| {
-        if (!isWhenAnnotation(annotation)) continue;
-        try emit(ctx, annotation.range, .err, "宏展开内不支持 @When 条件编译指令", .{});
-        found = true;
-    }
-    return found;
-}
-
-/// 扫描宏调用输入包裹的声明子树，为其中每个 `@When` 注解发射 error 诊断；返回是否发现 `@When`。
-fn emitWhenInsideMacro(ctx: Context, item: *const common.HirItem) PlatformError!bool {
-    var found = try emitWhenInAnnotations(ctx, itemAnnotations(item));
-    switch (item.*) {
-        .macro_expand => |me| {
-            if (me.wrapped) |wrapped| {
-                if (try emitWhenInsideMacro(ctx, wrapped)) found = true;
-            }
-        },
-        .class => |c| {
-            if (try emitWhenInMembers(ctx, c.members)) found = true;
-        },
-        .struct_ => |s| {
-            if (try emitWhenInMembers(ctx, s.members)) found = true;
-        },
-        .interface => |i| {
-            if (try emitWhenInMembers(ctx, i.members)) found = true;
-        },
-        .extend_ => |ex| {
-            if (try emitWhenInMembers(ctx, ex.members)) found = true;
-        },
-        .enum_ => |e| {
-            if (try emitWhenInVariants(ctx, e.variants)) found = true;
-            if (try emitWhenInMembers(ctx, e.members)) found = true;
-        },
-        .foreign => |fg| {
-            if (try emitWhenInMembers(ctx, fg.members)) found = true;
-        },
-        .prop => |p| {
-            for (p.accessors) |acc| {
-                if (try emitWhenInParams(ctx, acc.params)) found = true;
-                if (try emitWhenInBlock(ctx, acc.body)) found = true;
-            }
-        },
-        .func => |f| {
-            if (try emitWhenInParams(ctx, f.params)) found = true;
-            if (f.body) |body| if (try emitWhenInBlock(ctx, body)) {
-                found = true;
-            };
-        },
-        .main => |m| {
-            if (try emitWhenInParams(ctx, m.params)) found = true;
-            if (try emitWhenInBlock(ctx, m.body)) found = true;
-        },
-        .init => |in| {
-            if (try emitWhenInParams(ctx, in.params)) found = true;
-            if (try emitWhenInBlock(ctx, in.body)) found = true;
-        },
-        .finalizer => |fin| {
-            if (try emitWhenInParams(ctx, fin.params)) found = true;
-            if (try emitWhenInBlock(ctx, fin.body)) found = true;
-        },
-        .primary_ctor => |pc| {
-            if (try emitWhenInParams(ctx, pc.params)) found = true;
-            if (try emitWhenInBlock(ctx, pc.body)) found = true;
-        },
-        .macro_ => |mc| {
-            if (try emitWhenInParams(ctx, mc.params)) found = true;
-            if (try emitWhenInExpr(ctx, mc.body)) found = true;
-        },
-        else => {},
-    }
-    return found;
-}
-
-/// 扫描声明项成员列表中的 `@When` 注解；返回是否发现 `@When`。
-fn emitWhenInMembers(ctx: Context, members: []const common.HirItem) PlatformError!bool {
-    var found = false;
-    for (members) |*mem| {
-        if (try emitWhenInsideMacro(ctx, mem)) found = true;
-    }
-    return found;
-}
-
-/// 扫描枚举构造器位置列表中的 `@When` 注解；返回是否发现 `@When`。
-fn emitWhenInVariants(ctx: Context, variants: []const common.EnumVariant) PlatformError!bool {
-    var found = false;
-    for (variants) |*variant| {
-        if (try emitWhenInVariant(ctx, variant)) found = true;
-    }
-    return found;
-}
-
-/// 扫描单个枚举构造器位置元素中的 `@When` 注解；返回是否发现 `@When`。
-fn emitWhenInVariant(ctx: Context, variant: *const common.EnumVariant) PlatformError!bool {
-    var found = false;
-    switch (variant.*) {
-        .constructor => |ctor| {
-            if (try emitWhenInAnnotations(ctx, ctor.annotations)) found = true;
-        },
-        .macro_call => |vm| {
-            if (try emitWhenInAnnotations(ctx, vm.annotations)) found = true;
-            if (vm.constructor) |inner| {
-                if (try emitWhenInVariant(ctx, inner)) found = true;
-            }
-        },
-    }
-    return found;
-}
-
-/// 扫描形参列表中的 `@When` 注解；返回是否发现 `@When`。
-fn emitWhenInParams(ctx: Context, params: []const common.Param) PlatformError!bool {
-    var found = false;
-    for (params) |*param| {
-        switch (param.*) {
-            .param => |hp| {
-                if (try emitWhenInAnnotations(ctx, hp.annotations)) found = true;
-            },
-            .macro_call => |pm| {
-                if (try emitWhenInAnnotations(ctx, pm.annotations)) found = true;
-                if (pm.param) |inner| {
-                    if (try emitWhenInParams(ctx, &.{inner.*})) found = true;
-                }
-            },
-        }
-    }
-    return found;
-}
-
-/// 扫描语句块中的 `@When` 注解；返回是否发现 `@When`。
-fn emitWhenInBlock(ctx: Context, blk: *const common.BlockExpr) PlatformError!bool {
-    var found = false;
-    for (blk.stmts) |*stmt| {
-        switch (stmt.*) {
-            .binding => |b| {
-                if (try emitWhenInAnnotations(ctx, b.annotations)) found = true;
-            },
-            .item => |*local_item| {
-                if (try emitWhenInsideMacro(ctx, local_item)) found = true;
-            },
-            .expr => {},
-        }
-    }
-    if (blk.tail) |tail| {
-        if (try emitWhenInExpr(ctx, tail)) found = true;
-    }
-    return found;
-}
-
-/// 扫描表达式内部可能携带 `@When` 的语句块与 Lambda 形参；返回是否发现 `@When`。
-fn emitWhenInExpr(ctx: Context, expr: *const common.HirExpr) PlatformError!bool {
-    var found = false;
-    switch (expr.*) {
-        .block => |*blk| {
-            if (try emitWhenInBlock(ctx, blk)) found = true;
-        },
-        .if_expr => |ie| {
-            if (try emitWhenInBlock(ctx, ie.then_branch)) found = true;
-            if (ie.else_branch) |eb| {
-                if (try emitWhenInExpr(ctx, eb)) found = true;
-            }
-        },
-        .match_expr => |me| {
-            for (me.cases) |mc| {
-                switch (mc) {
-                    .pattern => |pc| {
-                        if (try emitWhenInBlock(ctx, pc.body)) found = true;
-                    },
-                    .expr => |ec| {
-                        if (try emitWhenInBlock(ctx, ec.body)) found = true;
-                    },
-                }
-            }
-        },
-        .while_expr => |we| {
-            if (try emitWhenInBlock(ctx, we.body)) found = true;
-        },
-        .do_while_expr => |dw| {
-            if (try emitWhenInBlock(ctx, dw.body)) found = true;
-        },
-        .for_in_expr => |fi| {
-            if (try emitWhenInBlock(ctx, fi.body)) found = true;
-        },
-        .try_expr => |te| {
-            if (try emitWhenInBlock(ctx, te.body)) found = true;
-            for (te.clauses) |cl| {
-                switch (cl) {
-                    .catch_ => |cc| {
-                        if (try emitWhenInBlock(ctx, cc.body)) found = true;
-                    },
-                    .handle => |hc| {
-                        if (try emitWhenInBlock(ctx, hc.body)) found = true;
-                    },
-                }
-            }
-            if (te.finally) |fin| {
-                if (try emitWhenInBlock(ctx, fin)) found = true;
-            }
-        },
-        .lambda => |lam| {
-            if (try emitWhenInParams(ctx, lam.params)) found = true;
-            if (try emitWhenInBlock(ctx, lam.body)) found = true;
-        },
-        .synchronized => |sy| {
-            if (try emitWhenInBlock(ctx, sy.body)) found = true;
-        },
-        .unsafe => |us| {
-            if (try emitWhenInBlock(ctx, us.body)) found = true;
-        },
-        .call => |c| {
-            if (try emitWhenInExpr(ctx, c.callee)) found = true;
-            for (c.args) |arg| {
-                if (try emitWhenInExpr(ctx, arg.value)) found = true;
-            }
-            if (c.trailing_lambda) |tl| {
-                if (try emitWhenInExpr(ctx, tl)) found = true;
-            }
-        },
-        .field => |f| {
-            if (try emitWhenInExpr(ctx, f.base)) found = true;
-        },
-        .optional => |o| {
-            if (try emitWhenInExpr(ctx, o.operand)) found = true;
-        },
-        .index => |idx| {
-            if (try emitWhenInExpr(ctx, idx.base)) found = true;
-            for (idx.indices) |*i| {
-                if (try emitWhenInExpr(ctx, i)) found = true;
-            }
-        },
-        .inc_dec => |id_expr| {
-            if (try emitWhenInExpr(ctx, id_expr.operand)) found = true;
-        },
-        .unary => |u| {
-            if (try emitWhenInExpr(ctx, u.operand)) found = true;
-        },
-        .binary => |b| {
-            if (try emitWhenInExpr(ctx, b.lhs)) found = true;
-            if (try emitWhenInExpr(ctx, b.rhs)) found = true;
-        },
-        .assign => |asg| {
-            if (try emitWhenInExpr(ctx, asg.lhs)) found = true;
-            if (try emitWhenInExpr(ctx, asg.rhs)) found = true;
-        },
-        .let_destructor => |ld| {
-            if (try emitWhenInExpr(ctx, ld.value)) found = true;
-        },
-        .range_expr => |r| {
-            if (r.start) |s| if (try emitWhenInExpr(ctx, s)) {
-                found = true;
-            };
-            if (r.end) |e| if (try emitWhenInExpr(ctx, e)) {
-                found = true;
-            };
-            if (r.step) |st| if (try emitWhenInExpr(ctx, st)) {
-                found = true;
-            };
-        },
-        .is_expr => |is_e| {
-            if (try emitWhenInExpr(ctx, is_e.operand)) found = true;
-        },
-        .as_expr => |as_e| {
-            if (try emitWhenInExpr(ctx, as_e.operand)) found = true;
-        },
-        .type_conv => |tc| {
-            if (try emitWhenInExpr(ctx, tc.value)) found = true;
-        },
-        .varray => |va| {
-            for (va.args) |arg| {
-                if (try emitWhenInExpr(ctx, arg.value)) found = true;
-            }
-            if (va.trailing_lambda) |tl| {
-                if (try emitWhenInExpr(ctx, tl)) found = true;
-            }
-        },
-        .tuple_lit => |t| {
-            for (t.elements) |*el| {
-                if (try emitWhenInExpr(ctx, el)) found = true;
-            }
-        },
-        .array_lit => |al| {
-            for (al.elements) |el| {
-                if (try emitWhenInExpr(ctx, el.value)) found = true;
-            }
-        },
-        .str_interp => |si| {
-            for (si.parts) |part| {
-                if (part == .interpolation) {
-                    if (try emitWhenInBlock(ctx, part.interpolation.body)) found = true;
-                }
-            }
-        },
-        .spawn => |sp| {
-            if (sp.context) |context_expr| {
-                if (try emitWhenInExpr(ctx, context_expr)) found = true;
-            }
-            if (try emitWhenInExpr(ctx, sp.task)) found = true;
-        },
-        .throw_expr => |th| {
-            if (try emitWhenInExpr(ctx, th.value)) found = true;
-        },
-        .return_expr => |ret| {
-            if (ret.value) |v| {
-                if (try emitWhenInExpr(ctx, v)) found = true;
-            }
-        },
-        .perform => |pf| {
-            if (try emitWhenInExpr(ctx, pf.value)) found = true;
-        },
-        .resume_expr => |re| {
-            if (re.value) |v| {
-                if (try emitWhenInExpr(ctx, v)) found = true;
-            }
-            if (re.modifier_value) |mv| {
-                if (try emitWhenInExpr(ctx, mv)) found = true;
-            }
-        },
-        .if_available => |ia| {
-            for (ia.args) |arg| {
-                if (try emitWhenInExpr(ctx, arg.value)) found = true;
-            }
-        },
-        .quote => |q| {
-            for (q.parts) |part| {
-                if (part == .interpolation) {
-                    if (try emitWhenInExpr(ctx, part.interpolation)) found = true;
-                }
-            }
-        },
-        else => {},
-    }
-    return found;
 }
 
 /// 判定枚举构造器位置元素是否对当前目标平台活跃；外层变体宏与其包裹构造器均需活跃。

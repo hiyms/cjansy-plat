@@ -2302,7 +2302,7 @@ test "When 条件表达式非法产生诊断且被过滤" {
     try std.testing.expectEqual(@as(usize, 3), condition_errors);
 }
 
-test "When 宏调用输入中的 @When 产生 error 诊断并过滤整棵子树" {
+test "When 宏调用输入中的 @When 不求值且保留声明" {
     const gpa = std.testing.allocator;
     const src =
         \\@Derive[ToString]
@@ -2313,14 +2313,57 @@ test "When 宏调用输入中的 @When 产生 error 诊断并过滤整棵子树"
     defer db.deinit();
     const f = try db.addWorkspaceFile("/when_macro/input.cj", src, .{});
     const ps = try db.packageState(try db.packageOfFile(f));
-    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("MacroWrapped")).len);
+    // 输入里的 `@When` 在编译器条件编译阶段被 `SKIP_CHILDREN` 跳过，既不求值也不删除声明。
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("MacroWrapped")).len);
     const diags = try db.allDiagnostics(gpa, f);
     defer gpa.free(diags);
-    var macro_errors: usize = 0;
+    // 未接入 provider：宏名解析失败一条 error，展开侧一条 info；`@When` 本身不产生任何诊断。
+    try std.testing.expectEqual(@as(usize, 0), countDiagnosticsWithMessage(diags, "宏展开产物中的 @When 不会被求值"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagnosticsWithMessage(diags, "找不到宏定义"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagnosticsWithMessage(diags, "未接入宏展开提供方，宏调用保持未展开"));
+    try std.testing.expectEqual(@as(usize, 2), diags.len);
+}
+
+test "When 宏展开产物中的 @When 只发 warning 且保留声明" {
+    const gpa = std.testing.allocator;
+    var product_provider = FixedProductProvider{
+        .product_text =
+        \\@When[os == "Windows"]
+        \\public class ProductWhen {}
+        ,
+    };
+    var db = try Database.init(gpa, .{ .macro = product_provider.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/when_macro_product/macros.cj",
+        "macro package demo.when\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    const caller = try db.addWorkspaceFile(
+        "/when_macro_product/caller.cj",
+        "package whenprod\n\nimport demo.when.*\n\n@Derive\npublic class Base {}\n",
+        .{},
+    );
+
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    // 产物声明保留：编译器对产物里的 `@When` 只发诊断，不删除声明
+    // （`src/Macro/MacroExpansion.cpp:116-128`）；调用点声明被产物整体替换。
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("ProductWhen")).len);
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("Base")).len);
+
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    var when_warnings: usize = 0;
+    var errors: usize = 0;
     for (diags) |d| {
-        if (d.severity == .err and std.mem.indexOf(u8, d.message, "宏展开") != null) macro_errors += 1;
+        if (d.severity == .err) errors += 1;
+        if (std.mem.indexOf(u8, d.message, "宏展开产物中的 @When 不会被求值") == null) continue;
+        try std.testing.expectEqual(common.Severity.warning, d.severity);
+        when_warnings += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), macro_errors);
+    try std.testing.expectEqual(@as(usize, 1), when_warnings);
+    try std.testing.expectEqual(@as(usize, 0), errors);
 }
 
 test "When 位于宏调用之前的条件正常求值" {
@@ -2337,10 +2380,36 @@ test "When 位于宏调用之前的条件正常求值" {
     try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("MacroKept")).len);
     const diags = try db.allDiagnostics(gpa, f);
     defer gpa.free(diags);
+    // 本测试关注 `@When` 求值；宏相关诊断只按严重级别与条数断言，不按文案过滤。
+    // 未接入 provider：宏名解析失败一条 error，展开侧一条 info。
+    var not_found_errors: usize = 0;
+    var unsupported_infos: usize = 0;
     for (diags) |d| {
-        std.debug.print("宏调用前 @When 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+        if (d.severity == .err and std.mem.eql(u8, d.message, "找不到宏定义")) not_found_errors += 1;
+        if (d.severity == .info and std.mem.eql(u8, d.message, "未接入宏展开提供方，宏调用保持未展开")) unsupported_infos += 1;
     }
-    try std.testing.expectEqual(@as(usize, 0), diags.len);
+    try std.testing.expectEqual(@as(usize, 1), not_found_errors);
+    try std.testing.expectEqual(@as(usize, 1), unsupported_infos);
+    try std.testing.expectEqual(@as(usize, 2), diags.len);
+}
+
+test "When 位于宏调用之前的非活跃条件过滤整个宏调用项" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@When[os == "Windows"]
+        \\@Derive[ToString]
+        \\public class MacroHidden {}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/when_macro/before_hidden.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+    // 宏调用项自身的注解由条件编译求值（编译器对 `MACRO_EXPAND_DECL` 节点本身求值，只对子树
+    // `SKIP_CHILDREN`），非活跃时整个宏调用项被过滤。
+    try std.testing.expectEqual(@as(usize, 0), ps.lookupTop(try db.strings.intern("MacroHidden")).len);
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 0), countDiagnosticsWithMessage(diags, "宏展开产物中的 @When 不会被求值"));
 }
 
 test "When 注解变更触发包结构重建" {
@@ -3328,4 +3397,205 @@ test "泛型惰性构造器尾随闭包返回可选值" {
         std.debug.print("Lazy 构造器意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
     }
     try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "同包定义并调用宏只报一条宏定义与宏调用同包诊断" {
+    const gpa = std.testing.allocator;
+    // 宏包里既声明又调用同一个宏：包声明一致（不报宏声明必须在宏包），只剩同包错误。
+    const src =
+        \\macro package probe
+        \\
+        \\macro SelfMacro(input: Tokens): Tokens {
+        \\    input
+        \\}
+        \\
+        \\@SelfMacro
+        \\public class Base {}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/macro_same_pkg/one.cj", src, .{});
+
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagnosticsWithMessage(diags, "宏定义与宏调用不能位于同一包"));
+    // 整批放弃展开：既不报「未接入提供方」，也不产生合成源。
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+    const fs = db.file_states.get(f) orelse return error.InvalidFileId;
+    var synthetics: usize = 0;
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        if (db.source.expansionOrigin(entry.id) != null) synthetics += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), synthetics);
+    for (fs.expansions) |slot| {
+        const record = slot orelse continue;
+        try std.testing.expect(common.FileId.eql(record.product_file, common.FileId.invalid));
+        try std.testing.expectEqual(@as(usize, 0), record.diagnostics.len);
+    }
+    // 解析结果表已落盘：调用点判为同包，不再落到「找不到宏定义」。
+    try std.testing.expectEqual(@as(usize, 1), fs.macro_calls.len);
+    try std.testing.expect(fs.macro_calls[0].result == .same_package);
+}
+
+test "先加调用方后加宏定义文件时刷新同包展开并报同包诊断" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile(
+        "/macro_late_call/a.cj",
+        "package late\n\n@Lazy\npublic class Base {}\n",
+        .{},
+    );
+    {
+        // 宏声明尚未加入：本包没有宏名，调用落到「找不到宏定义」。
+        const diags = try db.allDiagnostics(gpa, caller);
+        defer gpa.free(diags);
+        try std.testing.expectEqual(@as(usize, 1), countDiagnosticsWithMessage(diags, "找不到宏定义"));
+        try std.testing.expectEqual(@as(usize, 0), countDiagnosticsWithMessage(diags, "宏定义与宏调用不能位于同一包"));
+    }
+
+    const decl_file = try db.addWorkspaceFile(
+        "/macro_late_call/b.cj",
+        "package late\n\nmacro Lazy(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+
+    // 新文件声明了宏：同包其它文件的展开被刷新，旧的「找不到宏定义」与未接入 info 一起消失。
+    {
+        const diags = try db.allDiagnostics(gpa, caller);
+        defer gpa.free(diags);
+        try std.testing.expectEqual(@as(usize, 1), countDiagnosticsWithMessage(diags, "宏定义与宏调用不能位于同一包"));
+        try std.testing.expectEqual(@as(usize, 0), countDiagnosticsWithMessage(diags, "找不到宏定义"));
+        try std.testing.expectEqual(@as(usize, 0), countDiagnosticsWithMessage(diags, "未接入宏展开提供方，宏调用保持未展开"));
+        try std.testing.expectEqual(@as(usize, 1), diags.len);
+    }
+
+    // 移除声明文件：同包其它文件回到普通展开，同包诊断消失。
+    try db.removeFile(decl_file);
+    {
+        const diags = try db.allDiagnostics(gpa, caller);
+        defer gpa.free(diags);
+        try std.testing.expectEqual(@as(usize, 0), countDiagnosticsWithMessage(diags, "宏定义与宏调用不能位于同一包"));
+        try std.testing.expectEqual(@as(usize, 1), countDiagnosticsWithMessage(diags, "找不到宏定义"));
+    }
+}
+
+test "普通包里声明宏报宏声明必须在宏包诊断" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const f = try db.addWorkspaceFile(
+        "/macro_plain_pkg/plain.cj",
+        "package plain\n\nmacro Lonely(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagnosticsWithMessage(diags, "宏声明必须定义在宏包中"));
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+}
+
+test "跨包调用宏不报同包诊断" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/macro_cross_pkg/m.cj",
+        "macro package demo.cross\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    const caller = try db.addWorkspaceFile(
+        "/macro_cross_pkg/a.cj",
+        "package app\n\nimport demo.cross.*\n\n@Derive\npublic class Base {}\n",
+        .{},
+    );
+
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 0), countDiagnosticsWithMessage(diags, "宏定义与宏调用不能位于同一包"));
+}
+
+test "宏包里声明宏无诊断" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const f = try db.addWorkspaceFile(
+        "/macro_pkg_decl/m.cj",
+        "macro package demo.decl\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+
+    // 宏包里的宏声明合法：无「宏声明必须定义在宏包中」，也无同包错误。
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "内置宏不依赖提供方，普通宏调用才报未接入" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\package builtin_mixed
+        \\
+        \\@Derive
+        \\public class Base {}
+        \\
+        \\public func line(): Int64 { @sourceLine() }
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/builtin_mixed/a.cj", src, .{});
+
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    // `@sourceLine()` 直接产出字面量：既无「找不到宏定义」，也无内置宏参数类诊断。
+    try std.testing.expectEqual(@as(usize, 1), countDiagnosticsWithMessage(diags, "找不到宏定义"));
+    try std.testing.expectEqual(@as(usize, 0), countDiagnosticsWithMessage(diags, "内置宏不支持参数"));
+    try std.testing.expectEqual(@as(usize, 0), countDiagnosticsWithMessage(diags, "内置宏不支持属性参数"));
+    // 只有非内置的 `@Derive` 报未接入提供方。
+    try std.testing.expectEqual(@as(usize, 1), countDiagnosticsWithMessage(diags, "未接入宏展开提供方，宏调用保持未展开"));
+}
+
+/// 统计指定文案的诊断条数。
+fn countDiagnosticsWithMessage(diags: []const common.Diagnostic, message: []const u8) usize {
+    var count: usize = 0;
+    for (diags) |d| {
+        if (std.mem.eql(u8, d.message, message)) count += 1;
+    }
+    return count;
+}
+
+/// 测试用宏展开提供方：对任何根调用返回固定产物文本，用于构造带指定声明形状的产物。
+const FixedProductProvider = struct {
+    /// `expand` 返回的产物文本。
+    product_text: []const u8,
+
+    /// 忽略请求直接返回固定产物；空 `calls` 表示根调用按成功处理。
+    ///
+    /// 指针内存约定：返回的 `Product` 内部切片借用自本结构体，构造方保证其寿命覆盖展开调用。
+    fn expand(ptr: *anyopaque, db: *Database, request: macro_provider.Request) macro_provider.Error!macro_provider.Product {
+        _ = db;
+        _ = request;
+        const self: *FixedProductProvider = @ptrCast(@alignCast(ptr));
+        return .{ .product_text = self.product_text };
+    }
+
+    /// 返回指向本结构体的 `Provider` 接口；本结构体必须在 `Database` 存续期间存活。
+    fn provider(self: *FixedProductProvider) macro_provider.Provider {
+        return .{ .ptr = self, .vtable = &.{ .expand = expand } };
+    }
+};
+
+// 宏展开内核：提供方接口、根调用收集、合成文本组装与位置映射（尚未接入 `Database`）。
+pub const macro_provider = @import("macro/Provider.zig");
+pub const macro_expansion = @import("macro/Expansion.zig");
+
+test {
+    _ = macro_provider;
+    _ = macro_expansion;
 }

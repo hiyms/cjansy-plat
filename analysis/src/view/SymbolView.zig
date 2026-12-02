@@ -460,7 +460,11 @@ pub fn resolveDefLocation(db: *Database, def_id: DefId, entry: *const pkg_state_
     if (entry.source_file) |sf| {
         const rd = try db.resolve(sf);
         if (rd.def_source_infos.get(def_id)) |info| {
-            return .{ .file = sf, .range = info.name_range };
+            // 产物声明的区间在合成源坐标系，对外统一映射回调用点区间。
+            if (db.mapToOrigin(info.file, info.name_range)) |mapped| {
+                return .{ .file = mapped.file, .range = mapped.range };
+            }
+            return .{ .file = info.file, .range = info.name_range };
         }
     }
     if (db.config.preload_provider) |prov| {

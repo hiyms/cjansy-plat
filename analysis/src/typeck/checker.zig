@@ -4529,12 +4529,14 @@ fn binaryOpName(op: common.BinaryOp) []const u8 {
 }
 
 /// 按 `(file, item_id)` 查找顶层声明对应的 `DefId`。
+///
+/// 产物项的 `item` 下标可能与调用点项重合，必须同时比较来源文件。
 fn findDefForTopItem(ps: *const PackageState, file: common.FileId, item_id: common.ItemId) ?DefId {
     const file_defs = ps.file_defs.get(file) orelse return null;
     for (file_defs) |def_id| {
         const entry = ps.getDef(def_id.idx) orelse continue;
         if (entry.origin) |orig| {
-            if (orig == .top_item and orig.top_item.item == item_id) return def_id;
+            if (orig == .top_item and common.FileId.eql(orig.top_item.file, file) and orig.top_item.item == item_id) return def_id;
         }
     }
     return null;
@@ -4546,7 +4548,7 @@ fn findDefForMember(ps: *const PackageState, file: common.FileId, item_id: commo
     for (file_defs) |def_id| {
         const entry = ps.getDef(def_id.idx) orelse continue;
         if (entry.origin) |orig| {
-            if (orig == .member and orig.member.item == item_id and orig.member.member_idx == member_idx) return def_id;
+            if (orig == .member and common.FileId.eql(orig.member.file, file) and orig.member.item == item_id and orig.member.member_idx == member_idx) return def_id;
         }
     }
     return null;
