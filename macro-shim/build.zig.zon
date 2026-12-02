@@ -1,0 +1,12 @@
+.{
+    .name = .macro_shim,
+    .version = "0.0.0",
+    .fingerprint = 0x528ba97fe34c3580,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
