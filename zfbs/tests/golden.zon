@@ -1,0 +1,49 @@
+.{
+    .tables = .{
+        .{ .name = "Demo.Node", .fields = .{
+            .{ .name = "name", .type = .string },
+            .{ .name = "kind", .type = .{ .@"enum" = .{ .name = "Demo.Kind" } } },
+            .{ .name = "flags", .type = .{ .bit_flags = .{ .name = "Demo.Flags" } } },
+            .{ .name = "pos", .type = .{ .@"struct" = .{ .name = "Demo.Position" } } },
+            .{ .name = "child", .type = .{ .@"union" = .{ .name = "Demo.AnyNode" } } },
+            .{ .name = "leaves", .type = .{ .vector = .{
+                .element_size = 4,
+                .element = .{ .table = .{ .name = "Demo.Leaf" } },
+                .minalign = 4,
+            } } },
+            .{ .name = "labels", .type = .{ .vector = .{
+                .element_size = 4,
+                .element = .string,
+                .minalign = 4,
+            } } },
+        } },
+        .{ .name = "Demo.Leaf", .fields = .{
+            .{ .name = "value", .type = .{ .int = .i32 } },
+        } },
+    },
+    .enums = .{
+        .{ .name = "Demo.Kind", .backing_integer = .u8, .values = .{
+            .{ .name = "KIND_NONE", .value = 0 },
+            .{ .name = "KIND_LEAF", .value = 1 },
+        } },
+    },
+    .unions = .{
+        .{ .name = "Demo.AnyNode", .options = .{
+            .{ .name = "NODE", .table = .{ .name = "Demo.Node" } },
+            .{ .name = "LEAF", .table = .{ .name = "Demo.Leaf" } },
+        } },
+    },
+    .structs = .{
+        .{ .name = "Demo.Position", .fields = .{
+            .{ .name = "line", .type = .{ .int = .i32 }, .offset = 0 },
+            .{ .name = "column", .type = .{ .int = .i32 }, .offset = 4 },
+        }, .bytesize = 8, .minalign = 4 },
+    },
+    .bit_flags = .{
+        .{ .name = "Demo.Flags", .backing_integer = .u8, .fields = .{
+            .{ .name = "IsConst", .value = 1 },
+            .{ .name = "IsPublic", .value = 2 },
+        } },
+    },
+    .root_table = .{ .name = "Demo.Node" },
+}

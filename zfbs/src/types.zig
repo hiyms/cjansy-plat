@@ -1,0 +1,364 @@
+const std = @import("std");
+
+pub const Integer = enum {
+    u8,
+    i8,
+    u16,
+    i16,
+    u32,
+    i32,
+    u64,
+    i64,
+
+    pub fn getSize(self: Integer) u16 {
+        return switch (self) {
+            .u8, .i8 => 1,
+            .u16, .i16 => 2,
+            .u32, .i32 => 4,
+            .u64, .i64 => 8,
+        };
+    }
+};
+
+pub const Float = enum {
+    f32,
+    f64,
+
+    pub fn getSize(self: Float) u16 {
+        return switch (self) {
+            .f32 => 4,
+            .f64 => 8,
+        };
+    }
+};
+
+pub const EnumRef = struct { name: []const u8 };
+pub const TableRef = struct { name: []const u8 };
+pub const UnionRef = struct { name: []const u8 };
+pub const StructRef = struct { name: []const u8 };
+pub const BitFlagsRef = struct { name: []const u8 };
+
+pub const Enum = struct {
+    pub const Value = struct {
+        name: []const u8,
+        value: i64,
+        documentation: ?[]const []const u8 = null,
+    };
+
+    name: []const u8,
+    backing_integer: Integer,
+    values: []const Enum.Value,
+    documentation: ?[]const []const u8 = null,
+
+    pub fn format(self: Enum, writer: *std.Io.Writer) !void {
+        try std.zon.stringify.serialize(self, .{
+            .emit_default_optional_fields = false,
+        }, writer);
+    }
+};
+
+pub const Union = struct {
+    pub const Option = struct {
+        /// union 声明里的成员名（如 `BINARY_EXPR`），不一定等于成员表名。
+        name: []const u8,
+        documentation: ?[]const []const u8 = null,
+        table: TableRef,
+    };
+
+    name: []const u8,
+    options: []const Option,
+    documentation: ?[]const []const u8 = null,
+
+    /// 同一联合内成员名互不相同（上游要求成员名等于成员表名，本仓库的 schema 用全大写
+    /// 成员名，因此只保留重名检查）。返回第一个重复的成员名，没有重复时返回 null。
+    pub fn duplicateOptionName(self: Union) ?[]const u8 {
+        for (self.options, 0..) |option, i|
+            for (self.options[i + 1 ..]) |other|
+                if (std.mem.eql(u8, option.name, other.name))
+                    return option.name;
+
+        return null;
+    }
+
+    pub fn format(self: Union, writer: *std.Io.Writer) !void {
+        try std.zon.stringify.serialize(self, .{
+            .emit_default_optional_fields = false,
+        }, writer);
+    }
+};
+
+pub const Table = struct {
+    pub const Field = struct {
+        pub const Type = union(enum) {
+            bool,
+            float: Float,
+            int: Integer,
+            @"enum": EnumRef,
+            @"struct": StructRef,
+            bit_flags: BitFlagsRef,
+            table: TableRef,
+            @"union": UnionRef,
+            vector: Vector,
+            string,
+        };
+
+        name: []const u8,
+        type: Table.Field.Type,
+        required: bool = false,
+        deprecated: bool = false,
+        default_integer: i64 = 0,
+        default_real: f64 = 0,
+        documentation: ?[]const []const u8 = null,
+    };
+
+    name: []const u8,
+    fields: []const Table.Field,
+    documentation: ?[]const []const u8 = null,
+
+    pub fn format(self: Table, writer: *std.Io.Writer) !void {
+        try std.zon.stringify.serialize(self, .{
+            .emit_default_optional_fields = false,
+        }, writer);
+    }
+};
+
+pub const Vector = struct {
+    pub const Element = union(enum) {
+        bool,
+        int: Integer,
+        float: Float,
+        @"enum": EnumRef,
+        @"struct": StructRef,
+        bit_flags: BitFlagsRef,
+        table: TableRef,
+        string,
+
+        pub fn format(self: Element, writer: *std.Io.Writer) !void {
+            switch (self) {
+                .bool => try writer.writeAll("bool"),
+                .int => |int| try writer.writeAll(@tagName(int)),
+                .float => |float| try writer.writeAll(@tagName(float)),
+                .@"enum" => |t| try esc(t.name).format(writer),
+                .@"struct" => |t| try esc(t.name).format(writer),
+                .bit_flags => |t| try esc(t.name).format(writer),
+                .table => |t| try esc(t.name).format(writer),
+                .string => try writer.writeAll("flatbuffers.String"),
+            }
+        }
+    };
+
+    element_size: u16,
+    element: Vector.Element,
+    minalign: u16,
+
+    pub fn format(self: Vector, writer: *std.Io.Writer) !void {
+        try writer.print("Vector({f})", .{self.element});
+    }
+};
+
+pub const Struct = struct {
+    pub const Field = struct {
+        pub const Array = struct {
+            len: u16,
+            element_size: u16,
+            element: Struct.Field.Type,
+        };
+
+        pub const Type = union(enum) {
+            bool,
+            int: Integer,
+            float: Float,
+            array: *const Struct.Field.Array,
+            @"struct": StructRef,
+
+            pub fn format(self: Type, writer: *std.Io.Writer) !void {
+                switch (self) {
+                    .bool => try writer.writeAll("bool"),
+                    .int => |int| try writer.writeAll(@tagName(int)),
+                    .float => |float| try writer.writeAll(@tagName(float)),
+                    .array => |array| try writer.print("[{d}]{f}", .{ array.len, array.element }),
+                    .@"struct" => |t| try esc(t.name).format(writer),
+                }
+            }
+        };
+
+        name: []const u8,
+        type: Struct.Field.Type,
+        offset: u16,
+        documentation: ?[]const []const u8 = null,
+    };
+
+    name: []const u8,
+    fields: []const Struct.Field,
+    bytesize: u16,
+    minalign: u16,
+    documentation: ?[]const []const u8 = null,
+
+    pub fn format(self: Struct, writer: *std.Io.Writer) !void {
+        std.zon.stringify.serializeMaxDepth(self, .{
+            .emit_default_optional_fields = false,
+        }, writer, 16) catch {
+            return error.WriteFailed;
+        };
+    }
+};
+
+pub const BitFlags = struct {
+    pub const Field = struct {
+        name: []const u8,
+        value: u64,
+        documentation: ?[]const []const u8 = null,
+    };
+
+    name: []const u8,
+    backing_integer: Integer,
+    fields: []const BitFlags.Field,
+    documentation: ?[]const []const u8 = null,
+
+    pub inline fn format(self: BitFlags, writer: *std.Io.Writer) !void {
+        try std.zon.stringify.serialize(self, .{
+            .emit_default_optional_fields = false,
+        }, writer);
+    }
+};
+
+pub const Schema = struct {
+    file_ident: ?[]const u8 = null,
+    file_ext: ?[]const u8 = null,
+
+    tables: []const Table,
+    enums: []const Enum,
+    unions: []const Union,
+    structs: []const Struct,
+    bit_flags: []const BitFlags,
+
+    root_table: ?TableRef = null,
+
+    pub fn format(self: Schema, writer: *std.Io.Writer) !void {
+        std.zon.stringify.serializeMaxDepth(self, .{
+            .emit_default_optional_fields = false,
+        }, writer, 16) catch return error.WriteFailed;
+    }
+
+    pub fn getEnum(self: *const Schema, enum_ref: EnumRef) !*const Enum {
+        for (self.enums) |*enum_t|
+            if (std.mem.eql(u8, enum_t.name, enum_ref.name))
+                return enum_t;
+        return error.InvalidRef;
+    }
+
+    pub fn getStruct(self: *const Schema, struct_ref: StructRef) !*const Struct {
+        for (self.structs) |*struct_t|
+            if (std.mem.eql(u8, struct_t.name, struct_ref.name))
+                return struct_t;
+        return error.InvalidRef;
+    }
+
+    pub fn getTable(self: *const Schema, table_ref: TableRef) !*const Table {
+        for (self.tables) |*table_t|
+            if (std.mem.eql(u8, table_t.name, table_ref.name))
+                return table_t;
+        return error.InvalidRef;
+    }
+
+    pub fn getUnion(self: *const Schema, union_ref: UnionRef) !*const Union {
+        for (self.unions) |*union_t|
+            if (std.mem.eql(u8, union_t.name, union_ref.name))
+                return union_t;
+        return error.InvalidRef;
+    }
+
+    pub fn getBitFlags(self: Schema, bit_flags_ref: BitFlagsRef) !*const BitFlags {
+        for (self.bit_flags) |*bit_flags_t|
+            if (std.mem.eql(u8, bit_flags_t.name, bit_flags_ref.name))
+                return bit_flags_t;
+        return error.InvalidRef;
+    }
+
+    pub fn getStructSize(self: *const Schema, struct_t: *const Struct) !u32 {
+        var size: u32 = 0;
+        for (struct_t.fields) |field| {
+            const field_alignment = try self.getStructFieldTypeAlignment(field.type);
+            size = std.mem.alignForward(u32, size, field_alignment);
+            size += try self.getStructFieldTypeSize(field.type);
+        }
+
+        const struct_alignment = try self.getStructAlignment(struct_t);
+        return std.mem.alignForward(u32, size, struct_alignment);
+    }
+
+    fn getStructFieldTypeSize(self: *const Schema, field_type: Struct.Field.Type) !u32 {
+        return switch (field_type) {
+            .bool => 1,
+            .int => |int| int.getSize(),
+            .float => |float| float.getSize(),
+            .array => |array| {
+                const array_element_size = try self.getStructFieldTypeSize(array.element);
+                return array.len * array_element_size;
+            },
+            .@"struct" => |struct_ref| {
+                const struct_t = try self.getStruct(struct_ref);
+                return try self.getStructSize(struct_t);
+            },
+        };
+    }
+
+    pub fn getStructAlignment(self: *const Schema, struct_t: *const Struct) !u32 {
+        var max_alignment: u32 = 0;
+        for (struct_t.fields) |field| {
+            const field_alignment = try self.getStructFieldTypeAlignment(field);
+            max_alignment = @max(max_alignment, field_alignment);
+        }
+
+        return max_alignment;
+    }
+
+    fn getStructFieldTypeAlignment(self: *const Schema, field_type: Struct.Field.Type) !u32 {
+        return switch (field_type) {
+            .bool => 1,
+            .int => |int| int.getSize(),
+            .float => |float| float.getSize(),
+            .array => |array| try self.getStructFieldTypeAlignment(array.element),
+            .@"struct" => |struct_ref| {
+                const struct_t = try self.getStruct(struct_ref);
+                return try self.getStructAlignment(struct_t);
+            },
+        };
+    }
+};
+
+const Escape = struct {
+    name: []const u8,
+
+    pub fn format(self: Escape, writer: *std.Io.Writer) !void {
+        var iter = std.mem.splitScalar(u8, self.name, '.');
+        var i: usize = 0;
+        while (iter.next()) |term| : (i += 1) {
+            if (i > 0)
+                try writer.writeByte('.');
+            try writer.print("@\"{s}\"", .{term});
+        }
+    }
+};
+
+inline fn esc(name: []const u8) Escape {
+    return .{ .name = name };
+}
+
+test "Union.duplicateOptionName 找出重名成员" {
+    const options = [_]Union.Option{
+        .{ .name = "BINARY_EXPR", .table = .{ .name = "BinaryExpr" } },
+        .{ .name = "UNARY_EXPR", .table = .{ .name = "UnaryExpr" } },
+    };
+
+    const distinct: Union = .{ .name = "AnyExpr", .options = &options };
+    try std.testing.expectEqual(@as(?[]const u8, null), distinct.duplicateOptionName());
+
+    // 同一张表在同一个联合里出现两次、成员名相同时必须被认出来。
+    const repeated_options = [_]Union.Option{
+        .{ .name = "BINARY_EXPR", .table = .{ .name = "BinaryExpr" } },
+        .{ .name = "BINARY_EXPR", .table = .{ .name = "BinaryExpr" } },
+    };
+    const repeated: Union = .{ .name = "AnyExpr", .options = &repeated_options };
+    try std.testing.expectEqualStrings("BINARY_EXPR", repeated.duplicateOptionName().?);
+}
