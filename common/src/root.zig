@@ -38,6 +38,7 @@ pub const Source = source.Source;
 pub const FileId = source.FileId;
 pub const File = source.File;
 pub const FileKind = source.FileKind;
+pub const ExpansionOrigin = source.ExpansionOrigin;
 pub const FileExtraInfo = source.FileExtraInfo;
 pub const PackageNameConstraint = source.PackageNameConstraint;
 pub const FileType = source.FileType;

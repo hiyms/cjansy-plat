@@ -974,6 +974,7 @@ pub const Parser = struct {
             .rune_byte_literal,
             .bool_literal,
             .string_literal,
+            .jstring_literal,
             .multiline_string,
             .multiline_raw_string,
             .wildcard,
@@ -1022,6 +1023,7 @@ pub const Parser = struct {
             .rune_byte_literal,
             .bool_literal,
             .string_literal,
+            .jstring_literal,
             .multiline_string,
             .multiline_raw_string,
             => true,
@@ -1919,6 +1921,33 @@ test "单行与多行字符串插值展开、转义跳过与未闭合插值无�
     }
 }
 
+test "J 字符串在表达式、模式与默认值位置与普通字符串同等接受" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\let a = J"x"
+        \\let b = J"a{b}c"
+        \\let c = J""
+        \\func f(s: String = J"d"): String { J"e" }
+        \\func g(x: String) {
+        \\    match (x) {
+        \\        case J"p" => 1
+        \\        case J"${q}" => 2
+        \\        case _ => 3
+        \\    }
+        \\}
+        \\
+    ;
+    var res = try parseAndVerify(gpa, src);
+    defer res.deinit(gpa);
+
+    try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+    // `J"..."` 永远是单个叶子（`countKind` 不计 token 叶子，这里用 `hasKind` 判定），
+    // 不会展开为 `str_interpolation_expr`
+    try std.testing.expect(res.root.hasKind(.jstring_literal));
+    try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.const_pattern));
+    try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.str_interpolation_expr));
+}
+
 test "wrap_node 安全性、极端递归、畸形 span、base_offset 饱和与 OOM 恢复" {
     const gpa = std.testing.allocator;
 
@@ -2188,8 +2217,8 @@ test "禁止跨行连接的表达式、新行一元负号、带注解 lambda 与
         const src =
             \\public late macro FindType(varDecl: VarDecl) {}
             \\public macro Id(x: Tokens): Tokens = quote($x)
-            \\func open(public: Int64, get: Int64, handle: Int64) {
-            \\    let sealed = public + get + handle
+            \\func open(public: Int64, get: Int64) {
+            \\    let sealed = public + get
             \\    let fn1 = @OverflowWrapping { x => x + 1 }
             \\    let fn2 = foo @OverflowWrapping { x => x + 1 }
             \\    let g = (c < d, e > (f))

@@ -4,8 +4,9 @@
 
 //! 全局源文件管理：为每个文件分配 FileId，持有内容、附加信息、换行缓存与两个内存池。
 //!
-//! 文件分为两类：工作区文件允许在程序运行期间通过应用 Edit 变更内容；非工作区文件
-//! 通常由磁盘上的真实文件载入，内容在运行期间不变。两类可以相互转换。
+//! 文件分为三类：工作区文件允许在程序运行期间通过应用 Edit 变更内容；外部文件通常由
+//! 磁盘上的真实文件载入，内容在运行期间不变；合成源由宏展开产物构成，内容在创建时给定、
+//! 禁止编辑，也不关联磁盘路径。工作区文件与外部文件可以相互转换。
 //!
 //! `Source` 只读取磁盘，从不写回：Edit 只修改内存中的内容，磁盘上的文件保持原样。
 
@@ -14,6 +15,7 @@ const Io = std.Io;
 
 const source_edit = @import("source/Edit.zig");
 const source_file = @import("source/File.zig");
+const source_file_id = @import("source/FileId.zig");
 const source_line = @import("source/LineIndex.zig");
 
 pub const Edit = source_edit.Edit;
@@ -22,6 +24,7 @@ pub const file = source_file;
 pub const line_index = source_line;
 pub const File = source_file.File;
 pub const FileKind = source_file.FileKind;
+pub const ExpansionOrigin = source_file.ExpansionOrigin;
 pub const FileExtraInfo = source_file.FileExtraInfo;
 pub const PackageNameConstraint = source_file.PackageNameConstraint;
 pub const FileType = source_file.FileType;
@@ -30,31 +33,14 @@ pub const Encoding = source_line.Encoding;
 pub const EncodedPosition = source_line.EncodedPosition;
 pub const LineIndex = source_line.LineIndex;
 
-/// 从磁盘读取单个文件时的内容上限。超过上限的读取返回 `error.StreamTooLong`。
-pub const max_file_bytes: usize = 64 * 1024 * 1024;
-
-/// 文件标识。
-///
-/// `index` 是槽位数组下标，`generation` 是槽位的代次。删除文件时代次递增，旧标识
-/// 永远不会指向新文件，因此上层可以安全地把 FileId 存进诊断、断点、符号表等长期
-/// 缓存。`FileId` 是 8 字节的值类型，按下标寻址是 O(1)。
-pub const FileId = struct {
-    index: u32,
-    generation: u32,
-
-    /// 占位值，不属于任何槽位。
-    pub const invalid: FileId = .{ .index = std.math.maxInt(u32), .generation = 0 };
-
-    /// 判定两个文件标识是否指向同一槽位且代次相同。
-    pub inline fn eql(a: FileId, b: FileId) bool {
-        return a.index == b.index and a.generation == b.generation;
-    }
-};
+/// 文件标识。定义在 `source/FileId.zig`，此处重导出以保持 `common.FileId` 路径不变。
+pub const FileId = source_file_id.FileId;
 
 /// 判定给定文件标识与版本号相对于当前文件标识与版本号是否过期。
-pub inline fn isOutdated(target: FileId, version: u32, current: FileId, current_version: u32) bool {
-    return version != current_version or !FileId.eql(target, current);
-}
+pub const isOutdated = source_file_id.isOutdated;
+
+/// 从磁盘读取单个文件时的内容上限。超过上限的读取返回 `error.StreamTooLong`。
+pub const max_file_bytes: usize = 64 * 1024 * 1024;
 
 /// `Source` 的错误集合。每个错误对应一个明确的失败点，没有尽力而为的分支。
 pub const Error = std.mem.Allocator.Error || error{
@@ -175,7 +161,7 @@ pub const Source = struct {
         text: []const u8,
         extra: FileExtraInfo,
     ) Error!FileId {
-        return self.addInternal(.workspace, path, text, extra);
+        return self.addInternal(.workspace, null, path, text, extra);
     }
 
     /// 创建非工作区文件，内容由调用方读好后传入。要求与 `addWorkspace` 一致，
@@ -186,16 +172,40 @@ pub const Source = struct {
         text: []const u8,
         extra: FileExtraInfo,
     ) Error!FileId {
-        return self.addInternal(.external, path, text, extra);
+        return self.addInternal(.external, null, path, text, extra);
     }
 
-    /// 两类文件共同的创建路径。
+    /// 登记宏展开产物构成的合成源。
+    ///
+    /// 合成源没有磁盘路径，不进入 `path_index`，只能通过返回的 `FileId` 访问。
+    /// `origin.macro_name` 会被深拷贝进文件的 `arena`，调用方随后可以释放传入的切片。
+    /// `extra` 与其它两类文件一样被深拷贝：产物声明与调用点声明共用同一份文件附加信息
+    /// （头文件产物因此保持 `typ == .Header`），成功后调用方可以立即释放传入的那份。
+    pub fn addExpansion(
+        self: *Source,
+        text: []const u8,
+        origin: ExpansionOrigin,
+        extra: FileExtraInfo,
+    ) Error!FileId {
+        return self.addInternal(.expansion, origin, null, text, extra);
+    }
+
+    /// 合成源的来源记录；不是合成源时返回 `null`。
+    ///
+    /// 返回值中的 `macro_name` 借用自文件 `arena`，在文件删除之前有效。
+    pub fn expansionOrigin(self: *Source, id: FileId) ?ExpansionOrigin {
+        const f = self.get(id) orelse return null;
+        return f.origin;
+    }
+
+    /// 三类文件共同的创建路径。
     ///
     /// 先完成所有可能失败的分配与校验，再把文件放进槽位并登记路径，因此失败时不会
     /// 留下半初始化的槽位。
     fn addInternal(
         self: *Source,
         kind: FileKind,
+        origin: ?ExpansionOrigin,
         path: ?[]const u8,
         text: []const u8,
         extra: FileExtraInfo,
@@ -214,6 +224,14 @@ pub const Source = struct {
         };
         errdefer f.deinit(self.gpa);
         try f.text.appendSlice(self.gpa, text);
+        if (origin) |org| {
+            f.origin = .{
+                .file = org.file,
+                .call_range = org.call_range,
+                .macro_name = try f.arena.allocator().dupe(u8, org.macro_name),
+                .expansion_id = org.expansion_id,
+            };
+        }
         if (path) |p| f.path = try self.gpa.dupe(u8, p);
 
         // 槽位与索引的容量先预留，之后的登记步骤不会失败
@@ -260,7 +278,7 @@ pub const Source = struct {
         const text = try dir.readFileAlloc(io, real_path, self.gpa, .limited(max_file_bytes));
         defer self.gpa.free(text);
 
-        return self.addInternal(.external, real_path, text, extra);
+        return self.addInternal(.external, null, real_path, text, extra);
     }
 
     /// 删除文件，释放内容、换行缓存、两个内存池、附加信息与路径，并从路径索引中
@@ -292,15 +310,18 @@ pub const Source = struct {
     /// 非工作区文件转为工作区文件，此后可以应用 Edit。
     ///
     /// 只修改可编辑性标志，内容与换行缓存原样保留。已经是工作区文件时是空操作。
+    /// 合成源没有磁盘来源，不可转为工作区文件，返回 `error.ReadOnlyFile`。
     pub fn openForEdit(self: *Source, id: FileId) Error!void {
         const f = try self.getOrError(id);
+        if (f.kind == .expansion) return error.ReadOnlyFile;
         f.kind = .workspace;
     }
 
     /// 工作区文件转为非工作区文件，此后内容冻结。路径关联保留，再次 `loadExternal`
-    /// 同一路径返回同一个 FileId 与当前内存内容。
+    /// 同一路径返回同一个 FileId 与当前内存内容。合成源保持合成源身份不变。
     pub fn freeze(self: *Source, id: FileId) Error!void {
         const f = try self.getOrError(id);
+        if (f.kind == .expansion) return;
         f.kind = .external;
     }
 
@@ -726,3 +747,42 @@ test "UTF-16 行列与编辑联动" {
 }
 
 pub const t = Source;
+
+test "合成源不进入路径索引且禁止编辑" {
+    const gpa = std.testing.allocator;
+    var source = Source.init(gpa);
+    defer source.deinit();
+
+    const caller = try source.addWorkspace("/virtual/caller.cj", "@Foo()\n", .{});
+    const macro_name = try gpa.dupe(u8, "a.b.Foo");
+    defer gpa.free(macro_name);
+
+    const id = try source.addExpansion("func f() {}\n", .{
+        .file = caller,
+        .call_range = .{ .start = 0, .end = 6 },
+        .macro_name = macro_name,
+        .expansion_id = 3,
+    }, .{ .typ = .Header });
+
+    const f = source.get(id).?;
+    try std.testing.expectEqual(FileKind.expansion, f.kind);
+    try std.testing.expect(f.path == null);
+    // 文件附加信息随合成源深拷贝，产物声明与调用点声明共用同一份信息。
+    try std.testing.expectEqual(FileType.Header, f.extra.typ);
+    try std.testing.expectEqual(@as(u32, 0), f.version);
+    try std.testing.expectEqual(@as(usize, 2), source.count());
+    try std.testing.expectEqualStrings("func f() {}\n", try source.content(id));
+
+    // origin 已深拷贝，外部切片释放后仍然可读
+    const origin = source.expansionOrigin(id).?;
+    try std.testing.expect(FileId.eql(caller, origin.file));
+    try std.testing.expectEqual(TextRange{ .start = 0, .end = 6 }, origin.call_range);
+    try std.testing.expectEqualStrings("a.b.Foo", origin.macro_name);
+    try std.testing.expectEqual(@as(u32, 3), origin.expansion_id);
+
+    try std.testing.expectError(error.ReadOnlyFile, source.applyEdit(id, .{ .range = .{ .start = 0, .end = 0 }, .new_text = "x" }));
+    try std.testing.expectError(error.ReadOnlyFile, source.openForEdit(id));
+    try source.freeze(id);
+    try std.testing.expectEqual(FileKind.expansion, source.get(id).?.kind);
+    try std.testing.expect(source.expansionOrigin(caller) == null);
+}

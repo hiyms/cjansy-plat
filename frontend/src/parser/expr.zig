@@ -78,6 +78,7 @@ fn lastExprIsLiteralToken(p: *const Parser) bool {
             .rune_literal,
             .rune_byte_literal,
             .string_literal,
+            .jstring_literal,
             .multiline_string,
             .multiline_raw_string,
             .bool_literal,
@@ -886,6 +887,7 @@ fn parseAtomExpr(p: *Parser) std.mem.Allocator.Error!LhsKind {
         .rune_byte_literal,
         .bool_literal,
         .multiline_raw_string,
+        .jstring_literal,
         => {
             try p.bump();
             return .general;

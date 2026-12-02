@@ -1060,6 +1060,9 @@ pub const MacroCall = struct {
     attributes: ?TextRange = null,
     /// 括号输入的字节区间；无括号输入时为 null。
     input: ?TextRange = null,
+    /// 是否写成 `@M(...)` 的括号形式。声明、形参、枚举构造器与表达式位置的宏可以不带括号，
+    /// 这时 `input` 是被修饰节点的区间，`has_parenthesis` 为假。
+    has_parenthesis: bool = false,
 };
 
 /// 表达式位置的宏调用载荷。宏的括号输入保留在 CST 中。
@@ -2829,6 +2832,7 @@ fn cstRole(comptime kind: SyntaxKind) CstRole {
         .rune_literal,
         .rune_byte_literal,
         .string_literal,
+        .jstring_literal,
         .multiline_string,
         .multiline_raw_string,
         .string_content,

@@ -50,6 +50,7 @@ pub fn parsePattern(p: *Parser, allow_type_pattern: bool) std.mem.Allocator.Erro
         .rune_byte_literal,
         .bool_literal,
         .string_literal,
+        .jstring_literal,
         .multiline_string,
         .multiline_raw_string,
         => try parseConstPattern(p),

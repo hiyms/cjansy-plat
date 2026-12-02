@@ -60,6 +60,8 @@ pub const SyntaxKind = enum {
     rune_byte_literal,
     /// 单行字符串字面量，不含插值
     string_literal,
+    /// `J"..."` JSON 字符串字面量，不含 `${...}` 插值（编译器 `JSTRING_LITERAL`）
+    jstring_literal,
     /// 多行字符串字面量
     multiline_string,
     /// 多行原始字符串字面量，开头的若干 `#` 包含在节点文本内

@@ -14,6 +14,8 @@
 //! - `sentinel` 仅作解析器内部占位。
 //!
 //! 含 `${...}` 插值的单行与多行字符串在词法阶段整体分别产出 `string_literal` 与 `multiline_string`。
+//! `J"..."` 整体产出 `jstring_literal`，与编译器 `ScanStringOrJString` 的 `!isJString` 一致，
+//! 不对 `${...}` 做插值。
 
 const std = @import("std");
 const Span = @import("common.zig").Span;
@@ -309,6 +311,8 @@ pub const TokenTag = enum {
     rune_literal,
     /// 单行字符串字面量（含插值时词法阶段保持整体）
     string_literal,
+    /// JSON 字符串字面量 `J"..."`（源码全文含 `J` 前缀与引号）
+    jstring_literal,
     /// 多行字符串字面量（含插值时词法阶段保持整体）
     multiline_string,
     /// 多行原始字符串字面量
@@ -343,6 +347,9 @@ pub const TokenTag = enum {
     kw_features,
 
     /// 判定该标签是否为上下文关键字（`public`、`open` 等可在标识符位置复用的软关键字）。
+    ///
+    /// 集合与编译器 `Lexer.cpp` 的 `GetContextualKeyword` 一致；`with`、`throwing`、
+    /// `handle` 不是上下文关键字，不能出现在标识符位置。
     pub inline fn isContextKeyword(self: TokenTag) bool {
         return switch (self) {
             .kw_public,
@@ -354,9 +361,9 @@ pub const TokenTag = enum {
             .kw_abstract,
             .kw_sealed,
             .kw_open,
-            .kw_with,
-            .kw_throwing,
-            .kw_handle,
+            .kw_common,
+            .kw_specific,
+            .kw_features,
             => true,
             else => false,
         };
@@ -425,6 +432,82 @@ pub const Token = struct {
     span: Span,
 };
 
+/// 词法单元在 `std.ast` 里的文本表示。
+pub const Value = struct {
+    /// 字面量去掉了定界符的正文；其余标签是原样文本。
+    text: []const u8,
+    /// 字面量是否用单引号包裹（`'x'`、`b'x'` 与原始字符串的 `#'x'#`），对应编译器的 `isSingleQuote`。
+    is_single_quote: bool = false,
+    /// 原始字符串前缀 `#` 的个数，非原始字符串为 1。
+    delimiter_num: u16 = 1,
+};
+
+/// 按仓颉 `Token` 的约定从源码中切出 `value`：字面量去掉引号与前缀，其余标签取原样文本。
+///
+/// 仓颉侧 `tokenToString` 会把定界符补回来，因此这里存正文；存原文会得到双重引号。
+pub fn value(source: []const u8, tok: Token) Value {
+    const start: usize = tok.span.start;
+    const end: usize = @min(@as(usize, tok.span.end), source.len);
+    if (start >= end or end > source.len) return .{ .text = "" };
+    const text = source[start..end];
+    switch (tok.tag) {
+        .string_literal => {
+            return .{ .text = stripDelimiters(text), .is_single_quote = text[0] == '\'' };
+        },
+        // `J"..."` 的定界符是 `J"` 与 `"`（编译器 `ScanStringOrJString` 的 `offset = 2`），
+        // 且 J 字符串只用双引号，`isSingleQuote` 恒为假。
+        .jstring_literal => {
+            if (text.len < 3) return .{ .text = "" };
+            return .{ .text = text[2 .. text.len - 1] };
+        },
+        .multiline_string => {
+            // 三引号包裹，值去掉首尾三个引号与紧随的一个换行符。
+            if (text.len < 6) return .{ .text = "", .is_single_quote = text[0] == '\'' };
+            var body = text[3 .. text.len - 3];
+            if (std.mem.startsWith(u8, body, "\r\n")) {
+                body = body[2..];
+            } else if (std.mem.startsWith(u8, body, "\n")) {
+                body = body[1..];
+            }
+            return .{ .text = body, .is_single_quote = text[0] == '\'' };
+        },
+        .rune_literal => {
+            if (text.len < 3) return .{ .text = text };
+            return .{ .text = stripDelimiters(text[1..]), .is_single_quote = text[1] == '\'' };
+        },
+        // 字节字面量只有 `b'x'` 一种写法，与编译器 `ScanByteUInt8` 一致：值保留完整文本，
+        // 定界符固定为单引号，因此 `isSingleQuote` 恒为真。
+        .rune_byte_literal => return .{ .text = text, .is_single_quote = true },
+        .multiline_raw_string => {
+            var hashes: usize = 0;
+            while (hashes < text.len and text[hashes] == '#') hashes += 1;
+            if (hashes + 1 >= text.len) return .{ .text = text };
+            const quote = text[hashes];
+            const inner = text[hashes + 1 ..];
+            const body = if (inner.len >= 2) inner[0 .. inner.len - 1] else inner;
+            const trimmed = if (body.len >= hashes) body[0 .. body.len - hashes] else body;
+            // 源码里的 `#` 个数没有上限，超出线格式与 `Value` 的 `u16` 表示范围时直接中止，
+            // 不做静默截断（截断会让宏侧重建出错误的定界符长度）。
+            const delimiter_num = std.math.cast(u16, hashes) orelse
+                @panic("multiline raw string delimiter count exceeds u16");
+            return .{
+                .text = trimmed,
+                .is_single_quote = quote == '\'',
+                .delimiter_num = delimiter_num,
+            };
+        },
+        // 换行符的值与源码一致：`\n` 或 `\r\n`，否则 CRLF 源码里值长度与 span 不符。
+        .nl => return .{ .text = if (std.mem.eql(u8, text, "\r\n")) "\r\n" else "\n" },
+        else => return .{ .text = text },
+    }
+}
+
+/// 去掉首尾各一个字节的定界符。
+fn stripDelimiters(text: []const u8) []const u8 {
+    if (text.len < 2) return text;
+    return text[1 .. text.len - 1];
+}
+
 test "Token 只承载标签与区间" {
     const token: Token = .{ .tag = .kw_func, .span = .{ .start = 3, .end = 7 } };
     try std.testing.expectEqual(TokenTag.kw_func, token.tag);
@@ -432,12 +515,61 @@ test "Token 只承载标签与区间" {
     try std.testing.expectEqual(@as(u32, 7), token.span.end);
 }
 
+test "换行符的 value 与源码一致（LF 与 CRLF）" {
+    const crlf_source = "a\r\nb";
+    const crlf: Token = .{ .tag = .nl, .span = .{ .start = 1, .end = 3 } };
+    try std.testing.expectEqualStrings("\r\n", value(crlf_source, crlf).text);
+
+    const lf_source = "a\nb";
+    const lf: Token = .{ .tag = .nl, .span = .{ .start = 1, .end = 2 } };
+    try std.testing.expectEqualStrings("\n", value(lf_source, lf).text);
+}
+
+test "J 字符串的 value 去掉 J 前缀与引号且不用单引号定界符" {
+    const source = "J\"a${b}c\"";
+    const tok: Token = .{ .tag = .jstring_literal, .span = .{ .start = 0, .end = @intCast(source.len) } };
+    const v = value(source, tok);
+    try std.testing.expectEqualStrings("a${b}c", v.text);
+    try std.testing.expect(!v.is_single_quote);
+}
+
+test "字节字面量保留完整文本并标记单引号定界符" {
+    const source = "b'x'";
+    const tok: Token = .{ .tag = .rune_byte_literal, .span = .{ .start = 0, .end = 4 } };
+    const v = value(source, tok);
+    try std.testing.expectEqualStrings("b'x'", v.text);
+    try std.testing.expect(v.is_single_quote);
+}
+
+test "原始字符串定界符个数超过 u8 范围时完整保留" {
+    var buf: [1024]u8 = undefined;
+    const hashes = 300;
+    @memset(buf[0..hashes], '#');
+    buf[hashes] = '"';
+    buf[hashes + 1] = 'x';
+    buf[hashes + 2] = '"';
+    @memset(buf[hashes + 3 .. hashes * 2 + 3], '#');
+    const source = buf[0 .. hashes * 2 + 3];
+    const tok: Token = .{ .tag = .multiline_raw_string, .span = .{ .start = 0, .end = @intCast(source.len) } };
+    const v = value(source, tok);
+    try std.testing.expectEqualStrings("x", v.text);
+    try std.testing.expectEqual(@as(u16, hashes), v.delimiter_num);
+}
+
 test "上下文关键字与标识符位置判定" {
     try std.testing.expect(TokenTag.kw_public.isContextKeyword());
     try std.testing.expect(TokenTag.kw_open.isContextKeyword());
+    try std.testing.expect(TokenTag.kw_common.isContextKeyword());
+    try std.testing.expect(TokenTag.kw_specific.isContextKeyword());
+    try std.testing.expect(TokenTag.kw_features.isContextKeyword());
     try std.testing.expect(!TokenTag.kw_class.isContextKeyword());
+    // 编译器 `GetContextualKeyword` 不含 `with`、`throwing`、`handle`。
+    try std.testing.expect(!TokenTag.kw_with.isContextKeyword());
+    try std.testing.expect(!TokenTag.kw_throwing.isContextKeyword());
+    try std.testing.expect(!TokenTag.kw_handle.isContextKeyword());
     try std.testing.expect(TokenTag.identifier.isIdentLike());
-    try std.testing.expect(TokenTag.kw_handle.isIdentLike());
+    try std.testing.expect(TokenTag.kw_common.isIdentLike());
+    try std.testing.expect(!TokenTag.kw_handle.isIdentLike());
     try std.testing.expect(!TokenTag.kw_class.isIdentLike());
     try std.testing.expect(TokenTag.package_identifier.isPackageIdentLike());
     try std.testing.expect(TokenTag.kw_redef.isPackageIdentLike());

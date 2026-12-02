@@ -443,11 +443,12 @@ UTF-16 换算使用 `LineIndex` 内按需构建的非 ASCII 码点表：首次�
 
 ### 文件元信息与 `File`
 
-- `FileKind = enum { workspace, external }`：标识文件是否可编辑。
+- `FileKind = enum { workspace, external, expansion }`：标识文件是否可编辑。`workspace` 允许应用 Edit；`external` 内容冻结；`expansion` 是宏展开产物构成的合成源，禁止编辑且不关联磁盘路径。
+- `ExpansionOrigin`：`{ file: FileId, call_range: TextRange, macro_name: []const u8, expansion_id: u32 }`，描述合成源的来源：调用点文件、根调用区间、宏全名与同一调用点文件内的展开序号。`macro_name` 由 `Source.addExpansion` 深拷贝进文件的 `arena`。
 - `FileType = enum { Source, Header }`：标识源码文件或索引文件。
 - `PackageNameConstraint`：`{ org: ?[]const u8 = null, root_package: []const u8, sub_package: ?[][]const u8 = null }`，提供 `clone(gpa)` 与 `deinit(gpa)`。
 - `FileExtraInfo`：`{ requirePackageName: ?PackageNameConstraint = null, features: std.StringHashMapUnmanaged(bool) = .empty, typ: FileType = .Source }`，提供 `clone(gpa)` 与 `deinit(gpa)`。
-- `File`：由 `Source` 独占持有，公开字段含 `kind`、`path`、`extra`、`version`、`line_index`、`arena` 与 `contract_arena`。两个内存池都是 `std.heap.ArenaAllocator`，创建文件时建立，随文件的删除或 `Source.deinit` 整体释放，编辑不会清空。
+- `File`：由 `Source` 独占持有，公开字段含 `kind`、`origin`、`path`、`extra`、`version`、`line_index`、`arena` 与 `contract_arena`。两个内存池都是 `std.heap.ArenaAllocator`，创建文件时建立，随文件的删除或 `Source.deinit` 整体释放，编辑不会清空。`origin` 仅合成源非空。
 
 | 签名 | 说明 |
 | :--- | :--- |
@@ -456,7 +457,7 @@ UTF-16 换算使用 `LineIndex` 内按需构建的非 ASCII 码点表：首次�
 | `pub fn contractAlloc(self: *File, comptime T: type, n: usize) std.mem.Allocator.Error![]T` | 从 `contract_arena` 申请一次填充的空间，填充完成后只作为只读数据使用。 |
 | `pub fn contractDupe(self: *File, comptime T: type, values: []const T) std.mem.Allocator.Error![]const T` | 把已有数据复制进 `contract_arena` 并返回只读切片。 |
 
-顶层可通过 `common.File`、`common.FileKind`、`common.FileType`、`common.FileExtraInfo`、`common.PackageNameConstraint` 访问。
+顶层可通过 `common.File`、`common.FileKind`、`common.ExpansionOrigin`、`common.FileType`、`common.FileExtraInfo`、`common.PackageNameConstraint` 访问。
 
 ### `Source`
 
@@ -472,11 +473,13 @@ UTF-16 换算使用 `LineIndex` 内按需构建的非 ASCII 码点表：首次�
 | `pub fn iterator(self: *Source) Iterator` | 返回跳过空槽位的存活文件迭代器（`Iterator.next()` 返回 `?Item{ .id, .file }`）；迭代期间不得增删文件。 |
 | `pub fn addWorkspace(self: *Source, path: ?[]const u8, text: []const u8, extra: FileExtraInfo) Error!FileId` | 创建可编辑工作区文件；`path` 非空时须为未登记的绝对路径。 |
 | `pub fn addExternal(self: *Source, path: []const u8, text: []const u8, extra: FileExtraInfo) Error!FileId` | 创建只读外部文件。 |
+| `pub fn addExpansion(self: *Source, text: []const u8, origin: ExpansionOrigin, extra: FileExtraInfo) Error!FileId` | 登记宏展开产物构成的合成源；不进入路径索引，`origin.macro_name` 与 `extra` 都被深拷贝进文件 `arena`（产物声明因此继承调用点的 `FileType`）。 |
+| `pub fn expansionOrigin(self: *Source, id: FileId) ?ExpansionOrigin` | 返回合成源的来源记录；不是合成源或句柄无效时返回 `null`。 |
 | `pub fn loadExternal(self: *Source, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, extra: FileExtraInfo) !FileId` | 规范化路径并从磁盘载入外部文件；同一路径已登记时幂等返回既有 `FileId`。 |
 | `pub fn remove(self: *Source, id: FileId) Error!void` | 删除文件并递增槽位代次，不触碰磁盘。 |
 | `pub fn content(self: *Source, id: FileId) Error![]const u8` | 获取文件当前文本切片（下次 `applyEdits` 前有效）。 |
-| `pub fn openForEdit(self: *Source, id: FileId) Error!void` | 将外部文件切换为可编辑工作区文件。 |
-| `pub fn freeze(self: *Source, id: FileId) Error!void` | 将工作区文件冻结为只读外部文件。 |
+| `pub fn openForEdit(self: *Source, id: FileId) Error!void` | 将外部文件切换为可编辑工作区文件；合成源返回 `error.ReadOnlyFile`。 |
+| `pub fn freeze(self: *Source, id: FileId) Error!void` | 将工作区文件冻结为只读外部文件；合成源保持合成源身份不变。 |
 | `pub fn applyEdit(self: *Source, id: FileId, edit: Edit) Error!void` | 应用单条内存编辑。 |
 | `pub fn applyEdits(self: *Source, id: FileId, edits: []const Edit) Error!void` | 批量应用按 `start` 升序且不重叠的编辑（失败时原子回滚），成功后递增 `version` 并使受影响行索引失效。 |
 | `pub fn lineCount(self: *Source, id: FileId) Error!u32` | 查询文件总行数。 |

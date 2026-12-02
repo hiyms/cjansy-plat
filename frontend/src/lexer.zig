@@ -8,6 +8,7 @@
 //! - 水平空白（空格、制表符、换页符）在扫描下一词法单元前跳过，换行（`\n`、`\r\n`）产出 `nl`。
 //! - `??`、`>>`、`>>=`、`>=`、`()`、`@Name` 按单字符或独立标识符词法单元输出，由语法阶段组合。
 //! - 含 `${...}` 插值的单行与多行字符串分别整体产出 `string_literal` 与 `multiline_string`。
+//! - `J"..."` 整体产出 `jstring_literal`，与编译器 `ScanStringOrJString` 一致，不做 `${...}` 插值。
 //! - 词法非法片段统一产出 `TokenTag.illegal` 并推进游标；超出 `std.math.maxInt(u32)` 长度上限、
 //!   游标越界或插值嵌套超出深度上限时返回 `Lexer.Error`。
 
@@ -130,8 +131,10 @@ fn isPackageIdentContent(content: []const u8) bool {
 ///
 /// 覆盖 `TokenTag` 中需在词法阶段识别的标识符形态 `kw_` 成员：
 /// - `kw_not_in`（`!in`）属于符号形态，由 `'!'` 分支产生。
-/// - `kw_common`、`kw_specific`、`kw_features` 未收入此表，词法阶段按普通标识符产出。
 /// - `_`（`wildcard`）、`true` 与 `false`（`bool_literal`）同样按标识符形态参与查表。
+///
+/// `common`、`specific`、`features` 是上下文关键字（编译器 `Lexer.cpp` 的 `LookupKeyword`
+/// 同样无条件产出对应标签），能否出现在某位置由语法阶段按 `isContextKeyword` 判定。
 const keywords = std.StaticStringMap(TokenTag).initComptime(.{
     // 运算符形式的关键字
     .{ "is", TokenTag.kw_is },
@@ -189,6 +192,9 @@ const keywords = std.StaticStringMap(TokenTag).initComptime(.{
     .{ "abstract", TokenTag.kw_abstract },
     .{ "sealed", TokenTag.kw_sealed },
     .{ "open", TokenTag.kw_open },
+    .{ "common", TokenTag.kw_common },
+    .{ "specific", TokenTag.kw_specific },
+    .{ "features", TokenTag.kw_features },
     .{ "inout", TokenTag.kw_inout },
     .{ "mut", TokenTag.kw_mut },
     .{ "unsafe", TokenTag.kw_unsafe },
@@ -636,6 +642,35 @@ pub const Lexer = struct {
         return .illegal;
     }
 
+    /// 扫描 JSON 字符串字面量 `J"..."`。
+    ///
+    /// 与编译器 `LexerImpl::ScanStringOrJString(..., isJString=true)` 一致：前缀 `J"` 与结尾 `"`
+    /// 属于同一个词法单元，`${` 不做插值，转义规则与单行字符串相同；遇到换行或文件末尾
+    /// （未闭合）时按字符串规则降为 `illegal`。
+    fn scanJString(self: *@This()) TokenTag {
+        std.debug.assert(self.raw[self.index] == 'J' and self.peekAt(1) == '"');
+        self.index += 2;
+
+        var valid = true;
+        while (self.index < self.raw.len) {
+            const c = self.raw[self.index];
+            if (c == '"') {
+                self.index += 1;
+                return if (valid) .jstring_literal else .illegal;
+            }
+            if (c == '\n' or c == '\r') return .illegal;
+
+            if (c == '\\') {
+                if (!self.scanEscapeSeq(false)) valid = false;
+            } else if (c < 0x80) {
+                self.index += 1;
+            } else if (!self.advanceCodepoint()) {
+                valid = false;
+            }
+        }
+        return .illegal;
+    }
+
     /// 扫描多行字符串字面量（`"""\n..."""` 或 `'''\n...'''`）。
     ///
     /// `allow_newline` 为 `false` 时遇换行立即停止并返回 `illegal`。
@@ -1006,6 +1041,8 @@ pub const Lexer = struct {
         const first = self.raw[self.index];
         if (first < 0x80) {
             if (self.scanPrefixedLiteral(first)) |tag| return tag;
+            // `J"` 是单个 `jstring_literal`（编译器 `ScanBase` 的同名分支）
+            if (first == 'J' and self.peekAt(1) == '"') return self.scanJString();
             if (isIdentifierStart(first)) {
                 const span = self.scanIdentifier();
                 return keywords.get(self.raw[span.start..span.end]) orelse .identifier;
@@ -1113,7 +1150,7 @@ test "源文件末尾的单字符标识符" {
 }
 
 test "关键字表覆盖 TokenTag 中保留的标识符形态关键字" {
-    const excluded = [_]TokenTag{ .kw_not_in, .kw_common, .kw_specific, .kw_features };
+    const excluded = [_]TokenTag{.kw_not_in};
 
     for (std.enums.values(TokenTag)) |tag| {
         const name = @tagName(tag);
@@ -1163,6 +1200,32 @@ test "内置类型关键字区分大小写" {
     };
 
     for (cases) |case| {
+        try expectSingleToken(case.src, case.tag);
+    }
+}
+
+test "上下文关键字与代数效应关键字按关键字产出" {
+    // `common`、`specific`、`features` 与编译器 `LookupKeyword` 一致地无条件产出关键字标签，
+    // 能否在标识符位置使用由 `TokenTag.isContextKeyword` 判定。
+    const context_cases = [_]struct { src: []const u8, tag: TokenTag }{
+        .{ .src = "common", .tag = .kw_common },
+        .{ .src = "specific", .tag = .kw_specific },
+        .{ .src = "features", .tag = .kw_features },
+        .{ .src = "open", .tag = .kw_open },
+    };
+    for (context_cases) |case| {
+        try expectSingleToken(case.src, case.tag);
+    }
+
+    // 代数效应关键字等价于编译器 `ehEnabled=true`：一律按关键字产出，不能出现在标识符位置。
+    const effect_cases = [_]struct { src: []const u8, tag: TokenTag }{
+        .{ .src = "perform", .tag = .kw_perform },
+        .{ .src = "resume", .tag = .kw_resume },
+        .{ .src = "throwing", .tag = .kw_throwing },
+        .{ .src = "handle", .tag = .kw_handle },
+        .{ .src = "with", .tag = .kw_with },
+    };
+    for (effect_cases) |case| {
         try expectSingleToken(case.src, case.tag);
     }
 }
@@ -1925,7 +1988,8 @@ test "Rune 字面量与 Byte 字面量" {
         try expectSingleToken(src, .illegal);
     }
 
-    // 单独的 r、b、j、J 仍是普通标识符，j"..." 与 J"..." 分别产出标识符与字符串
+    // 单独的 r、b、j、J 仍是普通标识符：小写 `j"..."` 是标识符加字符串，
+    // `J"..."` 整体是一个 `jstring_literal`（编译器 `ScanBase` 的 `J` 分支）。
     const idents = try collectTokens(std.testing.allocator, "r b j\"hello\" J\"world\" return");
     defer std.testing.allocator.free(idents);
     try verify_token_kind(idents, &.{
@@ -1933,10 +1997,43 @@ test "Rune 字面量与 Byte 字面量" {
         .identifier,
         .identifier,
         .string_literal,
-        .identifier,
-        .string_literal,
+        .jstring_literal,
         .kw_return,
     });
+}
+
+test "J 字符串是单个词法单元且不与标识符混合" {
+    // `J` 后面不是双引号时仍是普通标识符的开头
+    try expectSingleToken("J", .identifier);
+    try expectSingleToken("Json", .identifier);
+
+    // 小写 `j` 不是 J 字符串前缀：`j"x"` 仍是标识符加字符串
+    const lower = try collectTokens(std.testing.allocator, "j\"x\"");
+    defer std.testing.allocator.free(lower);
+    try verify_token_kind(lower, &.{ .identifier, .string_literal });
+
+    // 前后可拼接标识符与运算符
+    const tokens = try collectTokens(std.testing.allocator, "x=J\"a{x}b\"\n");
+    defer std.testing.allocator.free(tokens);
+    try verify_token_kind(tokens, &.{ .identifier, .assign, .jstring_literal, .nl });
+
+    // 含空字符串与转义序列
+    try expectSingleToken("J\"\"", .jstring_literal);
+    try expectSingleToken("J\"a\\\"b\"", .jstring_literal);
+    try expectSingleToken("J\"\\u{4e2d}\"", .jstring_literal);
+
+    // `${...}` 不做插值：整段属于同一个字符串，遇到引号即结束
+    try expectSingleToken("J\"a${b}c\"", .jstring_literal);
+
+    // 未闭合与含非法转义时按字符串规则降为 `illegal`
+    try expectSingleToken("J\"abc", .illegal);
+    try expectSingleToken("J\"a\\qb\"", .illegal);
+
+    // 未闭合时停在换行之前，下一行继续词法分析
+    var lexer = try Lexer.new("J\"abc\ndef");
+    try std.testing.expectEqual(TokenTag.illegal, (try lexer.gen()).tag);
+    try std.testing.expectEqual(TokenTag.nl, (try lexer.gen()).tag);
+    try std.testing.expectEqual(TokenTag.identifier, (try lexer.gen()).tag);
 }
 
 test "反引号原始标识符与包名标识符" {

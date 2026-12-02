@@ -5,6 +5,8 @@
 //! 单个文件的表示：内容缓冲、附加信息、换行缓存、两个内存池，以及文件的可编辑性。
 
 const std = @import("std");
+const Edit = @import("Edit.zig");
+const FileId = @import("FileId.zig").FileId;
 const LineIndex = @import("LineIndex.zig").LineIndex;
 
 /// 文件的附加信息。
@@ -102,19 +104,40 @@ pub const FileType = enum { Source, Header };
 
 /// 文件的可编辑性。
 ///
-/// 两类文件的存储形状完全相同，差别只在于 `Source.applyEdits` 的入口检查，因此相互
-/// 转换只需要修改一个字段，不需要重建内容或丢弃换行缓存。
+/// 三类文件的存储形状完全相同，差别只在于 `Source.applyEdits` 的入口检查，因此工作区
+/// 与外部文件相互转换只需要修改一个字段，不需要重建内容或丢弃换行缓存。合成源没有
+/// 磁盘来源，只由 `Source.addExpansion` 创建，内容在删除之前不变。
 pub const FileKind = enum {
     /// 工作区文件，允许应用 Edit。
     workspace,
     /// 非工作区文件，内容在程序运行期间不变。只允许从磁盘载入或在创建时给定内容。
     external,
+    /// 宏展开产物构成的合成源，内容由 `Source.addExpansion` 给定，禁止编辑。
+    expansion,
+};
+
+/// 合成源的来源记录：哪个调用点、哪个宏、同一文件内的第几次展开。
+///
+/// `macro_name` 指向 `File.arena` 内的副本，随文件释放；其余字段是值类型。
+pub const ExpansionOrigin = struct {
+    /// 调用点文件。
+    file: FileId,
+    /// 根调用在调用点文件中的区间。
+    call_range: Edit.TextRange,
+    /// 宏全名（`a.b.Foo`）。
+    macro_name: []const u8,
+    /// 同一调用点文件内的展开序号。
+    expansion_id: u32,
 };
 
 /// 单个文件。由 `Source` 独占持有，文本写入只能通过 `Source.applyEdits`，
 /// 两个内存池分别通过 `allocator` 与 `contractAlloc`/`contractDupe` 写入。
 pub const File = struct {
     kind: FileKind,
+    /// 合成源的来源记录；工作区文件与外部文件为 null。
+    ///
+    /// `macro_name` 分配在本文件的 `arena` 中，`deinit` 随内存池一并释放。
+    origin: ?ExpansionOrigin = null,
     /// 规范化之后的绝对路径；未关联磁盘的工作区文件为 null。非空时与
     /// `Source.path_index` 中的键是同一块内存。
     path: ?[]const u8 = null,

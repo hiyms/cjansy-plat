@@ -1364,7 +1364,7 @@ pub const Lowerer = struct {
             defer call_path.deinit(self.gpa);
             var has_bang = false;
             var attr_range: ?TextRange = null;
-            var input_range: ?TextRange = null;
+            var scan: MacroCallScan = .{};
             var inner_ctor: ?*const EnumVariant = null;
 
             var offset = start_offset;
@@ -1380,15 +1380,17 @@ pub const Lowerer = struct {
                 } else if (child.kind == .macro_attributes) {
                     attr_range = trimmedRange(child, c_start);
                 } else if (child.kind == .macro_input) {
-                    input_range = trimmedRange(child, c_start);
+                    scan.recordInput(child, c_start);
                 } else if (child.kind == .enum_constructor or child.kind == .macro_expand_decl) {
                     inner_ctor = try self.lowerEnumVariantNode(child, c_start);
+                    scan.recordWrapped(child, c_start);
                 }
             }
             const r = trimmedRange(green, start_offset);
             if (call_path.items.len == 0) {
                 try call_path.append(self.gpa, emptyNameAt(r.start));
             }
+            const input = scan.finish(if (inner_ctor) |ctor| ctor.range() else null);
             break :blk .{ .macro_call = .{
                 .id = id,
                 .annotations = try self.arena.dupe(Annotation, annos.items),
@@ -1396,7 +1398,8 @@ pub const Lowerer = struct {
                     .path = try self.arena.dupe(Name, call_path.items),
                     .has_bang = has_bang,
                     .attributes = attr_range,
-                    .input = input_range,
+                    .input = input.input,
+                    .has_parenthesis = input.has_parenthesis,
                 },
                 .constructor = inner_ctor,
                 .range = r,
@@ -2022,7 +2025,7 @@ pub const Lowerer = struct {
 
         var has_bang = false;
         var attr_range: ?TextRange = null;
-        var input_range: ?TextRange = null;
+        var scan: MacroCallScan = .{};
         var wrapped: ?*const HirItem = null;
 
         var offset = start_offset;
@@ -2038,9 +2041,10 @@ pub const Lowerer = struct {
             } else if (child.kind == .macro_attributes) {
                 attr_range = trimmedRange(child, c_start);
             } else if (child.kind == .macro_input) {
-                input_range = trimmedRange(child, c_start);
+                scan.recordInput(child, c_start);
             } else if (isDeclOrWrappedDecl(child)) {
                 wrapped = try self.lowerItemNode(child, c_start);
+                scan.recordWrapped(child, c_start);
             }
         }
 
@@ -2048,6 +2052,7 @@ pub const Lowerer = struct {
         if (call_path.items.len == 0) {
             try call_path.append(self.gpa, emptyNameAt(r.start));
         }
+        const input = scan.finish(if (wrapped) |item| item.range() else null);
         return .{
             .id = id,
             .annotations = try self.arena.dupe(Annotation, annos.items),
@@ -2055,7 +2060,8 @@ pub const Lowerer = struct {
                 .path = try self.arena.dupe(Name, call_path.items),
                 .has_bang = has_bang,
                 .attributes = attr_range,
-                .input = input_range,
+                .input = input.input,
+                .has_parenthesis = input.has_parenthesis,
             },
             .wrapped = wrapped,
             .range = r,
@@ -2254,7 +2260,7 @@ pub const Lowerer = struct {
 
         var has_bang = false;
         var attr_range: ?TextRange = null;
-        var input_range: ?TextRange = null;
+        var scan: MacroCallScan = .{};
         var inner_param: ?*const Param = null;
 
         var offset = start_offset;
@@ -2270,9 +2276,10 @@ pub const Lowerer = struct {
             } else if (child.kind == .macro_attributes) {
                 attr_range = trimmedRange(child, c_start);
             } else if (child.kind == .macro_input) {
-                input_range = trimmedRange(child, c_start);
+                scan.recordInput(child, c_start);
             } else if (child.kind == .func_param or child.kind == .macro_expand_param) {
                 inner_param = try self.lowerParamNode(child, c_start);
+                scan.recordWrapped(child, c_start);
             }
         }
 
@@ -2280,13 +2287,15 @@ pub const Lowerer = struct {
         if (call_path.items.len == 0) {
             try call_path.append(self.gpa, emptyNameAt(r.start));
         }
+        const input = scan.finish(if (inner_param) |param| param.range() else null);
         return .{
             .annotations = try self.arena.dupe(Annotation, annos.items),
             .call = .{
                 .path = try self.arena.dupe(Name, call_path.items),
                 .has_bang = has_bang,
                 .attributes = attr_range,
-                .input = input_range,
+                .input = input.input,
+                .has_parenthesis = input.has_parenthesis,
             },
             .param = inner_param,
             .range = r,
@@ -3055,6 +3064,13 @@ pub const Lowerer = struct {
             .rune_literal => try self.lowerRuneLit(id, green.tokenText() orelse "", false, r),
             .rune_byte_literal => try self.lowerRuneLit(id, green.tokenText() orelse "", true, r),
             .string_literal => .{ .string_lit = .{
+                .id = id,
+                .text = green.tokenText() orelse "",
+                .kind = .single,
+                .range = r,
+            } },
+            // `J"..."` 与普通单行字符串同为单行字符串字面量，`text` 保留源码全文（含 `J` 前缀）。
+            .jstring_literal => .{ .string_lit = .{
                 .id = id,
                 .text = green.tokenText() orelse "",
                 .kind = .single,
@@ -4520,7 +4536,7 @@ pub const Lowerer = struct {
 
         var has_bang = false;
         var attr_range: ?TextRange = null;
-        var input_range: ?TextRange = null;
+        var scan: MacroCallScan = .{};
         var inner: ?*const HirExpr = null;
 
         var offset = start_offset;
@@ -4534,9 +4550,10 @@ pub const Lowerer = struct {
             } else if (child.kind == .macro_attributes) {
                 attr_range = trimmedRange(child, c_start);
             } else if (child.kind == .macro_input) {
-                input_range = trimmedRange(child, c_start);
+                scan.recordInput(child, c_start);
             } else if (child.kind == .macro_expand_expr) {
                 inner = try self.lowerExprNode(child, c_start);
+                scan.recordWrapped(child, c_start);
             }
         }
 
@@ -4544,13 +4561,15 @@ pub const Lowerer = struct {
         if (call_path.items.len == 0) {
             try call_path.append(self.gpa, emptyNameAt(r.start));
         }
+        const input = scan.finish(if (inner) |expr| expr.range() else null);
         return .{
             .id = id,
             .call = .{
                 .path = try self.arena.dupe(Name, call_path.items),
                 .has_bang = has_bang,
                 .attributes = attr_range,
-                .input = input_range,
+                .input = input.input,
+                .has_parenthesis = input.has_parenthesis,
             },
             .inner = inner,
             .range = r,
@@ -4919,6 +4938,62 @@ fn findLastNonTriviaEnd(node: *const GreenNode, start_offset: u32) ?u32 {
     return null;
 }
 
+/// 宏调用 `input` 与 `has_parenthesis` 的扫描状态，由声明、形参、枚举构造器与表达式四个
+/// 宏调用构造点共用。
+///
+/// `@M(...)` 由 `recordInput` 记录 `macro_input` 子节点；`@M <被修饰节点>` 没有括号，
+/// 由 `recordWrapped` 把被修饰节点自身的区间当作输入。
+///
+/// 不变式：`has_parenthesis == false` 时 `input` 就是被修饰节点的区间。`finish` 用调用方
+/// 实际降低出的被修饰节点区间校验它，新增构造点漏写 `recordWrapped` 会在 Debug/ReleaseSafe 下立即失败。
+const MacroCallScan = struct {
+    /// `macro_input` 的区间；无括号形态下是被修饰节点的区间。
+    input: ?TextRange = null,
+    /// 是否写成 `@M(...)` 的括号形式。
+    has_parenthesis: bool = false,
+
+    /// 记录带括号的 `macro_input` 区间，并把调用标记为括号形态。
+    ///
+    /// 指针内存约定：`node` 仅作只读借用。
+    inline fn recordInput(self: *MacroCallScan, node: *const GreenNode, start_offset: u32) void {
+        self.input = trimmedRange(node, start_offset);
+        self.has_parenthesis = true;
+    }
+
+    /// 记录被修饰节点（声明、形参、枚举构造器或表达式）的区间；无括号形态下它同时是宏输入，
+    /// 首个被修饰节点优先。
+    ///
+    /// 指针内存约定：`node` 仅作只读借用。
+    inline fn recordWrapped(self: *MacroCallScan, node: *const GreenNode, start_offset: u32) void {
+        if (self.input == null) self.input = trimmedRange(node, start_offset);
+    }
+
+    /// 校验不变式并返回 `common.MacroCall` 的 `input` 与 `has_parenthesis` 字段。
+    ///
+    /// `wrapped` 是本次实际降低出的被修饰节点区间（无被修饰节点时为 null），作为不变式的
+    /// 独立依据：无括号形态下 `input` 必须与它相同，有被修饰节点却没有输入即构造点漏写。
+    fn finish(self: MacroCallScan, wrapped: ?TextRange) MacroCallInput {
+        if (!self.has_parenthesis) {
+            if (wrapped) |w| {
+                std.debug.assert(self.input != null);
+                std.debug.assert(self.input.?.start == w.start and self.input.?.end == w.end);
+            } else {
+                // 没有括号也没有被修饰节点（解析残缺）时不能凭空造出输入。
+                std.debug.assert(self.input == null);
+            }
+        }
+        return .{ .input = self.input, .has_parenthesis = self.has_parenthesis };
+    }
+};
+
+/// `MacroCallScan.finish` 返回的宏调用输入字段。
+const MacroCallInput = struct {
+    /// `macro_input` 的区间；无括号形态下是被修饰节点的区间。
+    input: ?TextRange,
+    /// 是否写成 `@M(...)` 的括号形式。
+    has_parenthesis: bool,
+};
+
 /// 判定叶子标签是否可作为常规名字或包名段提取。
 inline fn isNameTokenKind(kind: SyntaxKind) bool {
     return kind == .identifier or kind == .package_identifier;
@@ -5177,6 +5252,7 @@ inline fn isExprSyntaxKind(kind: SyntaxKind) bool {
         .rune_literal,
         .rune_byte_literal,
         .string_literal,
+        .jstring_literal,
         .multiline_string,
         .multiline_raw_string,
         .bool_literal,
@@ -5791,6 +5867,36 @@ test "单引号字符串保持 string_lit、真正 Rune 字面量解码与 singl
     try std.testing.expectEqual(@as(?u21, null), singleQuotedChar("a"));
 }
 
+test "J 字符串降低为单行 string_lit 且保留源码全文" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\func f() {
+        \\    let a = J"x"
+        \\    let b = J"a${b}c"
+        \\}
+    ;
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFile(gpa, alloc, stree, &map);
+    try std.testing.expectEqual(@as(usize, 0), lowered.diagnostics.len);
+
+    const body = lowered.hir_file.items[0].func.body.?;
+    const a = body.stmts[0].binding.init.?;
+    try std.testing.expectEqual(.string_lit, std.meta.activeTag(a.*));
+    try std.testing.expectEqual(StrKind.single, a.string_lit.kind);
+    try std.testing.expectEqualStrings("J\"x\"", a.string_lit.text);
+
+    // `J"..."` 不做插值，整段源码都留在同一个 string_lit 里
+    const b = body.stmts[1].binding.init.?;
+    try std.testing.expectEqual(.string_lit, std.meta.activeTag(b.*));
+    try std.testing.expectEqual(StrKind.single, b.string_lit.kind);
+    try std.testing.expectEqualStrings("J\"a${b}c\"", b.string_lit.text);
+}
+
 test "调用与下标在圆括号包裹 base 时记录 base_parenthesized" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -6287,4 +6393,56 @@ test "if 条件的 && 链保留 let 解构表达式并登记模式与值节点" 
 
     // let 解构节点已登记到项内节点池
     try std.testing.expectEqual(ld, fn_li.expr(ld.id).?.let_destructor);
+}
+
+test "宏调用 input 扫描：四个构造点的无括号输入覆盖被修饰节点" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\@DeclM
+        \\func fromMacro(): Unit {}
+        \\enum Color {
+        \\    | @VariantM Red
+        \\}
+        \\func params(@ParamM x: Int64): Unit {}
+        \\func chain(): Int64 {
+        \\    let v = @OuterM @InnerM(1)
+        \\    0
+        \\}
+    ;
+
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFile(gpa, alloc, stree, &map);
+    try std.testing.expectEqual(@as(usize, 0), lowered.diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 4), lowered.hir_file.items.len);
+
+    // 1. 声明位置：`@DeclM` 修饰 `func fromMacro`，input 就是被修饰声明的区间
+    const decl_call = lowered.hir_file.items[0].macro_expand;
+    try std.testing.expect(!decl_call.call.has_parenthesis);
+    try std.testing.expectEqual(decl_call.wrapped.?.range(), decl_call.call.input.?);
+
+    // 2. 枚举构造器位置：`| @VariantM Red`，input 是被修饰构造器的区间
+    const variant_call = lowered.hir_file.items[1].enum_.variants[0].macro_call;
+    try std.testing.expect(!variant_call.call.has_parenthesis);
+    try std.testing.expectEqual(variant_call.constructor.?.range(), variant_call.call.input.?);
+
+    // 3. 形参位置：`@ParamM x: Int64`，input 是被修饰形参的区间
+    const param_call = lowered.hir_file.items[2].func.params[0].macro_call;
+    try std.testing.expect(!param_call.call.has_parenthesis);
+    try std.testing.expectEqual(param_call.param.?.range(), param_call.call.input.?);
+
+    // 4. 表达式位置：链式 `@OuterM @InnerM(1)`，外层 input 是内层宏调用表达式的区间，
+    //    内层是括号形态，input 是 `macro_input` 的区间。
+    const body = lowered.hir_file.items[3].func.body.?;
+    const outer_call = body.stmts[0].binding.init.?.macro_call;
+    try std.testing.expect(!outer_call.call.has_parenthesis);
+    try std.testing.expectEqual(outer_call.inner.?.range(), outer_call.call.input.?);
+    const inner_call = outer_call.inner.?.macro_call;
+    try std.testing.expect(inner_call.call.has_parenthesis);
+    try std.testing.expect(inner_call.call.input != null);
+    try std.testing.expect(inner_call.call.input.?.len() < inner_call.range.len());
 }

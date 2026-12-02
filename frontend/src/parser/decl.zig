@@ -31,6 +31,8 @@ pub const DeclScope = enum {
     extend_body,
     foreign_block,
     local_block,
+    /// 片段解析使用：不限定声明类别与修饰符，对应编译器的 `UNKNOWN_SCOPE`。
+    unknown,
 };
 
 /// 解析整个源文件，构建最外层 `source_file` 节点并无损覆盖全部词法单元。
@@ -122,10 +124,12 @@ pub fn isAnnotationFollowedByDeclAt(p: *const Parser, start_idx: usize) bool {
 }
 
 /// 只读判断当前是否位于 `features { ... }` 特性声明头部，允许前置内置注解（如 `@NonProduct`）。
+///
+/// `features` 是词法阶段产出的上下文关键字（编译器 `LookupKeyword` 同样无条件产出
+/// `TokenKind::FEATURES`），因此这里按标签判定，不再按标识符文本判定。
 fn isFeaturesDirectiveStart(p: *const Parser) bool {
     const idx = skipLeadingBuiltinAnnotationsIndex(p, p.sig_idx);
-    if (idx >= p.tokens.len or p.tokens[idx].tag != .identifier) return false;
-    if (!std.mem.eql(u8, p.tokenText(p.tokens[idx]), "features")) return false;
+    if (idx >= p.tokens.len or p.tokens[idx].tag != .kw_features) return false;
     const next = p.nextSignificantIndex(idx + 1, true);
     return next < p.tokens.len and p.tokens[next].tag == .l_curl;
 }
@@ -481,7 +485,11 @@ pub fn parseAnnotation(p: *Parser) std.mem.Allocator.Error!void {
 
     try p.startNode(.annotation);
     try p.emitLeadingTrivia(false);
-    _ = try p.expect(.at);
+    if (p.at(.at_excl)) {
+        try p.bump();
+    } else {
+        _ = try p.expect(.at);
+    }
     _ = try p.expectIdent();
     while (p.at(.dot)) {
         try p.bump();
@@ -544,7 +552,10 @@ fn isConstModifierAtIndex(p: *const Parser, const_idx: usize, scope: DeclScope) 
                 if (scope == .local_block and tok.tag != .kw_unsafe) return false;
                 idx = p.nextSignificantIndex(idx + 1, true);
             },
-            .identifier => {
+            .identifier,
+            .kw_common,
+            .kw_specific,
+            => {
                 const text = p.tokenText(tok);
                 if (scope != .local_block and
                     (std.mem.eql(u8, text, "common") or std.mem.eql(u8, text, "specific")))
@@ -637,7 +648,7 @@ fn isModifierAtIndex(p: *const Parser, idx: usize, scope: DeclScope) bool {
         .kw_operator,
         => true,
         .kw_const => isConstModifierAtIndex(p, idx, scope),
-        .identifier => blk: {
+        .identifier, .kw_common, .kw_specific => blk: {
             switch (classifyIdentModifier(p.tokenText(tok))) {
                 .common, .specific => {
                     if (in_type_body) {
@@ -657,7 +668,11 @@ fn isModifierAtIndex(p: *const Parser, idx: usize, scope: DeclScope) bool {
     };
 }
 
-/// 消费声明修饰符序列，其中 `common` / `specific` 按上下文关键字发射为对应 `SyntaxKind`。
+/// 消费声明修饰符序列。
+///
+/// `common`、`specific` 一般已由词法阶段带 `kw_common`、`kw_specific` 标签到达，`bump` 直接
+/// 按该 `SyntaxKind` 发射；对外部传入的标识符形态（与 `late` 同形）仍统一改写为对应标签，
+/// 使降低阶段只在一处识别这些上下文修饰符。
 fn parseDeclModifiers(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
     while (true) {
         const idx = p.sig_idx;
@@ -736,9 +751,14 @@ fn isDeclStartTag(tag: TokenTag) bool {
 
 /// 只读判断物理下标 `idx` 处的标识符是否作为 `common`、`specific` 或 `late` 修饰符使用。
 ///
-/// 这三个词是上下文关键字，只有后面紧跟声明时才视为修饰符，避免把同名变量当成修饰符。
+/// 这三个词是上下文关键字：`common`、`specific` 由词法阶段产出对应标签，`late` 仍是普通
+/// 标识符；三者只有后面紧跟声明时才视为修饰符，避免把同名变量当成修饰符。
 fn isContextModifierAt(p: *const Parser, idx: usize) bool {
-    if (idx >= p.tokens.len or p.tokens[idx].tag != .identifier) return false;
+    if (idx >= p.tokens.len) return false;
+    switch (p.tokens[idx].tag) {
+        .identifier, .kw_common, .kw_specific => {},
+        else => return false,
+    }
     const text = p.tokenText(p.tokens[idx]);
     const next = p.nextSignificantIndex(idx + 1, true);
     if (next >= p.tokens.len) return false;
@@ -823,7 +843,7 @@ fn isModifierTokenAt(p: *const Parser, idx: usize) bool {
             break :blk next < p.tokens.len and
                 (p.tokens[next].tag == .kw_func or p.tokens[next].tag == .kw_init);
         },
-        .identifier => isContextModifierAt(p, idx),
+        .identifier, .kw_common, .kw_specific => isContextModifierAt(p, idx),
         else => false,
     };
 }
@@ -917,6 +937,10 @@ pub inline fn isLocalDeclStart(p: *const Parser) bool {
 /// 只读判定声明类别是否允许出现在给定作用域，依据 `cangjie_spec` 中各声明体的成员列表；
 /// `foreign` 块按 `Chapter_13_Interop.md` 只接受函数声明。
 fn declAllowedInScope(kind: SyntaxKind, scope: DeclScope) bool {
+    if (scope == .unknown) return switch (kind) {
+        .import_spec, .package_header => false,
+        else => true,
+    };
     return switch (kind) {
         .class_decl, .interface_decl => scope == .top_level,
         .struct_decl, .enum_decl, .type_alias_decl, .extend_decl => scope == .top_level,
@@ -924,7 +948,7 @@ fn declAllowedInScope(kind: SyntaxKind, scope: DeclScope) bool {
         .main_decl, .macro_decl, .foreign_decl => scope == .top_level,
         .var_decl => switch (scope) {
             .top_level, .class_body, .struct_body, .local_block => true,
-            .interface_body, .enum_body, .extend_body, .foreign_block => false,
+            else => false,
         },
         .prop_decl => switch (scope) {
             .class_body, .struct_body, .interface_body, .enum_body, .extend_body => true,
@@ -940,7 +964,10 @@ fn declAllowedInScope(kind: SyntaxKind, scope: DeclScope) bool {
 
 /// 只读判定修饰符在声明类别与作用域下是否可用；修饰符组合规则由语义阶段检查。
 fn modifierAllowedInDecl(kind: SyntaxKind, scope: DeclScope, tag: TokenTag) bool {
-    if (tag == .identifier) return true;
+    // `common`、`specific` 与 `late` 属于上下文关键字，兼容性交由语义阶段判定。
+    if (tag == .identifier or tag == .kw_common or tag == .kw_specific) return true;
+    // 片段解析不限定修饰符，交由语义阶段判定。
+    if (scope == .unknown) return true;
     // 接口成员不允许 protected、internal 与 private；public 只产生告警
     if ((kind == .func_decl or kind == .prop_decl) and scope == .interface_body) {
         switch (tag) {
@@ -1008,6 +1035,7 @@ fn varModifierAllowed(tag: TokenTag, scope: DeclScope) bool {
             else => false,
         },
         .foreign_block, .interface_body, .enum_body, .extend_body, .local_block => false,
+        .unknown => true,
     };
 }
 
@@ -1042,17 +1070,23 @@ fn declParseScope(scope: DeclScope, kind: SyntaxKind) DeclScope {
 
 /// 按已确定的声明类别解析声明节点本身。
 fn parseDeclNode(p: *Parser, scope: DeclScope, kind: SyntaxKind) std.mem.Allocator.Error!void {
+    // 片段解析的未知作用域按声明类别退到最宽松的具体作用域：顶层声明按 `top_level`
+    //（包裹的宏调用因此能接受类声明），其余成员性质声明按类体。
+    const body_scope: DeclScope = if (scope == .unknown) switch (kind) {
+        .class_decl, .struct_decl, .enum_decl, .interface_decl, .type_alias_decl, .extend_decl, .macro_decl, .foreign_decl, .main_decl, .macro_expand_decl => .top_level,
+        else => .class_body,
+    } else scope;
     switch (kind) {
-        .macro_expand_decl => try parseMacroExpandDecl(p, scope),
+        .macro_expand_decl => try parseMacroExpandDecl(p, body_scope),
         .class_decl => try parseClassDecl(p),
         .interface_decl => try parseInterfaceDecl(p),
         .struct_decl => try parseStructDecl(p),
         .enum_decl => try parseEnumDecl(p),
         .extend_decl => try parseExtendDecl(p),
-        .func_decl => try parseFuncDecl(p, scope),
+        .func_decl => try parseFuncDecl(p, body_scope),
         .main_decl => try parseMainDecl(p),
         .macro_decl => try parseMacroDecl(p),
-        .var_decl => try parseVarDecl(p, scope),
+        .var_decl => try parseVarDecl(p, body_scope),
         .prop_decl => try parsePropDecl(p),
         .type_alias_decl => try parseTypeAliasDecl(p),
         .init_decl => try parseInitDecl(p),
@@ -1408,6 +1442,8 @@ fn parseFuncDecl(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
     try parseDeclModifiers(p, scope);
     _ = try p.expect(.kw_func);
 
+    // `operator func` 必须紧跟运算符符号或运算符名称；拿不到符号时与编译器
+    // `ExpectOperatorIdentifier`（`ParseDecl.cpp`）一致，报 `expected_identifier`。
     if (p.peek().isIdentLike()) {
         try p.bumpAs(.identifier);
     } else if (!try eatOverloadableOperator(p)) {
