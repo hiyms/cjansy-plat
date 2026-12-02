@@ -1,0 +1,242 @@
+{
+  "base": {
+    "begin": {
+      "file_id": 1,
+      "line": 1,
+      "column": 1
+    },
+    "end": {
+      "file_id": 1,
+      "line": 1,
+      "column": 24
+    },
+    "ast_kind": "class_decl"
+  },
+  "root_type": "DECL",
+  "root": {
+    "base": {
+      "base": {
+        "begin": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "end": {
+          "file_id": 1,
+          "line": 1,
+          "column": 24
+        },
+        "ast_kind": "class_decl"
+      },
+      "identifier": "A",
+      "identifier_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 7
+      },
+      "keyword_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "isConst": false
+    },
+    "decl_type": "CLASS_DECL",
+    "decl": {
+      "base": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 1
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 24
+          },
+          "ast_kind": "class_decl"
+        },
+        "identifier": "A",
+        "identifier_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 7
+        },
+        "keyword_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "isConst": false
+      },
+      "body": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 8
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 24
+          },
+          "ast_kind": "class_body"
+        },
+        "left_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 9
+        },
+        "decls": [
+          {
+            "base": {
+              "base": {
+                "begin": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 10
+                },
+                "end": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 22
+                },
+                "ast_kind": "func_decl"
+              },
+              "identifier": "f",
+              "identifier_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 16
+              },
+              "keyword_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 11
+              },
+              "isConst": false
+            },
+            "decl_type": "FUNC_DECL",
+            "decl": {
+              "base": {
+                "base": {
+                  "begin": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 10
+                  },
+                  "end": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 22
+                  },
+                  "ast_kind": "func_decl"
+                },
+                "identifier": "f",
+                "identifier_pos": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 16
+                },
+                "keyword_pos": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 11
+                },
+                "isConst": false
+              },
+              "left_paren_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 17
+              },
+              "right_paren_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 18
+              },
+              "func_body": {
+                "base": {
+                  "begin": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 10
+                  },
+                  "end": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 22
+                  },
+                  "ast_kind": "func_body"
+                },
+                "param_list": {
+                  "base": {
+                    "begin": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 17
+                    },
+                    "end": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 19
+                    },
+                    "ast_kind": "func_param_list"
+                  },
+                  "left_paren_pos": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 17
+                  },
+                  "right_paren_pos": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 18
+                  }
+                },
+                "has_body": true,
+                "body": {
+                  "base": {
+                    "begin": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 19
+                    },
+                    "end": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 22
+                    },
+                    "ast_kind": "block"
+                  },
+                  "left_curl_pos": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 20
+                  },
+                  "right_curl_pos": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 21
+                  },
+                  "is_unsafe": false
+                }
+              },
+              "is_setter": false,
+              "is_getter": false,
+              "op_kind": 162,
+              "isEnumConstruct": false
+            }
+          }
+        ],
+        "right_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 23
+        }
+      }
+    }
+  }
+}

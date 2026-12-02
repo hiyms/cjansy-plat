@@ -1,0 +1,361 @@
+{
+  "base": {
+    "begin": {
+      "file_id": 1,
+      "line": 1,
+      "column": 1
+    },
+    "end": {
+      "file_id": 1,
+      "line": 1,
+      "column": 31
+    },
+    "ast_kind": "if_expr"
+  },
+  "root_type": "EXPR",
+  "root": {
+    "base": {
+      "begin": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "end": {
+        "file_id": 1,
+        "line": 1,
+        "column": 31
+      },
+      "ast_kind": "if_expr"
+    },
+    "expr_type": "IF_EXPR",
+    "expr": {
+      "base": {
+        "begin": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "end": {
+          "file_id": 1,
+          "line": 1,
+          "column": 31
+        },
+        "ast_kind": "if_expr"
+      },
+      "if_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "cond_expr": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 5
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 6
+          },
+          "ast_kind": "ref_expr"
+        },
+        "expr_type": "REF_EXPR",
+        "expr": {
+          "base": {
+            "begin": {
+              "file_id": 1,
+              "line": 1,
+              "column": 5
+            },
+            "end": {
+              "file_id": 1,
+              "line": 1,
+              "column": 6
+            },
+            "ast_kind": "ref_expr"
+          },
+          "ref": {
+            "identifier": "a",
+            "identifier_pos": {
+              "file_id": 1,
+              "line": 1,
+              "column": 5
+            }
+          },
+          "is_this": false,
+          "is_super": false,
+          "is_quote_dollar": false
+        }
+      },
+      "body": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 7
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 13
+          },
+          "ast_kind": "block"
+        },
+        "left_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 8
+        },
+        "body": [
+          {
+            "base": {
+              "begin": {
+                "file_id": 1,
+                "line": 1,
+                "column": 10
+              },
+              "end": {
+                "file_id": 1,
+                "line": 1,
+                "column": 11
+              },
+              "ast_kind": "lit_const_expr"
+            },
+            "root_type": "EXPR",
+            "root": {
+              "base": {
+                "begin": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 10
+                },
+                "end": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 11
+                },
+                "ast_kind": "lit_const_expr"
+              },
+              "expr_type": "LIT_CONST_EXPR",
+              "expr": {
+                "base": {
+                  "begin": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 10
+                  },
+                  "end": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 11
+                  },
+                  "ast_kind": "lit_const_expr"
+                },
+                "literal": "1",
+                "literal_const_kind": 0,
+                "delimiter_num": 0,
+                "string_kind": 0,
+                "is_single_quote": false
+              }
+            }
+          }
+        ],
+        "right_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 12
+        },
+        "is_unsafe": false
+      },
+      "has_else": true,
+      "else_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 14
+      },
+      "else_body": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 18
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 31
+          },
+          "ast_kind": "if_expr"
+        },
+        "expr_type": "IF_EXPR",
+        "expr": {
+          "base": {
+            "begin": {
+              "file_id": 1,
+              "line": 1,
+              "column": 18
+            },
+            "end": {
+              "file_id": 1,
+              "line": 1,
+              "column": 31
+            },
+            "ast_kind": "if_expr"
+          },
+          "if_pos": {
+            "file_id": 1,
+            "line": 1,
+            "column": 19
+          },
+          "cond_expr": {
+            "base": {
+              "begin": {
+                "file_id": 1,
+                "line": 1,
+                "column": 23
+              },
+              "end": {
+                "file_id": 1,
+                "line": 1,
+                "column": 24
+              },
+              "ast_kind": "ref_expr"
+            },
+            "expr_type": "REF_EXPR",
+            "expr": {
+              "base": {
+                "begin": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 23
+                },
+                "end": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 24
+                },
+                "ast_kind": "ref_expr"
+              },
+              "ref": {
+                "identifier": "b",
+                "identifier_pos": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 23
+                }
+              },
+              "is_this": false,
+              "is_super": false,
+              "is_quote_dollar": false
+            }
+          },
+          "body": {
+            "base": {
+              "begin": {
+                "file_id": 1,
+                "line": 1,
+                "column": 25
+              },
+              "end": {
+                "file_id": 1,
+                "line": 1,
+                "column": 31
+              },
+              "ast_kind": "block"
+            },
+            "left_curl_pos": {
+              "file_id": 1,
+              "line": 1,
+              "column": 26
+            },
+            "body": [
+              {
+                "base": {
+                  "begin": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 28
+                  },
+                  "end": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 29
+                  },
+                  "ast_kind": "lit_const_expr"
+                },
+                "root_type": "EXPR",
+                "root": {
+                  "base": {
+                    "begin": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 28
+                    },
+                    "end": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 29
+                    },
+                    "ast_kind": "lit_const_expr"
+                  },
+                  "expr_type": "LIT_CONST_EXPR",
+                  "expr": {
+                    "base": {
+                      "begin": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 28
+                      },
+                      "end": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 29
+                      },
+                      "ast_kind": "lit_const_expr"
+                    },
+                    "literal": "2",
+                    "literal_const_kind": 0,
+                    "delimiter_num": 0,
+                    "string_kind": 0,
+                    "is_single_quote": false
+                  }
+                }
+              }
+            ],
+            "right_curl_pos": {
+              "file_id": 1,
+              "line": 1,
+              "column": 30
+            },
+            "is_unsafe": false
+          },
+          "has_else": false,
+          "isElseIf": false,
+          "left_paren_pos": {
+            "file_id": 1,
+            "line": 1,
+            "column": 22
+          },
+          "right_paren_pos": {
+            "file_id": 1,
+            "line": 1,
+            "column": 24
+          }
+        }
+      },
+      "isElseIf": true,
+      "left_paren_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 4
+      },
+      "right_paren_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 6
+      }
+    }
+  }
+}

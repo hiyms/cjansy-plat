@@ -1,0 +1,29 @@
+.{
+    .name = .macro_rt,
+    .version = "0.0.0",
+    .fingerprint = 0x40bbc380564cf6b9,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .common = .{
+            .path = "../common",
+        },
+        .frontend = .{
+            .path = "../frontend",
+        },
+        .zfbs = .{
+            .path = "../zfbs",
+        },
+        // `std.ast` 的 C ABI 单一来源（`macro-shim/src/ffi_abi.zig`）：钩子表布局与
+        // `CJ_*` 签名只此一份，转发层与 worker 侧引用同一个模块。
+        .macro_shim = .{
+            .path = "../macro-shim",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "schema",
+        "src",
+        "tests",
+    },
+}

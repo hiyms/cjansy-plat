@@ -1,0 +1,206 @@
+{
+  "base": {
+    "begin": {
+      "file_id": 1,
+      "line": 1,
+      "column": 1
+    },
+    "end": {
+      "file_id": 1,
+      "line": 1,
+      "column": 25
+    },
+    "ast_kind": "class_decl"
+  },
+  "root_type": "DECL",
+  "root": {
+    "base": {
+      "base": {
+        "begin": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "end": {
+          "file_id": 1,
+          "line": 1,
+          "column": 25
+        },
+        "ast_kind": "class_decl"
+      },
+      "identifier": "A",
+      "identifier_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 7
+      },
+      "keyword_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "isConst": false
+    },
+    "decl_type": "CLASS_DECL",
+    "decl": {
+      "base": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 1
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 25
+          },
+          "ast_kind": "class_decl"
+        },
+        "identifier": "A",
+        "identifier_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 7
+        },
+        "keyword_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "isConst": false
+      },
+      "body": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 8
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 25
+          },
+          "ast_kind": "class_body"
+        },
+        "left_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 9
+        },
+        "decls": [
+          {
+            "base": {
+              "base": {
+                "begin": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 10
+                },
+                "end": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 23
+                },
+                "ast_kind": "var_decl"
+              },
+              "identifier": "x",
+              "identifier_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 15
+              },
+              "keyword_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 11
+              },
+              "isConst": false
+            },
+            "decl_type": "VAR_DECL",
+            "decl": {
+              "base": {
+                "base": {
+                  "begin": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 10
+                  },
+                  "end": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 23
+                  },
+                  "ast_kind": "var_decl"
+                },
+                "identifier": "x",
+                "identifier_pos": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 15
+                },
+                "keyword_pos": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 11
+                },
+                "isConst": false
+              },
+              "type": {
+                "base": {
+                  "base": {
+                    "begin": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 17
+                    },
+                    "end": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 23
+                    },
+                    "ast_kind": "primitive_type"
+                  }
+                },
+                "type_type": "PRIMITIVE_TYPE",
+                "type": {
+                  "base": {
+                    "base": {
+                      "begin": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 17
+                      },
+                      "end": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 23
+                      },
+                      "ast_kind": "primitive_type"
+                    }
+                  },
+                  "type_str": " Int64",
+                  "kind": 5
+                }
+              },
+              "colon_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 16
+              },
+              "is_var": true,
+              "isEnumConstruct": false,
+              "emptyKeyword": false
+            }
+          }
+        ],
+        "right_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 24
+        }
+      }
+    }
+  }
+}

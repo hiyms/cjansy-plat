@@ -1,0 +1,145 @@
+{
+  "base": {
+    "begin": {
+      "file_id": 1,
+      "line": 1,
+      "column": 1
+    },
+    "end": {
+      "file_id": 1,
+      "line": 1,
+      "column": 14
+    },
+    "ast_kind": "quote_expr"
+  },
+  "root_type": "EXPR",
+  "root": {
+    "base": {
+      "begin": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "end": {
+        "file_id": 1,
+        "line": 1,
+        "column": 14
+      },
+      "ast_kind": "quote_expr"
+    },
+    "expr_type": "QUOTE_EXPR",
+    "expr": {
+      "base": {
+        "begin": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "end": {
+          "file_id": 1,
+          "line": 1,
+          "column": 14
+        },
+        "ast_kind": "quote_expr"
+      },
+      "left_paren_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 6
+      },
+      "exprs": [
+        {
+          "base": {
+            "begin": {
+              "file_id": 1,
+              "line": 1,
+              "column": 8
+            },
+            "end": {
+              "file_id": 1,
+              "line": 1,
+              "column": 9
+            },
+            "ast_kind": "ref_expr"
+          },
+          "expr_type": "REF_EXPR",
+          "expr": {
+            "base": {
+              "begin": {
+                "file_id": 1,
+                "line": 1,
+                "column": 8
+              },
+              "end": {
+                "file_id": 1,
+                "line": 1,
+                "column": 9
+              },
+              "ast_kind": "ref_expr"
+            },
+            "ref": {
+              "identifier": "x",
+              "identifier_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 7
+              }
+            },
+            "is_this": false,
+            "is_super": false,
+            "is_quote_dollar": true
+          }
+        },
+        {
+          "base": {
+            "begin": {
+              "file_id": 1,
+              "line": 1,
+              "column": 9
+            },
+            "end": {
+              "file_id": 1,
+              "line": 1,
+              "column": 13
+            },
+            "ast_kind": "token_part"
+          },
+          "expr_type": "TOKEN_PART",
+          "expr": {
+            "tokens": [
+              {
+                "kind": 12,
+                "value": "+",
+                "pos": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 10
+                },
+                "delimiter_num": 0,
+                "is_single_quote": false,
+                "has_escape": false
+              },
+              {
+                "kind": 139,
+                "value": "1",
+                "pos": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 12
+                },
+                "delimiter_num": 0,
+                "is_single_quote": false,
+                "has_escape": false
+              }
+            ]
+          }
+        }
+      ],
+      "right_paren_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 13
+      }
+    }
+  }
+}

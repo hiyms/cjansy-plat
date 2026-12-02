@@ -1,0 +1,111 @@
+{
+  "base": {
+    "begin": {
+      "file_id": 1,
+      "line": 1,
+      "column": 1
+    },
+    "end": {
+      "file_id": 1,
+      "line": 1,
+      "column": 13
+    },
+    "ast_kind": "macro_expand_expr"
+  },
+  "root_type": "EXPR",
+  "root": {
+    "base": {
+      "begin": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "end": {
+        "file_id": 1,
+        "line": 1,
+        "column": 13
+      },
+      "ast_kind": "macro_expand_expr"
+    },
+    "expr_type": "MACRO_EXPAND_EXPR",
+    "expr": {
+      "base": {
+        "begin": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "end": {
+          "file_id": 1,
+          "line": 1,
+          "column": 13
+        },
+        "ast_kind": "macro_expand_expr"
+      },
+      "invocation": {
+        "fullName": "Json",
+        "identifier": "Json",
+        "identifierPos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 2
+        },
+        "leftParenPos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 6
+        },
+        "rightParenPos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 12
+        },
+        "atPos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "args": [
+          {
+            "kind": 139,
+            "value": "1",
+            "pos": {
+              "file_id": 1,
+              "line": 1,
+              "column": 7
+            },
+            "delimiter_num": 0,
+            "is_single_quote": false,
+            "has_escape": false
+          },
+          {
+            "kind": 12,
+            "value": "+",
+            "pos": {
+              "file_id": 1,
+              "line": 1,
+              "column": 9
+            },
+            "delimiter_num": 0,
+            "is_single_quote": false,
+            "has_escape": false
+          },
+          {
+            "kind": 139,
+            "value": "2",
+            "pos": {
+              "file_id": 1,
+              "line": 1,
+              "column": 11
+            },
+            "delimiter_num": 0,
+            "is_single_quote": false,
+            "has_escape": false
+          }
+        ],
+        "hasParenthesis": true,
+        "is_compile_time_visible": false
+      }
+    }
+  }
+}

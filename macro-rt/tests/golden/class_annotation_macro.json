@@ -1,0 +1,447 @@
+{
+  "base": {
+    "begin": {
+      "file_id": 1,
+      "line": 1,
+      "column": 1
+    },
+    "end": {
+      "file_id": 1,
+      "line": 1,
+      "column": 40
+    },
+    "ast_kind": "class_decl"
+  },
+  "root_type": "DECL",
+  "root": {
+    "base": {
+      "base": {
+        "begin": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "end": {
+          "file_id": 1,
+          "line": 1,
+          "column": 40
+        },
+        "ast_kind": "class_decl"
+      },
+      "identifier": "T",
+      "identifier_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 7
+      },
+      "keyword_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "isConst": false
+    },
+    "decl_type": "CLASS_DECL",
+    "decl": {
+      "base": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 1
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 40
+          },
+          "ast_kind": "class_decl"
+        },
+        "identifier": "T",
+        "identifier_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 7
+        },
+        "keyword_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "isConst": false
+      },
+      "body": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 8
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 40
+          },
+          "ast_kind": "class_body"
+        },
+        "left_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 9
+        },
+        "decls": [
+          {
+            "base": {
+              "base": {
+                "begin": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 10
+                },
+                "end": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 38
+                },
+                "ast_kind": "macro_expand_decl"
+              },
+              "identifier": "TestCase",
+              "identifier_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 12
+              },
+              "isConst": false
+            },
+            "decl_type": "MACRO_EXPAND_DECL",
+            "decl": {
+              "base": {
+                "base": {
+                  "begin": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 10
+                  },
+                  "end": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 38
+                  },
+                  "ast_kind": "macro_expand_decl"
+                },
+                "identifier": "TestCase",
+                "identifier_pos": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 12
+                },
+                "isConst": false
+              },
+              "invocation": {
+                "fullName": "TestCase",
+                "identifier": "TestCase",
+                "identifierPos": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 12
+                },
+                "atPos": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 11
+                },
+                "args": [
+                  {
+                    "kind": 87,
+                    "value": "func",
+                    "pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 21
+                    },
+                    "delimiter_num": 0,
+                    "is_single_quote": false,
+                    "has_escape": false
+                  },
+                  {
+                    "kind": 137,
+                    "value": "a",
+                    "pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 26
+                    },
+                    "delimiter_num": 0,
+                    "is_single_quote": false,
+                    "has_escape": false
+                  },
+                  {
+                    "kind": 2,
+                    "value": "(",
+                    "pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 27
+                    },
+                    "delimiter_num": 0,
+                    "is_single_quote": false,
+                    "has_escape": false
+                  },
+                  {
+                    "kind": 3,
+                    "value": ")",
+                    "pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 28
+                    },
+                    "delimiter_num": 0,
+                    "is_single_quote": false,
+                    "has_escape": false
+                  },
+                  {
+                    "kind": 28,
+                    "value": ":",
+                    "pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 29
+                    },
+                    "delimiter_num": 0,
+                    "is_single_quote": false,
+                    "has_escape": false
+                  },
+                  {
+                    "kind": 78,
+                    "value": "Unit",
+                    "pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 31
+                    },
+                    "delimiter_num": 0,
+                    "is_single_quote": false,
+                    "has_escape": false
+                  },
+                  {
+                    "kind": 6,
+                    "value": "{",
+                    "pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 36
+                    },
+                    "delimiter_num": 0,
+                    "is_single_quote": false,
+                    "has_escape": false
+                  },
+                  {
+                    "kind": 7,
+                    "value": "}",
+                    "pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 37
+                    },
+                    "delimiter_num": 0,
+                    "is_single_quote": false,
+                    "has_escape": false
+                  }
+                ],
+                "decl": {
+                  "base": {
+                    "base": {
+                      "begin": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 20
+                      },
+                      "end": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 38
+                      },
+                      "ast_kind": "func_decl"
+                    },
+                    "identifier": "a",
+                    "identifier_pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 26
+                    },
+                    "keyword_pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 21
+                    },
+                    "isConst": false
+                  },
+                  "decl_type": "FUNC_DECL",
+                  "decl": {
+                    "base": {
+                      "base": {
+                        "begin": {
+                          "file_id": 1,
+                          "line": 1,
+                          "column": 20
+                        },
+                        "end": {
+                          "file_id": 1,
+                          "line": 1,
+                          "column": 38
+                        },
+                        "ast_kind": "func_decl"
+                      },
+                      "identifier": "a",
+                      "identifier_pos": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 26
+                      },
+                      "keyword_pos": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 21
+                      },
+                      "isConst": false
+                    },
+                    "left_paren_pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 27
+                    },
+                    "right_paren_pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 28
+                    },
+                    "func_body": {
+                      "base": {
+                        "begin": {
+                          "file_id": 1,
+                          "line": 1,
+                          "column": 20
+                        },
+                        "end": {
+                          "file_id": 1,
+                          "line": 1,
+                          "column": 38
+                        },
+                        "ast_kind": "func_body"
+                      },
+                      "param_list": {
+                        "base": {
+                          "begin": {
+                            "file_id": 1,
+                            "line": 1,
+                            "column": 27
+                          },
+                          "end": {
+                            "file_id": 1,
+                            "line": 1,
+                            "column": 29
+                          },
+                          "ast_kind": "func_param_list"
+                        },
+                        "left_paren_pos": {
+                          "file_id": 1,
+                          "line": 1,
+                          "column": 27
+                        },
+                        "right_paren_pos": {
+                          "file_id": 1,
+                          "line": 1,
+                          "column": 28
+                        }
+                      },
+                      "colon_pos": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 29
+                      },
+                      "ret_type": {
+                        "base": {
+                          "base": {
+                            "begin": {
+                              "file_id": 1,
+                              "line": 1,
+                              "column": 31
+                            },
+                            "end": {
+                              "file_id": 1,
+                              "line": 1,
+                              "column": 35
+                            },
+                            "ast_kind": "primitive_type"
+                          }
+                        },
+                        "type_type": "PRIMITIVE_TYPE",
+                        "type": {
+                          "base": {
+                            "base": {
+                              "begin": {
+                                "file_id": 1,
+                                "line": 1,
+                                "column": 31
+                              },
+                              "end": {
+                                "file_id": 1,
+                                "line": 1,
+                                "column": 35
+                              },
+                              "ast_kind": "primitive_type"
+                            }
+                          },
+                          "type_str": "Unit",
+                          "kind": 1
+                        }
+                      },
+                      "has_body": true,
+                      "body": {
+                        "base": {
+                          "begin": {
+                            "file_id": 1,
+                            "line": 1,
+                            "column": 35
+                          },
+                          "end": {
+                            "file_id": 1,
+                            "line": 1,
+                            "column": 38
+                          },
+                          "ast_kind": "block"
+                        },
+                        "left_curl_pos": {
+                          "file_id": 1,
+                          "line": 1,
+                          "column": 36
+                        },
+                        "right_curl_pos": {
+                          "file_id": 1,
+                          "line": 1,
+                          "column": 37
+                        },
+                        "is_unsafe": false
+                      }
+                    },
+                    "is_setter": false,
+                    "is_getter": false,
+                    "op_kind": 162,
+                    "isEnumConstruct": false
+                  }
+                },
+                "hasParenthesis": false,
+                "is_compile_time_visible": false
+              }
+            }
+          }
+        ],
+        "right_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 39
+        }
+      }
+    }
+  }
+}

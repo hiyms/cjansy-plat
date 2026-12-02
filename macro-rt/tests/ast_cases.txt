@@ -1,0 +1,40 @@
+class_empty|decl|class A {}
+class_var|decl|class A { var x: Int64 }
+class_init|decl|class A { init() {} }
+class_func|decl|class A { func f() {} }
+class_primary_ctor|decl|class Point { public Point(public var x: Int64, public var y: Int64) {} }
+class_modifier|decl|public class A {}
+class_annotation_macro|decl|class T { @TestCase func a(): Unit {} }
+top_annotation_macro|decl|@Test class T { @TestCase func a(): Unit {} }
+annotation_attr|decl|@Attribute[foo, "bar"] class T {}
+func_param_annotation_macro|decl|func f(@M x: Int64) {}
+func|decl|func f() {}
+main|decl|main() {}
+macro|decl|macro m() {}
+enum|decl|enum E { A }
+decl_operator_add|decl|class A { operator func +(a: A, b: A): A { a } }
+decl_operator_index|decl|class A { operator func [](i: Int64): A { a } }
+decl_operator_call|decl|class A { operator func ()(a: A): A { a } }
+decl_where_constraint|decl|func f<T>(x: T) where T <: A {}
+decl_where_constraint_pair|decl|func f<T, U>(x: T, y: U) where T <: A, U <: B & C {}
+decl_class_super_and|decl|class A <: B & C {}
+decl_enum_super_and|decl|enum E <: I1 & I2 { A }
+expr_if|expr|if (true) { 1 }
+expr_if_else|expr|if (a) { 1 } else { 2 }
+expr_else_if|expr|if (a) { 1 } else if (b) { 2 }
+expr_call|expr|f(1, 2)
+expr_call_args|expr|f(a, b, c)
+expr_try_resource|expr|try (r = f()) { }
+expr_try_catch|expr|try { } catch (e: E) { }
+expr_try_handle|expr|try { } handle (e: Eff) { }
+expr_unsafe|expr|unsafe { f() }
+expr_optional_chain|expr|a?.b
+expr_match_negative|expr|match (x) { case -1 => 1 case _ => 2 }
+expr_quote_dollar|expr|quote($x + 1)
+expr_byte_literal|expr|b'x'
+expr_jstring|expr|J"x"
+expr_jstring_no_interpolation|expr|J"a${b}c"
+expr_multiline_single_quote|expr|'''\nline\n'''
+expr_macro|expr|@Json(1 + 2)
+expr_lambda_call|expr|{ => 1 }()
+expr_lambda_params|expr|{ x: Int64 => x }

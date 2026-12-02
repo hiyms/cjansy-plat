@@ -1,0 +1,141 @@
+{
+  "base": {
+    "begin": {
+      "file_id": 1,
+      "line": 1,
+      "column": 1
+    },
+    "end": {
+      "file_id": 1,
+      "line": 1,
+      "column": 13
+    },
+    "ast_kind": "enum_decl"
+  },
+  "root_type": "DECL",
+  "root": {
+    "base": {
+      "base": {
+        "begin": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "end": {
+          "file_id": 1,
+          "line": 1,
+          "column": 13
+        },
+        "ast_kind": "enum_decl"
+      },
+      "identifier": "E",
+      "identifier_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 6
+      },
+      "keyword_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "isConst": false
+    },
+    "decl_type": "ENUM_DECL",
+    "decl": {
+      "base": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 1
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 13
+          },
+          "ast_kind": "enum_decl"
+        },
+        "identifier": "E",
+        "identifier_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 6
+        },
+        "keyword_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "isConst": false
+      },
+      "has_arguments": true,
+      "left_curl_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 8
+      },
+      "constructors": [
+        {
+          "base": {
+            "base": {
+              "begin": {
+                "file_id": 1,
+                "line": 1,
+                "column": 9
+              },
+              "end": {
+                "file_id": 1,
+                "line": 1,
+                "column": 11
+              },
+              "ast_kind": "var_decl"
+            },
+            "identifier": "A",
+            "identifier_pos": {
+              "file_id": 1,
+              "line": 1,
+              "column": 10
+            },
+            "isConst": false
+          },
+          "decl_type": "VAR_DECL",
+          "decl": {
+            "base": {
+              "base": {
+                "begin": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 9
+                },
+                "end": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 11
+                },
+                "ast_kind": "var_decl"
+              },
+              "identifier": "A",
+              "identifier_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 10
+              },
+              "isConst": false
+            },
+            "is_var": false,
+            "isEnumConstruct": true,
+            "emptyKeyword": true
+          }
+        }
+      ],
+      "right_curl_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 12
+      },
+      "hasEllipsis": false
+    }
+  }
+}

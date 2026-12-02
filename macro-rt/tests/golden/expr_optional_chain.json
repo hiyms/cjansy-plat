@@ -1,0 +1,167 @@
+{
+  "base": {
+    "begin": {
+      "file_id": 1,
+      "line": 1,
+      "column": 1
+    },
+    "end": {
+      "file_id": 1,
+      "line": 1,
+      "column": 5
+    },
+    "ast_kind": "optional_chain_expr"
+  },
+  "root_type": "EXPR",
+  "root": {
+    "base": {
+      "begin": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "end": {
+        "file_id": 1,
+        "line": 1,
+        "column": 5
+      },
+      "ast_kind": "optional_chain_expr"
+    },
+    "expr_type": "OPTIONAL_CHAIN_EXPR",
+    "expr": {
+      "base": {
+        "begin": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "end": {
+          "file_id": 1,
+          "line": 1,
+          "column": 5
+        },
+        "ast_kind": "optional_chain_expr"
+      },
+      "expr": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 1
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 5
+          },
+          "ast_kind": "member_access_expr"
+        },
+        "expr_type": "MEMBER_ACCESS",
+        "expr": {
+          "base": {
+            "begin": {
+              "file_id": 1,
+              "line": 1,
+              "column": 1
+            },
+            "end": {
+              "file_id": 1,
+              "line": 1,
+              "column": 5
+            },
+            "ast_kind": "member_access_expr"
+          },
+          "base_expr": {
+            "base": {
+              "begin": {
+                "file_id": 1,
+                "line": 1,
+                "column": 1
+              },
+              "end": {
+                "file_id": 1,
+                "line": 1,
+                "column": 2
+              },
+              "ast_kind": "optional_expr"
+            },
+            "expr_type": "OPTIONAL_EXPR",
+            "expr": {
+              "base": {
+                "begin": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 1
+                },
+                "end": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 2
+                },
+                "ast_kind": "optional_expr"
+              },
+              "baseExpr": {
+                "base": {
+                  "begin": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 1
+                  },
+                  "end": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 2
+                  },
+                  "ast_kind": "ref_expr"
+                },
+                "expr_type": "REF_EXPR",
+                "expr": {
+                  "base": {
+                    "begin": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 1
+                    },
+                    "end": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 2
+                    },
+                    "ast_kind": "ref_expr"
+                  },
+                  "ref": {
+                    "identifier": "a",
+                    "identifier_pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 1
+                    }
+                  },
+                  "is_this": false,
+                  "is_super": false,
+                  "is_quote_dollar": false
+                }
+              },
+              "quest_pos": {
+                "file_id": 1,
+                "line": 1,
+                "column": 2
+              }
+            }
+          },
+          "dot_pos": {
+            "file_id": 1,
+            "line": 1,
+            "column": 3
+          },
+          "field": "b",
+          "field_pos": {
+            "file_id": 1,
+            "line": 1,
+            "column": 4
+          }
+        }
+      }
+    }
+  }
+}

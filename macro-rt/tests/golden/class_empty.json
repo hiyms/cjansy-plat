@@ -1,0 +1,100 @@
+{
+  "base": {
+    "begin": {
+      "file_id": 1,
+      "line": 1,
+      "column": 1
+    },
+    "end": {
+      "file_id": 1,
+      "line": 1,
+      "column": 11
+    },
+    "ast_kind": "class_decl"
+  },
+  "root_type": "DECL",
+  "root": {
+    "base": {
+      "base": {
+        "begin": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "end": {
+          "file_id": 1,
+          "line": 1,
+          "column": 11
+        },
+        "ast_kind": "class_decl"
+      },
+      "identifier": "A",
+      "identifier_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 7
+      },
+      "keyword_pos": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "isConst": false
+    },
+    "decl_type": "CLASS_DECL",
+    "decl": {
+      "base": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 1
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 11
+          },
+          "ast_kind": "class_decl"
+        },
+        "identifier": "A",
+        "identifier_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 7
+        },
+        "keyword_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "isConst": false
+      },
+      "body": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 8
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 11
+          },
+          "ast_kind": "class_body"
+        },
+        "left_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 9
+        },
+        "right_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 10
+        }
+      }
+    }
+  }
+}

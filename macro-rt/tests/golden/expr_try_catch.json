@@ -1,0 +1,269 @@
+{
+  "base": {
+    "begin": {
+      "file_id": 1,
+      "line": 1,
+      "column": 1
+    },
+    "end": {
+      "file_id": 1,
+      "line": 1,
+      "column": 25
+    },
+    "ast_kind": "try_expr"
+  },
+  "root_type": "EXPR",
+  "root": {
+    "base": {
+      "begin": {
+        "file_id": 1,
+        "line": 1,
+        "column": 1
+      },
+      "end": {
+        "file_id": 1,
+        "line": 1,
+        "column": 25
+      },
+      "ast_kind": "try_expr"
+    },
+    "expr_type": "TRY_EXPR",
+    "expr": {
+      "base": {
+        "begin": {
+          "file_id": 1,
+          "line": 1,
+          "column": 1
+        },
+        "end": {
+          "file_id": 1,
+          "line": 1,
+          "column": 25
+        },
+        "ast_kind": "try_expr"
+      },
+      "is_resource_spec": false,
+      "try_block": {
+        "base": {
+          "begin": {
+            "file_id": 1,
+            "line": 1,
+            "column": 4
+          },
+          "end": {
+            "file_id": 1,
+            "line": 1,
+            "column": 8
+          },
+          "ast_kind": "block"
+        },
+        "left_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 5
+        },
+        "right_curl_pos": {
+          "file_id": 1,
+          "line": 1,
+          "column": 7
+        },
+        "is_unsafe": false
+      },
+      "catch_blocks": [
+        {
+          "base": {
+            "begin": {
+              "file_id": 1,
+              "line": 1,
+              "column": 21
+            },
+            "end": {
+              "file_id": 1,
+              "line": 1,
+              "column": 25
+            },
+            "ast_kind": "block"
+          },
+          "left_curl_pos": {
+            "file_id": 1,
+            "line": 1,
+            "column": 22
+          },
+          "right_curl_pos": {
+            "file_id": 1,
+            "line": 1,
+            "column": 24
+          },
+          "is_unsafe": false
+        }
+      ],
+      "catch_patterns": [
+        {
+          "base": {
+            "begin": {
+              "file_id": 1,
+              "line": 1,
+              "column": 16
+            },
+            "end": {
+              "file_id": 1,
+              "line": 1,
+              "column": 20
+            },
+            "ast_kind": "except_type_pattern"
+          },
+          "pattern_type": "EXCEPT_TYPE_PATTERN",
+          "pattern": {
+            "base": {
+              "begin": {
+                "file_id": 1,
+                "line": 1,
+                "column": 16
+              },
+              "end": {
+                "file_id": 1,
+                "line": 1,
+                "column": 20
+              },
+              "ast_kind": "except_type_pattern"
+            },
+            "pattern": {
+              "base": {
+                "begin": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 16
+                },
+                "end": {
+                  "file_id": 1,
+                  "line": 1,
+                  "column": 17
+                },
+                "ast_kind": "var_pattern"
+              },
+              "pattern_type": "VAR_PATTERN",
+              "pattern": {
+                "base": {
+                  "begin": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 16
+                  },
+                  "end": {
+                    "file_id": 1,
+                    "line": 1,
+                    "column": 17
+                  },
+                  "ast_kind": "var_pattern"
+                },
+                "var_decl": {
+                  "base": {
+                    "base": {
+                      "begin": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 16
+                      },
+                      "end": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 17
+                      },
+                      "ast_kind": "var_decl"
+                    },
+                    "identifier": "e",
+                    "identifier_pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 16
+                    },
+                    "isConst": false
+                  },
+                  "is_var": false,
+                  "isEnumConstruct": false,
+                  "emptyKeyword": true
+                }
+              }
+            },
+            "pattern_pos": {
+              "file_id": 1,
+              "line": 1,
+              "column": 16
+            },
+            "colon_pos": {
+              "file_id": 1,
+              "line": 1,
+              "column": 17
+            },
+            "types": [
+              {
+                "base": {
+                  "base": {
+                    "begin": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 18
+                    },
+                    "end": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 20
+                    },
+                    "ast_kind": "ref_type"
+                  }
+                },
+                "type_type": "REF_TYPE",
+                "type": {
+                  "base": {
+                    "base": {
+                      "begin": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 18
+                      },
+                      "end": {
+                        "file_id": 1,
+                        "line": 1,
+                        "column": 20
+                      },
+                      "ast_kind": "ref_type"
+                    }
+                  },
+                  "ref": {
+                    "identifier": "E",
+                    "identifier_pos": {
+                      "file_id": 1,
+                      "line": 1,
+                      "column": 19
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "catch_pos_vec": [
+        {
+          "file_id": 1,
+          "line": 1,
+          "column": 9
+        }
+      ],
+      "catch_left_paren_pos_vec": [
+        {
+          "file_id": 1,
+          "line": 1,
+          "column": 15
+        }
+      ],
+      "catch_right_paren_pos_vec": [
+        {
+          "file_id": 1,
+          "line": 1,
+          "column": 20
+        }
+      ]
+    }
+  }
+}
