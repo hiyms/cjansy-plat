@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! 包级声明汇聚（`buildPackageState`）：声明登记、重导出不动点、循环依赖/别名/继承拦截、
-//! 包级声明头构建与文档注释提取。
+//! 包级声明头构建、文档注释提取、内置注解校验与注解元数据派生。
 
 const std = @import("std");
 const common = @import("common");
@@ -16,17 +16,21 @@ const type_interner_mod = @import("../interner/TypeInterner.zig");
 const when_mod = @import("../platform/When.zig");
 const access_mod = @import("access.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
+const builtin_ann = @import("../builtin/Annotations.zig");
 const subtype_mod = @import("../typeck/subtype.zig");
 const builtin_type_mod = @import("../typeck/builtin_type.zig");
 const literal_mod = @import("../typeck/literal.zig");
 
+const AnnotationMeta = pkg_state_mod.AnnotationMeta;
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
 const CallableParamSig = pkg_state_mod.CallableParamSig;
+const CallingConvention = pkg_state_mod.CallingConvention;
 const Database = db_mod.Database;
 const DefEntry = pkg_state_mod.DefEntry;
 const DefFlags = pkg_state_mod.DefFlags;
 const DefId = ids.DefId;
 const DefOrigin = pkg_state_mod.DefOrigin;
+const DeprecatedInfo = pkg_state_mod.DeprecatedInfo;
 const ExportEntry = pkg_state_mod.ExportEntry;
 const ExtendEntry = pkg_state_mod.ExtendEntry;
 const ExtendMemberIface = pkg_state_mod.ExtendMemberIface;
@@ -344,6 +348,10 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
     var enum_ctor_lists: std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)) = .empty;
     var member_owner_lists: std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)) = .empty;
 
+    // `module_scope == .std_only` 的内置注解（`@ConstSafe`）按模块根名判定，全包共用一次结果
+    const in_std_module = pkg_info.segments.len > 0 and
+        std.mem.eql(u8, db.strings.get(pkg_info.segments[0]), "std");
+
     // 2. 校验包声明头一致性并登记全部顶层与容器成员 DefId
     var header_vis_seen: ?Visibility = null;
     var header_macro_seen: ?bool = null;
@@ -397,6 +405,9 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
                 state.is_macro_pkg = ph.is_macro;
             }
         }
+
+        // 2a. 内置注解预校验：位置、实参个数、模块范围与重复；先于登记发射，诊断区间取自注解本身
+        try validateFileAnnotations(db, a, fid, lowered, in_std_module, &diags);
 
         var file_def_list: std.ArrayListUnmanaged(DefId) = .empty;
         for (lowered.hir_file.items, 0..) |*item, item_idx| {
@@ -837,6 +848,12 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
     // 5. 校验本包名义类型的继承合法性与循环继承
     try validateNominalInheritance(db, a, state, &diags);
 
+    // 5b. 校验 `@C` 结构体、`@Annotation` 类、`@C` 函数与 `@Intrinsic` 声明的编译标记约束
+    try validateCStructDeclarations(db, a, state, &diags);
+    try validateCFuncDeclarations(db, a, state, &diags);
+    try validateAnnotationClassDeclarations(db, a, state, &diags);
+    try validateIntrinsicDeclarations(db, a, state, &diags);
+
     state.diagnostics = try diags.toOwnedSlice(a);
 
     // 将本包依赖登记到 Database 反向依赖图
@@ -1113,6 +1130,9 @@ fn registerTopItem(
             const name_id = try db.strings.intern(c.name.text);
             const tps = try internNames(db, a, c.type_params);
             const doc = try extractDocAtRange(db, st, c.range);
+            var flags = DefFlags.fromModifiers(c.modifiers, true, false);
+            const annotation = try annotationMetaFromAnnotations(db, a, c.annotations);
+            flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .class_,
@@ -1122,9 +1142,10 @@ fn registerTopItem(
                 .declared_vis = vis,
                 .effective_vis = vis,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(c.modifiers, true, false),
+                .flags = flags,
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
             const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, false, c.members, skip_when, is_header_file, defs_buf, file_def_list, member_owners);
@@ -1135,6 +1156,9 @@ fn registerTopItem(
             const name_id = try db.strings.intern(s.name.text);
             const tps = try internNames(db, a, s.type_params);
             const doc = try extractDocAtRange(db, st, s.range);
+            var flags = DefFlags.fromModifiers(s.modifiers, true, false);
+            const annotation = try annotationMetaFromAnnotations(db, a, s.annotations);
+            flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .struct_,
@@ -1144,9 +1168,10 @@ fn registerTopItem(
                 .declared_vis = vis,
                 .effective_vis = vis,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(s.modifiers, true, false),
+                .flags = flags,
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
             const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, false, s.members, skip_when, is_header_file, defs_buf, file_def_list, member_owners);
@@ -1157,6 +1182,9 @@ fn registerTopItem(
             const name_id = try db.strings.intern(i.name.text);
             const tps = try internNames(db, a, i.type_params);
             const doc = try extractDocAtRange(db, st, i.range);
+            var flags = DefFlags.fromModifiers(i.modifiers, true, false);
+            const annotation = try annotationMetaFromAnnotations(db, a, i.annotations);
+            flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .interface_,
@@ -1166,9 +1194,10 @@ fn registerTopItem(
                 .declared_vis = vis,
                 .effective_vis = vis,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(i.modifiers, true, false),
+                .flags = flags,
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
             const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, vis, true, i.members, skip_when, is_header_file, defs_buf, file_def_list, member_owners);
@@ -1179,6 +1208,9 @@ fn registerTopItem(
             const name_id = try db.strings.intern(e.name.text);
             const tps = try internNames(db, a, e.type_params);
             const doc = try extractDocAtRange(db, st, e.range);
+            var flags = DefFlags.fromModifiers(e.modifiers, true, false);
+            const annotation = try annotationMetaFromAnnotations(db, a, e.annotations);
+            flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .enum_,
@@ -1188,9 +1220,10 @@ fn registerTopItem(
                 .declared_vis = vis,
                 .effective_vis = vis,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(e.modifiers, true, false),
+                .flags = flags,
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
             var all_members: std.ArrayListUnmanaged(DefId) = .empty;
@@ -1199,6 +1232,9 @@ fn registerTopItem(
                 if (unwrapEnumCtor(v)) |ctor| {
                     const v_name = try db.strings.intern(ctor.name.text);
                     const v_doc = try extractDocAtRange(db, st, ctor.range);
+                    var v_flags: DefFlags = .{};
+                    const v_annotation = try annotationMetaFromAnnotations(db, a, ctor.annotations);
+                    v_flags.is_c = v_annotation.is_c;
                     const v_def = try appendDef(a, state, defs_buf, file_def_list, .{
                         .id = undefined,
                         .kind = .enum_variant,
@@ -1209,7 +1245,9 @@ fn registerTopItem(
                         .effective_vis = vis,
                         .owner = def_id,
                         .doc = v_doc,
+                        .flags = v_flags,
                         .is_header_decl = is_header_file,
+                        .annotation = v_annotation.meta,
                     });
                     try all_members.append(a, v_def);
                     const cgop = try enum_ctors.getOrPut(a, v_name);
@@ -1225,6 +1263,7 @@ fn registerTopItem(
             const tps = try internNames(db, a, ex.type_params);
             const doc = try extractDocAtRange(db, st, ex.range);
             const ext_name = try db.strings.intern("extend");
+            const annotation = try annotationMetaFromAnnotations(db, a, ex.annotations);
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .extend_,
@@ -1236,6 +1275,7 @@ fn registerTopItem(
                 .doc = doc,
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             const members = try registerContainerMembers(db, a, state, fid, st, item_id, def_id, .public, false, ex.members, skip_when, is_header_file, defs_buf, file_def_list, member_owners);
             defs_buf.items[def_id.idx].members = members;
@@ -1245,6 +1285,9 @@ fn registerTopItem(
             const name_id = try db.strings.intern(ta.name.text);
             const tps = try internNames(db, a, ta.type_params);
             const doc = try extractDocAtRange(db, st, ta.range);
+            var flags = DefFlags.fromModifiers(ta.modifiers, false, false);
+            const annotation = try annotationMetaFromAnnotations(db, a, ta.annotations);
+            flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .type_alias,
@@ -1254,8 +1297,10 @@ fn registerTopItem(
                 .declared_vis = vis,
                 .effective_vis = vis,
                 .doc = doc,
+                .flags = flags,
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
         },
@@ -1268,7 +1313,8 @@ fn registerTopItem(
             const tps = try internNames(db, a, f.type_params);
             const doc = try extractDocAtRange(db, st, f.range);
             var flags = DefFlags.fromModifiers(f.modifiers, f.body != null, f.is_variadic);
-            flags.is_c = hasAnnotationNamed(f.annotations, "C");
+            const annotation = try annotationMetaFromAnnotations(db, a, f.annotations);
+            flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .func_,
@@ -1281,12 +1327,16 @@ fn registerTopItem(
                 .flags = flags,
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
         },
         .main => |m| {
             const name_id = try db.strings.intern("main");
             const doc = try extractDocAtRange(db, st, m.range);
+            var flags = DefFlags.fromModifiers(m.modifiers, true, m.is_variadic);
+            const annotation = try annotationMetaFromAnnotations(db, a, m.annotations);
+            flags.is_c = annotation.is_c;
             _ = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .func_,
@@ -1296,15 +1346,17 @@ fn registerTopItem(
                 .declared_vis = .private,
                 .effective_vis = .private,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(m.modifiers, true, m.is_variadic),
+                .flags = flags,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
         },
         .binding => |b| {
             const vis = Visibility.fromModifiers(b.modifiers, .internal);
             const doc = try extractDocAtRange(db, st, b.range);
+            const annotation = try annotationMetaFromAnnotations(db, a, b.annotations);
             var ordinal: u32 = 0;
-            try registerBindingPatternDefs(db, a, state, fid, item_id, null, null, vis, vis, b.kind, b.modifiers, doc, b.pattern, is_header_file, &ordinal, defs_buf, file_def_list, top_exports, null, null);
+            try registerBindingPatternDefs(db, a, state, fid, item_id, null, null, vis, vis, b.kind, b.modifiers, annotation.meta, doc, b.pattern, is_header_file, &ordinal, defs_buf, file_def_list, top_exports, null, null);
         },
         .foreign => |fg| {
             for (fg.members, 0..) |*mem, m_idx| {
@@ -1338,6 +1390,7 @@ fn registerTopItem(
             const vis = Visibility.fromModifiers(mc.modifiers, .public);
             const name_id = try db.strings.intern(mc.name.text);
             const doc = try extractDocAtRange(db, st, mc.range);
+            const annotation = try annotationMetaFromAnnotations(db, a, mc.annotations);
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .macro_,
@@ -1350,6 +1403,7 @@ fn registerTopItem(
                 .flags = DefFlags.fromModifiers(mc.modifiers, true, mc.is_variadic),
                 .is_header_decl = is_header_file,
                 .macro_params = @intCast(@min(mc.params.len, 255)),
+                .annotation = annotation.meta,
             });
             try addTopExport(a, top_exports, name_id, def_id, vis, fid);
         },
@@ -1464,6 +1518,9 @@ fn registerContainerMember(
             const name_id = try db.strings.intern(fn_name_raw);
             const tps = try internNames(db, a, f.type_params);
             const doc = try extractDocAtRange(db, st, f.range);
+            var flags = DefFlags.fromModifiers(f.modifiers, f.body != null, f.is_variadic);
+            const annotation = try annotationMetaFromAnnotations(db, a, f.annotations);
+            flags.is_c = annotation.is_c;
             const d = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .method,
@@ -1474,9 +1531,10 @@ fn registerContainerMember(
                 .effective_vis = eff,
                 .owner = owner_def,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(f.modifiers, f.body != null, f.is_variadic),
+                .flags = flags,
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try out.append(a, d);
             try addMemberOwner(a, member_owners, name_id, owner_def);
@@ -1486,6 +1544,9 @@ fn registerContainerMember(
             const eff = Visibility.min(vis, owner_vis);
             const name_id = try db.strings.intern(p.name.text);
             const doc = try extractDocAtRange(db, st, p.range);
+            var flags = DefFlags.fromModifiers(p.modifiers, p.accessors.len > 0, false);
+            const annotation = try annotationMetaFromAnnotations(db, a, p.annotations);
+            flags.is_c = annotation.is_c;
             const d = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .prop,
@@ -1496,8 +1557,9 @@ fn registerContainerMember(
                 .effective_vis = eff,
                 .owner = owner_def,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(p.modifiers, p.accessors.len > 0, false),
+                .flags = flags,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try out.append(a, d);
             try addMemberOwner(a, member_owners, name_id, owner_def);
@@ -1507,6 +1569,9 @@ fn registerContainerMember(
             const eff = Visibility.min(vis, owner_vis);
             const name_id = try db.strings.intern("init");
             const doc = try extractDocAtRange(db, st, in.range);
+            var flags = DefFlags.fromModifiers(in.modifiers, true, in.is_variadic);
+            const annotation = try annotationMetaFromAnnotations(db, a, in.annotations);
+            flags.is_c = annotation.is_c;
             const d = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .constructor,
@@ -1517,8 +1582,9 @@ fn registerContainerMember(
                 .effective_vis = eff,
                 .owner = owner_def,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(in.modifiers, true, in.is_variadic),
+                .flags = flags,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try out.append(a, d);
         },
@@ -1527,6 +1593,9 @@ fn registerContainerMember(
             const eff = Visibility.min(vis, owner_vis);
             const name_id = try db.strings.intern(pc.name.text);
             const doc = try extractDocAtRange(db, st, pc.range);
+            var flags = DefFlags.fromModifiers(pc.modifiers, true, pc.is_variadic);
+            const annotation = try annotationMetaFromAnnotations(db, a, pc.annotations);
+            flags.is_c = annotation.is_c;
             const d = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .primary_ctor,
@@ -1537,8 +1606,9 @@ fn registerContainerMember(
                 .effective_vis = eff,
                 .owner = owner_def,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(pc.modifiers, true, pc.is_variadic),
+                .flags = flags,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try out.append(a, d);
 
@@ -1581,6 +1651,9 @@ fn registerContainerMember(
         .finalizer => |fin| {
             const name_id = try db.strings.intern("~init");
             const doc = try extractDocAtRange(db, st, fin.range);
+            var flags = DefFlags.fromModifiers(fin.modifiers, true, false);
+            const annotation = try annotationMetaFromAnnotations(db, a, fin.annotations);
+            flags.is_c = annotation.is_c;
             const d = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .finalizer,
@@ -1591,8 +1664,9 @@ fn registerContainerMember(
                 .effective_vis = .private,
                 .owner = owner_def,
                 .doc = doc,
-                .flags = DefFlags.fromModifiers(fin.modifiers, true, false),
+                .flags = flags,
                 .is_header_decl = is_header_file,
+                .annotation = annotation.meta,
             });
             try out.append(a, d);
         },
@@ -1600,8 +1674,9 @@ fn registerContainerMember(
             const vis = Visibility.fromModifiers(b.modifiers, default_vis);
             const eff = Visibility.min(vis, owner_vis);
             const doc = try extractDocAtRange(db, st, b.range);
+            const annotation = try annotationMetaFromAnnotations(db, a, b.annotations);
             var ordinal: u32 = 0;
-            try registerBindingPatternDefs(db, a, state, fid, item_id, @intCast(m_idx), owner_def, vis, eff, b.kind, b.modifiers, doc, b.pattern, is_header_file, &ordinal, defs_buf, file_def_list, null, &out, member_owners);
+            try registerBindingPatternDefs(db, a, state, fid, item_id, @intCast(m_idx), owner_def, vis, eff, b.kind, b.modifiers, annotation.meta, doc, b.pattern, is_header_file, &ordinal, defs_buf, file_def_list, null, &out, member_owners);
         },
         else => {},
     }
@@ -1609,6 +1684,8 @@ fn registerContainerMember(
 }
 
 /// 递归登记绑定模式中引入的变量声明（支持单名绑定、元组解构与带类型模式）。
+///
+/// `annotation` 是绑定声明上的注解派生元数据，同一绑定的全部解构变量共用。
 fn registerBindingPatternDefs(
     db: *Database,
     a: std.mem.Allocator,
@@ -1621,6 +1698,7 @@ fn registerBindingPatternDefs(
     effective_vis: Visibility,
     kind: common.BindingKind,
     modifiers: []const common.Modifier,
+    annotation: AnnotationMeta,
     doc: ?InternedId,
     pat: *const common.HirPattern,
     is_header_file: bool,
@@ -1662,6 +1740,7 @@ fn registerBindingPatternDefs(
                 .doc = doc,
                 .flags = flags,
                 .is_header_decl = is_header_file,
+                .annotation = annotation,
             });
             if (top_exports) |te| try addTopExport(a, te, name_id, def_id, declared_vis, fid);
             if (member_out) |mo| try mo.append(a, def_id);
@@ -1671,7 +1750,7 @@ fn registerBindingPatternDefs(
         },
         .tuple => |tp| {
             for (tp.elements) |*el| {
-                try registerBindingPatternDefs(db, a, state, fid, item_id, member_idx, owner_def, declared_vis, effective_vis, kind, modifiers, doc, el, is_header_file, ordinal, defs_buf, file_def_list, top_exports, member_out, member_owners);
+                try registerBindingPatternDefs(db, a, state, fid, item_id, member_idx, owner_def, declared_vis, effective_vis, kind, modifiers, annotation, doc, el, is_header_file, ordinal, defs_buf, file_def_list, top_exports, member_out, member_owners);
             }
         },
         .typed => |tpat| {
@@ -1699,6 +1778,7 @@ fn registerBindingPatternDefs(
                     .doc = doc,
                     .flags = flags,
                     .is_header_decl = is_header_file,
+                    .annotation = annotation,
                 });
                 if (top_exports) |te| try addTopExport(a, te, name_id, def_id, declared_vis, fid);
                 if (member_out) |mo| try mo.append(a, def_id);
@@ -1831,7 +1911,7 @@ fn buildHeaderForDef(
                         .supertypes = supers,
                         .where_bounds = try resolveWhereBounds(&env, a, s.where_clause),
                         .doc = entry.doc,
-                        .is_c_type = hasAnnotationNamed(s.annotations, "C"),
+                        .is_c_type = entry.flags.is_c,
                     };
                     try state.nominal_headers.put(a, entry.id.idx, nh);
                 },
@@ -2108,6 +2188,18 @@ fn buildHeaderForDef(
                                 .ty => |pt| try resolveHirTypeInEnv(&env, pt.ty),
                                 .macro_call => TypeInterner.err_ty,
                             };
+                            if (try subtype_mod.isCStructType(db, pty)) {
+                                try diags.append(a, .{
+                                    .file = fid,
+                                    .range = switch (pl) {
+                                        .ty => |pt| pt.range,
+                                        .macro_call => |pm| pm.range,
+                                    },
+                                    .severity = .err,
+                                    .source = .typeck,
+                                    .message = "@C 结构体不能作为枚举关联值类型",
+                                });
+                            }
                             params[i] = .{ .name = null, .ty = pty, .is_named = false, .has_default = false };
                         }
                         const sig = try a.create(CallableHeaderSig);
@@ -2298,6 +2390,661 @@ fn validateNominalInheritance(
                 .message = "检测到循环继承关系",
             });
         }
+    }
+}
+
+/// 返回声明在源码中的覆盖区间；无法定位时返回零区间。
+///
+/// 顶层声明取声明项区间，容器成员取成员声明区间，其余来源按所属顶层项区间兜底。
+fn defDeclRange(db: *Database, entry: DefEntry) PlatformError!common.TextRange {
+    const origin = entry.origin orelse return common.TextRange.zero;
+    const lowered = try db.lower(origin.fileId());
+    const item_idx = origin.itemId().index();
+    if (item_idx >= lowered.lowered_items.len) return common.TextRange.zero;
+    const top = unwrapMacroItem(lowered.lowered_items[item_idx].item);
+    switch (origin) {
+        .top_item => return top.range(),
+        .member => |m| {
+            if (getContainerMember(top, m.member_idx)) |mem| return mem.range();
+        },
+        else => {},
+    }
+    return top.range();
+}
+
+/// 取顶层声明项自身携带的注解列表；声明无对应 HIR 项时返回空切片。
+///
+/// 指针内存约定：返回切片借用自 `LoweredFile`，随该文件内容变更失效，调用者不得释放。
+fn topItemAnnotations(db: *Database, entry: DefEntry) PlatformError![]const common.Annotation {
+    const origin = entry.origin orelse return &.{};
+    if (origin != .top_item) return &.{};
+    const lowered = try db.lower(origin.fileId());
+    const item_idx = origin.itemId().index();
+    if (item_idx >= lowered.lowered_items.len) return &.{};
+    return switch (unwrapMacroItem(lowered.lowered_items[item_idx].item).*) {
+        inline else => |payload| payload.annotations,
+    };
+}
+
+/// 校验 `@C` 结构体的声明约束：不能带泛型参数、不能实现接口。
+///
+/// 成员变量类型的 `Unit` 与 `CType` 约束在类型检查阶段判定
+/// （`checker.ItemChecker.checkCStructMemberType`），因为成员类型可能依赖类型推导；
+/// 主构造器 `let`/`var` 形参生成的成员字段没有绑定声明节点，暂不由该路径校验。
+fn validateCStructDeclarations(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (state.defs) |entry| {
+        if (entry.kind != .struct_) continue;
+        const nh = state.nominal_headers.get(entry.id.idx) orelse continue;
+        if (!nh.is_c_type) continue;
+        const origin = entry.origin orelse continue;
+        const fid = origin.fileId();
+        const decl_range = try defDeclRange(db, entry);
+
+        if (entry.type_param_names.len > 0) {
+            try diags.append(a, .{
+                .file = fid,
+                .range = decl_range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "@C 结构体不能带泛型参数",
+            });
+        }
+        if (nh.supertypes.len > 0) {
+            try diags.append(a, .{
+                .file = fid,
+                .range = decl_range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "@C 结构体不能实现接口",
+            });
+        }
+    }
+}
+
+/// 校验 `@C` 函数的声明约束：不能带泛型参数（对应编译器 `sema_cffi_cannot_have_type_param`）。
+///
+/// `@C` 的目标位置与作用域约束由内置注解目标表负责；`@CallingConv(CDECL)` 同样把函数归为 C ABI，
+/// 因此与 `@C` 共用 `DefFlags.is_c`。
+///
+/// 指针内存约定：`db`、`state` 与 `diags` 仅作读写借用，不转移所有权。
+fn validateCFuncDeclarations(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (state.defs) |entry| {
+        if (entry.kind != .func_) continue;
+        if (!entry.flags.is_c) continue;
+        if (entry.type_param_names.len == 0) continue;
+        const origin = entry.origin orelse continue;
+        try diags.append(a, .{
+            .file = origin.fileId(),
+            .range = try defDeclRange(db, entry),
+            .severity = .err,
+            .source = .typeck,
+            .message = "@C 函数不能带泛型参数",
+        });
+    }
+}
+
+/// 校验 `@Annotation` 类的声明约束：只能是 `class`，必须公开并至少提供一个 `const init`，
+/// 不能声明为 `abstract`、`open` 或 `sealed`，且 `target` 实参必须是 `AnnotationKind` 数组字面量。
+fn validateAnnotationClassDeclarations(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (state.defs) |entry| {
+        if (!entry.annotation.is_annotation_class) continue;
+        const origin = entry.origin orelse continue;
+        const fid = origin.fileId();
+        const decl_range = try defDeclRange(db, entry);
+        if (entry.kind != .class_) {
+            try diags.append(a, .{
+                .file = fid,
+                .range = decl_range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "@Annotation 只能修饰 class 声明",
+            });
+            continue;
+        }
+        if (entry.declared_vis != .public) {
+            try diags.append(a, .{
+                .file = fid,
+                .range = decl_range,
+                .severity = .warning,
+                .source = .typeck,
+                .message = "@Annotation 类必须声明为 public",
+            });
+        }
+        if (entry.flags.is_abstract or entry.flags.is_open or entry.flags.is_sealed) {
+            try diags.append(a, .{
+                .file = fid,
+                .range = decl_range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "@Annotation 类不能声明为 abstract、open 或 sealed",
+            });
+        }
+        var has_const_init = false;
+        for (entry.members) |member| {
+            const member_entry = state.getDef(member.idx) orelse continue;
+            if (member_entry.kind == .constructor and member_entry.flags.is_const) {
+                has_const_init = true;
+                break;
+            }
+        }
+        if (!has_const_init) {
+            try diags.append(a, .{
+                .file = fid,
+                .range = decl_range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "@Annotation 类必须提供至少一个 const init",
+            });
+        }
+        try validateAnnotationTargetArg(a, fid, try topItemAnnotations(db, entry), diags);
+    }
+}
+
+/// 校验 `@Annotation` 声明的 `target` 实参形态：只允许一个命名实参 `target`，
+/// 其值必须是 `AnnotationKind` 成员名组成的数组字面量。
+fn validateAnnotationTargetArg(
+    a: std.mem.Allocator,
+    fid: common.FileId,
+    annotations: []const common.Annotation,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (annotations) |annotation| {
+        const kind = annotation.builtin orelse continue;
+        if (kind != .annotation) continue;
+        var seen_target = false;
+        for (annotation.args) |arg| {
+            const name = arg.name orelse {
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = arg.range,
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = "@Annotation 只接受命名实参 target",
+                });
+                continue;
+            };
+            if (!std.mem.eql(u8, name.text, "target")) continue;
+            if (seen_target) {
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = arg.range,
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = "@Annotation 最多只能指定一个 target 实参",
+                });
+                continue;
+            }
+            seen_target = true;
+            const elements = switch (arg.value.*) {
+                .array_lit => |lit| lit.elements,
+                else => {
+                    try diags.append(a, .{
+                        .file = fid,
+                        .range = arg.value.range(),
+                        .severity = .err,
+                        .source = .typeck,
+                        .message = "@Annotation 的 target 实参必须为 AnnotationKind 数组字面量",
+                    });
+                    continue;
+                },
+            };
+            for (elements) |element| {
+                const element_name = singleSegmentPathText(element.value);
+                if (element_name != null and annotationTargetMaskOfName(element_name.?) != null) continue;
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = element.value.range(),
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = "@Annotation 的 target 实参只能使用 AnnotationKind 成员名",
+                });
+            }
+        }
+    }
+}
+
+/// `@Intrinsic` 允许出现的标准库包路径；与编译器 `Collector.cpp` 的 `intrinsicPkgs` 集合一致。
+const intrinsic_packages = [_][]const []const u8{
+    &.{ "std", "core" },
+    &.{ "std", "sync" },
+    &.{ "std", "math" },
+    &.{ "std", "overflow" },
+    &.{ "std", "runtime" },
+    &.{ "std", "net" },
+    &.{ "std", "reflect" },
+    &.{ "std", "unittest", "mock", "internal" },
+    &.{ "stdx", "effect" },
+    &.{ "std", "interop" },
+    &.{ "ohos", "ark_interop" },
+};
+
+/// 判定包路径是否在 `intrinsic_packages` 允许集合内。
+fn isIntrinsicAllowedPackage(db: *Database, pkg: PackageId) bool {
+    const info = db.pkg_interner.tryGetPackage(pkg) orelse return false;
+    for (intrinsic_packages) |path| {
+        if (info.segments.len != path.len) continue;
+        var matched = true;
+        for (info.segments, path) |seg, expected| {
+            if (!std.mem.eql(u8, db.strings.get(seg), expected)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
+
+/// 校验 `@Intrinsic` 声明：只能修饰顶层函数、必须显式书写返回类型，且只能出现在允许的标准库包。
+///
+/// `@Intrinsic` 函数允许没有函数体，因此这里不检查 `DefFlags.has_body`。
+fn validateIntrinsicDeclarations(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    const allowed_package = isIntrinsicAllowedPackage(db, state.pkg_id);
+    for (state.defs) |entry| {
+        if (!entry.annotation.is_intrinsic) continue;
+        const origin = entry.origin orelse continue;
+        const fid = origin.fileId();
+        const decl_range = try defDeclRange(db, entry);
+        if (entry.kind != .func_ or entry.owner != null) {
+            try diags.append(a, .{
+                .file = fid,
+                .range = decl_range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "@Intrinsic 只能修饰顶层函数",
+            });
+            continue;
+        }
+        const sig = state.callable_headers.get(entry.id.idx);
+        if (sig != null and sig.?.explicit_ret == null) {
+            try diags.append(a, .{
+                .file = fid,
+                .range = decl_range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "@Intrinsic 函数必须显式书写返回类型",
+            });
+        }
+        if (!allowed_package) {
+            try diags.append(a, .{
+                .file = fid,
+                .range = decl_range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "@Intrinsic 只能声明在允许的标准库包中",
+            });
+        }
+    }
+}
+
+/// 内置注解校验位置：文件顶层声明或容器（类、结构体、枚举、接口、`extend`）成员声明。
+const AnnotationDeclSite = enum {
+    /// 文件顶层声明。
+    top_level,
+    /// 容器成员声明。
+    member,
+};
+
+/// 声明项在当前位置对应的内置注解可修饰位置；宏展开项没有可判定的位置，返回 `null`。
+///
+/// 指针内存约定：`item` 仅作只读借用，不转移所有权。
+fn builtinTargetOf(item: *const common.HirItem, site: AnnotationDeclSite) ?builtin_ann.Target {
+    return switch (item.*) {
+        .func => if (site == .member) .member_func else .global_func,
+        .main => .main_func,
+        .class => .class_decl,
+        .struct_ => .struct_decl,
+        .enum_ => .enum_decl,
+        .interface => .interface_decl,
+        .extend_ => .extend_decl,
+        .type_alias => .type_alias,
+        .binding => if (site == .member) .member_var else .global_var,
+        .prop => .member_prop,
+        .init, .primary_ctor, .finalizer => .ctor,
+        .foreign => |fg| if (fg.is_block) .foreign_block else .foreign_func,
+        .macro_ => .macro_def,
+        .macro_expand => null,
+    };
+}
+
+/// 追加一条内置注解诊断；`message` 由 `a` 分配，随包状态 arena 释放。
+fn appendAnnotationDiag(
+    a: std.mem.Allocator,
+    fid: common.FileId,
+    range: common.TextRange,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+    comptime fmt: []const u8,
+    args: anytype,
+) PlatformError!void {
+    try diags.append(a, .{
+        .file = fid,
+        .range = range,
+        .severity = .err,
+        .source = .name_res,
+        .message = try std.fmt.allocPrint(a, fmt, args),
+    });
+}
+
+/// 返回种类为 `kind` 的内置注解在同一位置第二次出现的源码区间；未出现两次时返回 `null`。
+fn secondOccurrenceRange(annotations: []const common.Annotation, kind: builtin_ann.BuiltinAnnotation) ?common.TextRange {
+    var seen = false;
+    for (annotations) |annotation| {
+        const annotation_kind = annotation.builtin orelse continue;
+        if (annotation_kind != kind) continue;
+        if (seen) return annotation.range;
+        seen = true;
+    }
+    return null;
+}
+
+/// 判定同一位置的注解列表中是否含有种类为 `kind` 的内置注解。
+///
+/// 只统计 lowering 已按 feature 总表分类的注解，因此 feature 未启用时同名注解不计入。
+fn hasBuiltinAnnotation(annotations: []const common.Annotation, kind: builtin_ann.BuiltinAnnotation) bool {
+    for (annotations) |annotation| {
+        if ((annotation.builtin orelse continue) == kind) return true;
+    }
+    return false;
+}
+
+/// 校验同一位置上的一批内置注解：可修饰位置、实参个数、模块范围与重复出现。
+///
+/// 只处理 lowering 已按 feature 总表分类的注解（`Annotation.builtin` 非空）；`@When` 的重复
+/// 由 `platform/When.zig` 发射，这里排除，避免同一问题报两次。
+///
+/// 指针内存约定：`annotations` 仅作只读借用；诊断消息由 `a` 分配。
+fn validateBuiltinAnnotations(
+    db: *Database,
+    a: std.mem.Allocator,
+    fid: common.FileId,
+    annotations: []const common.Annotation,
+    target: builtin_ann.Target,
+    in_std_module: bool,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    var kinds: std.ArrayListUnmanaged(builtin_ann.BuiltinAnnotation) = .empty;
+    for (annotations) |annotation| {
+        if (annotation.path.len == 0) continue;
+        const kind = annotation.builtin orelse continue;
+        const spec = builtin_ann.findByName(annotation.path[annotation.path.len - 1].text) orelse continue;
+        // cjcj 编译器允许 `@FastNative` 修饰带 `@NoHeapAlloc` 的顶层函数
+        // （`packages/sema/src/FFI/CFFICheck.cj` 的 `CheckAnnoFastNative`），其余位置保持拒绝。
+        const fast_native_on_managed_func = kind == .fast_native and target == .global_func and
+            hasBuiltinAnnotation(annotations, .no_heap_alloc);
+        if (!builtin_ann.allows(spec, target) and !fast_native_on_managed_func) {
+            try appendAnnotationDiag(a, fid, annotation.range, diags, "注解 '@{s}' 不能修饰该声明", .{spec.name});
+        }
+        if (!builtin_ann.acceptsArgCount(effectiveArgRule(db, spec), annotation.args.len)) {
+            try appendAnnotationDiag(a, fid, annotation.range, diags, "注解 '@{s}' 实参个数不合法", .{spec.name});
+        }
+        // `@C` 的布局实参只在 `cjcj/cffi:1.0` 启用时被接受。
+        if (kind == .c and annotation.args.len > 0 and cLayoutEnabled(db)) {
+            try validateCLayoutArgs(a, fid, annotation, target, diags);
+        }
+        if (spec.module_scope == .std_only and !in_std_module) {
+            try appendAnnotationDiag(a, fid, annotation.range, diags, "注解 '@{s}' 只能在 std 模块使用", .{spec.name});
+        }
+        if (kind != .when) try kinds.append(a, kind);
+    }
+    const duplicate = builtin_ann.firstDuplicate(kinds.items) orelse return;
+    const range = secondOccurrenceRange(annotations, duplicate) orelse return;
+    try appendAnnotationDiag(a, fid, range, diags, "注解 '@{s}' 重复", .{builtin_ann.specOf(duplicate).name});
+}
+
+/// 判定当前 sema feature 表是否启用 `cjcj/cffi:1.0`（提供 `@C` 布局实参与 cjcj 方言注解）。
+fn cLayoutEnabled(db: *const Database) bool {
+    return db.sema_features.contains(.cjcj_cffi_1_0);
+}
+
+/// 返回内置注解 `spec` 在当前 sema feature 表下生效的实参规则。
+///
+/// 只影响 `@C` 的布局实参：feature 未启用时按不接收实参处理；其余规则与 feature 无关。
+fn effectiveArgRule(db: *const Database, spec: *const builtin_ann.Spec) builtin_ann.ArgRule {
+    return switch (spec.args) {
+        .c_layout => if (cLayoutEnabled(db)) spec.args else .none,
+        else => spec.args,
+    };
+}
+
+/// 判定注解实参表达式是否为不带取值的 `packed` 标识符。
+fn isPackedIdentifier(expr: *const common.HirExpr) bool {
+    if (expr.* != .path) return false;
+    const segments = expr.path.segments;
+    if (segments.len != 1) return false;
+    return !segments[0].name.is_raw and std.mem.eql(u8, segments[0].name.text, "packed");
+}
+
+/// 判定布局实参取值是否为 1 到 128 之间的 2 的幂的非负整数字面量。
+fn isValidCLayoutValue(expr: *const common.HirExpr) bool {
+    if (expr.* != .int_lit) return false;
+    const magnitude = literal_mod.parseIntegerMagnitude(expr.int_lit.text) orelse return false;
+    if (magnitude < 1 or magnitude > 128) return false;
+    return std.math.isPowerOfTwo(@as(u8, @intCast(magnitude)));
+}
+
+/// 校验 `@C` 的 C 布局实参（`cjcj/cffi:1.0`）：只允许修饰 `struct` 声明，且只接受
+/// `align: <值>`、`packed` 与 `packed: <值>`，同一参数不得重复。
+///
+/// `align`/`packed` 的取值必须为 1 到 128 之间的 2 的幂，其他命名参数、负数字面量、字符串等
+/// 非法形态都按非法实参报告。
+///
+/// 指针内存约定：`annotation` 仅作只读借用；诊断消息由 `a` 分配。
+fn validateCLayoutArgs(
+    a: std.mem.Allocator,
+    fid: common.FileId,
+    annotation: common.Annotation,
+    target: builtin_ann.Target,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    if (target != .struct_decl) {
+        try appendAnnotationDiag(a, fid, annotation.range, diags, "注解 '@C' 的布局实参只能修饰 struct 声明", .{});
+        return;
+    }
+
+    var seen_align = false;
+    var seen_packed = false;
+    for (annotation.args) |arg| {
+        if (arg.name) |name| {
+            if (std.mem.eql(u8, name.text, "align")) {
+                if (seen_align) {
+                    try appendAnnotationDiag(a, fid, arg.range, diags, "注解 '@C' 的布局参数 align 重复", .{});
+                    continue;
+                }
+                seen_align = true;
+                if (!isValidCLayoutValue(arg.value)) {
+                    try appendAnnotationDiag(a, fid, arg.range, diags, "注解 '@C' 的 align 值必须为 1 到 128 之间的 2 的幂", .{});
+                }
+                continue;
+            }
+            if (std.mem.eql(u8, name.text, "packed")) {
+                if (seen_packed) {
+                    try appendAnnotationDiag(a, fid, arg.range, diags, "注解 '@C' 的布局参数 packed 重复", .{});
+                    continue;
+                }
+                seen_packed = true;
+                if (!isValidCLayoutValue(arg.value)) {
+                    try appendAnnotationDiag(a, fid, arg.range, diags, "注解 '@C' 的 packed 值必须为 1 到 128 之间的 2 的幂", .{});
+                }
+                continue;
+            }
+            try appendAnnotationDiag(a, fid, arg.range, diags, "注解 '@C' 不支持布局参数 {s}", .{name.text});
+            continue;
+        }
+
+        // 位置实参只接受不带取值的 `packed`；`align` 必须写成命名参数。
+        if (!isPackedIdentifier(arg.value)) {
+            try appendAnnotationDiag(a, fid, arg.range, diags, "注解 '@C' 的布局实参只接受 'align: <值>' 或 'packed[: <值>]'", .{});
+            continue;
+        }
+        if (seen_packed) {
+            try appendAnnotationDiag(a, fid, arg.range, diags, "注解 '@C' 的布局参数 packed 重复", .{});
+            continue;
+        }
+        seen_packed = true;
+    }
+}
+
+/// 校验函数、构造器、终结器、`main` 与宏定义这些声明级形参上的内置注解。
+///
+/// 形参位置宏调用本身属于宏输入，其注解不在本路径校验。
+///
+/// 指针内存约定：`params` 仅作只读借用。
+fn validateParamAnnotations(
+    db: *Database,
+    a: std.mem.Allocator,
+    fid: common.FileId,
+    params: []const common.Param,
+    in_std_module: bool,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    const ctx: when_mod.Context = .{ .db = db, .file = fid, .arena = a };
+    for (params) |*param| {
+        if (!try when_mod.isParamActive(ctx, param)) continue;
+        const hp = unwrapHirParam(param.*) orelse continue;
+        try validateBuiltinAnnotations(db, a, fid, hp.annotations, .param, in_std_module, diags);
+    }
+}
+
+/// 校验容器成员上的内置注解；`@When` 过滤后的成员不参与校验。
+///
+/// 指针内存约定：`members` 仅作只读借用。
+fn validateMemberAnnotations(
+    db: *Database,
+    a: std.mem.Allocator,
+    fid: common.FileId,
+    members: []const common.HirItem,
+    in_std_module: bool,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    const ctx: when_mod.Context = .{ .db = db, .file = fid, .arena = a };
+    for (members) |*mem| {
+        if (!try when_mod.isItemActive(ctx, mem)) continue;
+        try validateItemAnnotations(db, a, fid, mem, .member, in_std_module, diags);
+    }
+}
+
+/// 校验单个声明项及其子位置（成员、枚举构造器、`foreign` 成员、形参）上的内置注解。
+///
+/// 宏展开项（`.macro_expand`）包裹的声明与注解由宏展开路径负责，本路径跳过。
+///
+/// 指针内存约定：`item` 仅作只读借用，不转移所有权。
+fn validateItemAnnotations(
+    db: *Database,
+    a: std.mem.Allocator,
+    fid: common.FileId,
+    item: *const common.HirItem,
+    site: AnnotationDeclSite,
+    in_std_module: bool,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    if (builtinTargetOf(item, site)) |target| {
+        const annotations: []const common.Annotation = switch (item.*) {
+            inline else => |payload| payload.annotations,
+        };
+        try validateBuiltinAnnotations(db, a, fid, annotations, target, in_std_module, diags);
+    }
+
+    switch (item.*) {
+        .func => |f| try validateParamAnnotations(db, a, fid, f.params, in_std_module, diags),
+        .main => |m| try validateParamAnnotations(db, a, fid, m.params, in_std_module, diags),
+        .init => |in| try validateParamAnnotations(db, a, fid, in.params, in_std_module, diags),
+        .finalizer => |fin| try validateParamAnnotations(db, a, fid, fin.params, in_std_module, diags),
+        .primary_ctor => |pc| try validateParamAnnotations(db, a, fid, pc.params, in_std_module, diags),
+        .macro_ => |mc| try validateParamAnnotations(db, a, fid, mc.params, in_std_module, diags),
+        .prop => |p| {
+            for (p.accessors) |accessor| {
+                try validateParamAnnotations(db, a, fid, accessor.params, in_std_module, diags);
+            }
+        },
+        .class => |c| try validateMemberAnnotations(db, a, fid, c.members, in_std_module, diags),
+        .struct_ => |s| try validateMemberAnnotations(db, a, fid, s.members, in_std_module, diags),
+        .interface => |i| try validateMemberAnnotations(db, a, fid, i.members, in_std_module, diags),
+        .extend_ => |ex| try validateMemberAnnotations(db, a, fid, ex.members, in_std_module, diags),
+        .enum_ => |e| {
+            const ctx: when_mod.Context = .{ .db = db, .file = fid, .arena = a };
+            for (e.variants) |*variant| {
+                if (!try when_mod.isVariantActive(ctx, variant)) continue;
+                const ctor = unwrapEnumCtor(variant) orelse continue;
+                try validateBuiltinAnnotations(db, a, fid, ctor.annotations, .enum_constructor, in_std_module, diags);
+            }
+            try validateMemberAnnotations(db, a, fid, e.members, in_std_module, diags);
+        },
+        .foreign => |fg| {
+            const ctx: when_mod.Context = .{ .db = db, .file = fid, .arena = a };
+            for (fg.members) |*mem| {
+                if (!try when_mod.isItemActive(ctx, mem)) continue;
+                if (mem.* != .func) continue;
+                try validateBuiltinAnnotations(db, a, fid, mem.func.annotations, .foreign_func, in_std_module, diags);
+            }
+        },
+        else => {},
+    }
+}
+
+/// 校验表达式池中可达 Lambda 上的内置注解与 Lambda 形参注解。
+///
+/// 指针内存约定：`exprs` 仅作只读借用。
+fn validateLambdaExpressions(
+    db: *Database,
+    a: std.mem.Allocator,
+    fid: common.FileId,
+    exprs: []const *const common.HirExpr,
+    in_std_module: bool,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (exprs) |expr| {
+        if (expr.* != .lambda) continue;
+        try validateBuiltinAnnotations(db, a, fid, expr.lambda.annotations, .lambda, in_std_module, diags);
+        try validateParamAnnotations(db, a, fid, expr.lambda.params, in_std_module, diags);
+    }
+}
+
+/// 校验单份已 lowering 文件的全部内置注解用法：导入声明、顶层声明、容器成员、枚举构造器、
+/// `foreign` 成员、声明级形参与可达 Lambda 及其形参。
+///
+/// `@When` 过滤后的顶层项与成员不参与校验；重复求值使用静默上下文，诊断仍由登记路径发射，
+/// 本函数只追加注解位置、实参个数、模块范围与重复出现的诊断。
+///
+/// 以下位置无法从 HIR 恢复，暂未校验：`features` 指令上的 `@NonProduct`（`HirFile.features`
+/// 不保留注解，lowering 阶段已丢弃），以及 `.macro_expand` 包裹的声明与其前置注解。
+fn validateFileAnnotations(
+    db: *Database,
+    a: std.mem.Allocator,
+    fid: common.FileId,
+    lowered: *const frontend.LoweredFile,
+    in_std_module: bool,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (lowered.hir_file.imports) |imp| {
+        try validateBuiltinAnnotations(db, a, fid, imp.annotations, .import_decl, in_std_module, diags);
+    }
+
+    const ctx: when_mod.Context = .{ .db = db, .file = fid, .arena = a };
+    for (lowered.hir_file.items, 0..) |*item, item_idx| {
+        if (!try when_mod.isItemActive(ctx, item)) continue;
+        try validateItemAnnotations(db, a, fid, item, .top_level, in_std_module, diags);
+        if (item_idx >= lowered.lowered_items.len) continue;
+        try validateLambdaExpressions(db, a, fid, lowered.lowered_items[item_idx].exprs, in_std_module, diags);
     }
 }
 
@@ -2865,14 +3612,199 @@ pub fn unwrapEnumCtor(variant: *const common.EnumVariant) ?*const common.EnumCon
     return &cur.constructor;
 }
 
-/// 判定注解列表中是否存在名称（取 `path` 最后一段）为 `name` 的注解。
-/// 指针内存约定：`annotations` 仅作只读借用，不转移所有权。
-fn hasAnnotationNamed(annotations: []const common.Annotation, name: []const u8) bool {
+/// 声明注解的派生结果。
+///
+/// `is_c` 与 `meta` 必须来自同一次扫描：`@C` 只体现在标志位上，`@CallingConv[CDECL]` 同时写两处。
+const DeclarationAnnotations = struct {
+    meta: AnnotationMeta = .{},
+    is_c: bool = false,
+};
+
+/// 从声明上的注解列表推导编译标记元数据。
+///
+/// 只识别 lowering 已按 feature 总表分类的内置注解（读取 `Annotation.builtin`，不按名称文本匹配）；
+/// `@When` 已完成条件过滤，其余不影响声明元数据的注解在此忽略。
+/// 本阶段只做 best-effort 提取：参数形态不合法的部分被忽略且不产生诊断，重复与位置校验由后续阶段负责。
+///
+/// 指针内存约定：返回值的 `meta.attrs` 切片由 `a` 分配，随包状态 arena 释放。
+fn annotationMetaFromAnnotations(
+    db: *Database,
+    a: std.mem.Allocator,
+    annotations: []const common.Annotation,
+) PlatformError!DeclarationAnnotations {
+    var derived: DeclarationAnnotations = .{};
+    var attrs: std.ArrayListUnmanaged(InternedId) = .empty;
     for (annotations) |annotation| {
-        if (annotation.path.len == 0) continue;
-        if (std.mem.eql(u8, annotation.path[annotation.path.len - 1].text, name)) return true;
+        switch (annotation.builtin orelse continue) {
+            .c => derived.is_c = true,
+            .calling_conv => {
+                if (callingConvOf(annotation) == .cdecl) {
+                    derived.meta.calling_conv = .cdecl;
+                    derived.is_c = true;
+                }
+            },
+            .fast_native => derived.meta.is_fast_native = true,
+            .intrinsic => derived.meta.is_intrinsic = true,
+            .frozen => derived.meta.is_frozen = true,
+            .const_safe => derived.meta.is_const_safe = true,
+            .overflow_throwing => derived.meta.overflow = .throwing,
+            .overflow_wrapping => derived.meta.overflow = .wrapping,
+            .overflow_saturating => derived.meta.overflow = .saturating,
+            .deprecated => derived.meta.deprecated = try deprecatedInfoOf(db, annotation),
+            .attribute => try collectAttrs(db, a, annotation, &attrs),
+            .annotation => {
+                derived.meta.is_annotation_class = true;
+                derived.meta.annotation_targets = annotationTargetsOf(annotation);
+            },
+            .when,
+            .ensure_prepared_to_mock,
+            .non_product,
+            .java,
+            .java_mirror,
+            .java_impl,
+            .java_has_default,
+            .objc,
+            .objc_mirror,
+            .objc_impl,
+            .objc_init,
+            .objc_optional,
+            .foreign_name,
+            .foreign_getter_name,
+            .foreign_setter_name,
+            // cjcj 方言注解只参与目标与实参校验，不影响声明元数据。
+            .no_heap_alloc,
+            .no_write_barrier,
+            .no_write_barrier_rec,
+            .no_stack_grow,
+            .system_stack,
+            => {},
+        }
     }
-    return false;
+    if (attrs.items.len > 0) derived.meta.attrs = try attrs.toOwnedSlice(a);
+    return derived;
+}
+
+/// 提取 `@CallingConv` 的调用约定；本阶段只识别 `CDECL`，其他取值按未指定处理。
+fn callingConvOf(annotation: common.Annotation) CallingConvention {
+    const arg = firstPositionalArg(annotation) orelse return .none;
+    const name = singleSegmentPathText(arg) orelse return .none;
+    return if (std.mem.eql(u8, name, "CDECL")) .cdecl else .none;
+}
+
+/// 提取 `@Deprecated` 的 `message`、`since` 与 `strict` 实参；缺失或形态不合法的部分保持默认值。
+///
+/// 指针内存约定：返回值的驻留文本借用自 `db.strings`，调用者不得释放。
+fn deprecatedInfoOf(db: *Database, annotation: common.Annotation) PlatformError!DeprecatedInfo {
+    var info: DeprecatedInfo = .{};
+    for (annotation.args) |arg| {
+        const arg_name: ?[]const u8 = if (arg.name) |n| n.text else null;
+        switch (arg.value.*) {
+            .string_lit => |lit| {
+                const text = stringLiteralText(lit);
+                if (arg_name) |name| {
+                    if (std.mem.eql(u8, name, "since")) {
+                        info.since = try db.strings.intern(text);
+                        continue;
+                    }
+                    if (!std.mem.eql(u8, name, "message")) continue;
+                }
+                if (info.message == null) info.message = try db.strings.intern(text);
+            },
+            .bool_lit => |lit| {
+                const name = arg_name orelse continue;
+                if (std.mem.eql(u8, name, "strict")) info.strict = lit.value;
+            },
+            else => {},
+        }
+    }
+    return info;
+}
+
+/// 收集 `@Attribute` 的标识符与字符串字面量实参作为属性名；其他形态的属性实参在本阶段跳过。
+fn collectAttrs(
+    db: *Database,
+    a: std.mem.Allocator,
+    annotation: common.Annotation,
+    attrs: *std.ArrayListUnmanaged(InternedId),
+) PlatformError!void {
+    for (annotation.args) |arg| {
+        const text: []const u8 = switch (arg.value.*) {
+            .string_lit => |lit| stringLiteralText(lit),
+            .path => |path| if (path.segments.len == 1) path.segments[0].name.text else continue,
+            else => continue,
+        };
+        try attrs.append(a, try db.strings.intern(text));
+    }
+}
+
+/// 提取 `@Annotation` 的 `target` 数组实参为使用位置位掩码；省略 `target` 时允许全部位置。
+fn annotationTargetsOf(annotation: common.Annotation) u16 {
+    for (annotation.args) |arg| {
+        const name = arg.name orelse continue;
+        if (!std.mem.eql(u8, name.text, "target")) continue;
+        const elements = switch (arg.value.*) {
+            .array_lit => |lit| lit.elements,
+            else => return pkg_state_mod.annotation_targets_all,
+        };
+        var mask: u16 = 0;
+        for (elements) |element| {
+            const element_name = singleSegmentPathText(element.value) orelse continue;
+            mask |= annotationTargetMaskOfName(element_name) orelse continue;
+        }
+        return mask;
+    }
+    return pkg_state_mod.annotation_targets_all;
+}
+
+/// 返回 `std.core.AnnotationKind` 成员名对应的使用位置位掩码；不是已知成员名时返回 `null`。
+fn annotationTargetMaskOfName(name: []const u8) ?u16 {
+    const Target = pkg_state_mod.AnnotationTarget;
+    const table = [_]struct { []const u8, Target }{
+        .{ "Type", .type },
+        .{ "Parameter", .parameter },
+        .{ "Init", .init },
+        .{ "MemberProperty", .member_property },
+        .{ "MemberFunction", .member_function },
+        .{ "MemberVariable", .member_variable },
+        .{ "EnumConstructor", .enum_constructor },
+        .{ "GlobalFunction", .global_function },
+        .{ "GlobalVariable", .global_variable },
+        .{ "Extension", .extension },
+    };
+    for (table) |entry| {
+        if (std.mem.eql(u8, entry[0], name)) return pkg_state_mod.annotationTargetMask(entry[1]);
+    }
+    return null;
+}
+
+/// 取注解的第一个位置实参表达式；无位置实参时返回 `null`。
+///
+/// 指针内存约定：返回指针借用自 `annotation.args`，调用者不得释放。
+fn firstPositionalArg(annotation: common.Annotation) ?*const common.HirExpr {
+    for (annotation.args) |arg| {
+        if (arg.name == null) return arg.value;
+    }
+    return null;
+}
+
+/// 取单段路径表达式的名字文本；不是单段路径表达式时返回 `null`。
+///
+/// 指针内存约定：返回切片借用自 `expr` 所属内存池，调用者不得释放。
+fn singleSegmentPathText(expr: *const common.HirExpr) ?[]const u8 {
+    const path = switch (expr.*) {
+        .path => |p| p,
+        else => return null,
+    };
+    return if (path.segments.len == 1) path.segments[0].name.text else null;
+}
+
+/// 提取字符串字面量的值文本；HIR 保存含引号的源码文本，此处按书写形式去掉包围引号。
+fn stringLiteralText(lit: common.StringLit) []const u8 {
+    const text = lit.text;
+    return switch (lit.kind) {
+        .single => if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') text[1 .. text.len - 1] else text,
+        .multiline, .raw_multiline => if (text.len >= 6 and std.mem.startsWith(u8, text, "\"\"\"") and std.mem.endsWith(u8, text, "\"\"\"")) text[3 .. text.len - 3] else text,
+    };
 }
 
 /// 从容器顶层 `HirItem` 按下标获取第 `member_idx` 个成员；返回指针借用自入参 `top` 所属内存池，调用者不得释放。
@@ -2886,4 +3818,202 @@ pub fn getContainerMember(top: *const common.HirItem, member_idx: u32) ?*const c
         else => return null,
     };
     return if (member_idx < list.len) &list[member_idx] else null;
+}
+
+test "isIntrinsicAllowedPackage 按编译器集合判定 @Intrinsic 包" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const s_std = try db.strings.intern("std");
+    const s_core = try db.strings.intern("core");
+    const s_collection = try db.strings.intern("collection");
+    const s_unittest = try db.strings.intern("unittest");
+    const s_mock = try db.strings.intern("mock");
+    const s_internal = try db.strings.intern("internal");
+
+    const core_pkg = try db.pkg_interner.internPackage(null, &.{ s_std, s_core });
+    try std.testing.expect(isIntrinsicAllowedPackage(&db, core_pkg));
+
+    const mock_internal_pkg = try db.pkg_interner.internPackage(null, &.{ s_std, s_unittest, s_mock, s_internal });
+    try std.testing.expect(isIntrinsicAllowedPackage(&db, mock_internal_pkg));
+
+    const collection_pkg = try db.pkg_interner.internPackage(null, &.{ s_std, s_collection });
+    try std.testing.expect(!isIntrinsicAllowedPackage(&db, collection_pkg));
+}
+
+test "@C 目标与泛型约束、@Intrinsic 包集合的端到端诊断" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // 合法 @C 位置：foreign func、foreign 块、顶层函数与 struct。
+    const cffi_src =
+        \\package demo.cffi
+        \\
+        \\@C
+        \\foreign func strlen(s: CString): Int64
+        \\
+        \\@C
+        \\foreign {
+        \\    func abs(x: Int32): Int32
+        \\}
+        \\
+        \\@C
+        \\func exported(x: Int32): Int32 {
+        \\    return x
+        \\}
+        \\
+        \\@C
+        \\struct Point {
+        \\    let x: Int32
+        \\}
+    ;
+    const cffi_file = try db.addWorkspaceFile("/demo/cffi/cffi.cj", cffi_src, .{});
+    const cffi_diags = try db.allDiagnostics(gpa, cffi_file);
+    defer gpa.free(cffi_diags);
+    for (cffi_diags) |d| std.debug.print("@C 合法声明意外诊断: {s}\n", .{d.message});
+    try std.testing.expectEqual(@as(usize, 0), cffi_diags.len);
+
+    // @C 函数不能泛型。
+    const generic_src =
+        \\package demo.cffi.generic
+        \\
+        \\@C
+        \\func identity<T>(x: T): T {
+        \\    return x
+        \\}
+    ;
+    const generic_file = try db.addWorkspaceFile("/demo/cffi/generic.cj", generic_src, .{});
+    const generic_diags = try db.allDiagnostics(gpa, generic_file);
+    defer gpa.free(generic_diags);
+    var generic_c_errors: usize = 0;
+    for (generic_diags) |d| {
+        if (std.mem.indexOf(u8, d.message, "@C 函数不能带泛型参数") != null) generic_c_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), generic_c_errors);
+
+    // @Intrinsic 在编译器允许包内通过，在集合外包报错。
+    const intrinsic_allowed_src =
+        \\protected package std.unittest.mock.internal
+        \\
+        \\@Intrinsic
+        \\public unsafe func allowed<T>(x: T): T
+    ;
+    const intrinsic_allowed_file = try db.addWorkspaceFile("/std/unittest/mock/internal/allowed.cj", intrinsic_allowed_src, .{});
+    const intrinsic_allowed_diags = try db.allDiagnostics(gpa, intrinsic_allowed_file);
+    defer gpa.free(intrinsic_allowed_diags);
+    for (intrinsic_allowed_diags) |d| std.debug.print("@Intrinsic 允许包意外诊断: {s}\n", .{d.message});
+    try std.testing.expectEqual(@as(usize, 0), intrinsic_allowed_diags.len);
+
+    const intrinsic_denied_src =
+        \\package std.collection
+        \\
+        \\@Intrinsic
+        \\public func denied(): Int64
+    ;
+    const intrinsic_denied_file = try db.addWorkspaceFile("/std/collection/denied.cj", intrinsic_denied_src, .{});
+    const intrinsic_denied_diags = try db.allDiagnostics(gpa, intrinsic_denied_file);
+    defer gpa.free(intrinsic_denied_diags);
+    var denied_errors: usize = 0;
+    for (intrinsic_denied_diags) |d| {
+        if (std.mem.indexOf(u8, d.message, "@Intrinsic 只能声明在允许的标准库包中") != null) denied_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), denied_errors);
+}
+
+/// 测试辅助：用外部启用表文本解析总表；列表非法时终止测试。
+fn expectFeatureSet(text: []const u8) !common.features.FeatureSet {
+    return common.features.resolveListOrError(text) catch error.UnexpectedFeatureOutcome;
+}
+
+/// 测试辅助：统计 `diags` 中包含 `needle` 的错误条数。
+fn countErrorMentions(diags: []const common.Diagnostic, needle: []const u8) usize {
+    var count: usize = 0;
+    for (diags) |d| {
+        if (d.severity != .err) continue;
+        if (std.mem.indexOf(u8, d.message, needle) != null) count += 1;
+    }
+    return count;
+}
+
+test "@C 布局实参按 cjcj/cffi:1.0 门控并校验取值" {
+    const gpa = std.testing.allocator;
+    const legal_src =
+        \\package demo.calign
+        \\
+        \\@C[align: 64]
+        \\struct CacheLine {
+        \\    let tag: UInt8
+        \\}
+        \\
+        \\@C[packed]
+        \\struct PackedOne {
+        \\    let tag: UInt8
+        \\}
+        \\
+        \\@C[packed: 8, align: 64]
+        \\struct PackedAligned {
+        \\    let tag: UInt8
+        \\}
+    ;
+    const illegal_src =
+        \\package demo.calign.bad
+        \\
+        \\@C[align: 3]
+        \\struct NotPowerOfTwo {
+        \\    let tag: UInt8
+        \\}
+        \\
+        \\@C[align: 256]
+        \\struct TooLarge {
+        \\    let tag: UInt8
+        \\}
+        \\
+        \\@C[packed: -8]
+        \\struct Negative {
+        \\    let tag: UInt8
+        \\}
+        \\
+        \\@C[align: "64"]
+        \\struct NotInteger {
+        \\    let tag: UInt8
+        \\}
+        \\
+        \\@C[align: 64]
+        \\func onFunction(value: Int64): Int64 {
+        \\    return value
+        \\}
+        \\
+        \\@C[align: 64, align: 32]
+        \\struct DuplicateAlign {
+        \\    let tag: UInt8
+        \\}
+    ;
+
+    // 默认总表：`@C` 不接收实参，三个带布局实参的声明各报一条个数错误。
+    var default_db = try Database.init(gpa, .{});
+    defer default_db.deinit();
+    const default_file = try default_db.addWorkspaceFile("/demo/calign/default.cj", legal_src, .{});
+    const default_diags = try default_db.allDiagnostics(gpa, default_file);
+    defer gpa.free(default_diags);
+    try std.testing.expectEqual(
+        @as(usize, 3),
+        countErrorMentions(default_diags, "注解 '@C' 实参个数不合法"),
+    );
+
+    // 启用 cjcj/cffi:1.0：合法形态零诊断，非法形态逐条报错。
+    var enabled_db = try Database.init(gpa, .{ .features = try expectFeatureSet("cjcj/cffi:1.0") });
+    defer enabled_db.deinit();
+    const legal_file = try enabled_db.addWorkspaceFile("/demo/calign/legal.cj", legal_src, .{});
+    const legal_diags = try enabled_db.allDiagnostics(gpa, legal_file);
+    defer gpa.free(legal_diags);
+    for (legal_diags) |d| std.debug.print("@C 合法布局实参意外诊断: {s}\n", .{d.message});
+    try std.testing.expectEqual(@as(usize, 0), legal_diags.len);
+
+    const illegal_file = try enabled_db.addWorkspaceFile("/demo/calign/illegal.cj", illegal_src, .{});
+    const illegal_diags = try enabled_db.allDiagnostics(gpa, illegal_file);
+    defer gpa.free(illegal_diags);
+    for (illegal_diags) |d| std.debug.print("@C 非法布局实参诊断: {s}\n", .{d.message});
+    try std.testing.expectEqual(@as(usize, 6), illegal_diags.len);
 }

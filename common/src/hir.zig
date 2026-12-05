@@ -1819,6 +1819,8 @@ pub const ForeignItem = struct {
     annotations: []const Annotation = &.{},
     /// 外部声明成员列表。
     members: []const HirItem = &.{},
+    /// 是否为花括号块形式 `foreign { ... }`；`false` 表示单声明的 `foreign func ...`。
+    is_block: bool = false,
     /// 整个声明在源文件中的左闭右开字节区间。
     range: TextRange,
 };

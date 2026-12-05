@@ -751,6 +751,7 @@ pub const ItemChecker = struct {
                     const exp_elems = db.types.getList(db.types.get(unboxed_exp).tuple);
                     if (exp_elems.len == t.elements.len) {
                         for (t.elements, exp_elems) |*el, ety| {
+                            try self.checkTupleElementType(el.range(), ety);
                             _ = try self.checkExpr(el, ety);
                         }
                         return expected;
@@ -765,6 +766,7 @@ pub const ItemChecker = struct {
                         const elem_elems = db.types.getList(db.types.get(eargs[0]).tuple);
                         if (elem_elems.len == t.elements.len) {
                             for (t.elements, elem_elems) |*el, ety| {
+                                try self.checkTupleElementType(el.range(), ety);
                                 _ = try self.checkExpr(el, ety);
                             }
                             return expected;
@@ -801,6 +803,33 @@ pub const ItemChecker = struct {
         if (self.db.types.hasErr(actual) or self.db.types.hasErr(expected) or expected == TypeInterner.quest_ty) return;
         if (!try subtype_mod.isSubtype(self.db, self.global_item.file, actual, expected, .{})) {
             try self.emitDiag(range, .err, "表达式类型与期望类型不兼容");
+            return;
+        }
+        // `@C` 结构体只能与自身或同类型互操作，不能借隐式装箱转换为接口类型。
+        if (try subtype_mod.isCStructBoxedToInterface(self.db, actual, expected)) {
+            try self.emitDiag(range, .err, "@C 结构体实例不能自动装箱为接口");
+        }
+    }
+
+    /// 校验元组元素类型：`@C` 结构体实例不能作为元组成员。
+    fn checkTupleElementType(self: *ItemChecker, range: common.TextRange, ty: TypeId) PlatformError!void {
+        if (try subtype_mod.isCStructType(self.db, ty)) {
+            try self.emitDiag(range, .err, "@C 结构体不能作为元组成员类型");
+        }
+    }
+
+    /// 校验当前 `@C` 结构体内的成员变量类型：不能为 `Unit`，且必须满足 `CType` 约束。
+    fn checkCStructMemberType(self: *ItemChecker, range: common.TextRange, ty: TypeId) PlatformError!void {
+        const owner = self.enclosing_nominal orelse return;
+        const nh = self.db.nominalHeaderOf(owner) catch return;
+        if (!nh.is_c_type) return;
+        if (ty == TypeInterner.err_ty) return;
+        if (ty == TypeInterner.unit_ty) {
+            try self.emitDiag(range, .err, "@C 结构体成员类型不能为 Unit");
+            return;
+        }
+        if (!try builtin_type_mod.isValidCPointerElement(self.db, ty)) {
+            try self.emitDiag(range, .err, "@C 结构体成员类型必须满足 CType 约束");
         }
     }
 
@@ -961,6 +990,7 @@ pub const ItemChecker = struct {
                 defer db.gpa.free(elem_tys);
                 for (t.elements, 0..) |*el, i| {
                     elem_tys[i] = try db.types.replaceIdeal(try self.synthExpr(el, .none));
+                    try self.checkTupleElementType(el.range(), elem_tys[i]);
                 }
                 const list = try db.types.internList(elem_tys);
                 return db.types.intern(.{ .tuple = list });
@@ -4644,6 +4674,7 @@ pub const ItemChecker = struct {
             const de = self.db.getDef(bd) catch continue;
             const ord: u32 = if (de.origin != null and de.origin.? == .binding_var) de.origin.?.binding_var.pat_ordinal else 0;
             const sub_ty = extractPatternTypeAt(self.db, b.pattern, var_ty, ord);
+            if (member_idx != null) try self.checkCStructMemberType(b.range, sub_ty);
             try self.checkDeclVisibilityExposure(bd, sub_ty, b.range);
         }
     }
@@ -5264,6 +5295,71 @@ test "CPointer 构造器接受 inout 实参与不同元素类型的 CPointer" {
     defer gpa.free(d_ctype);
     try expectErrDiagsContaining("inout 非 CType 操作数", d_ctype, "'inout' 操作数的类型必须满足 CType 约束", 1);
     try expectTotalDiags("inout 非 CType 操作数", d_ctype, 1);
+}
+
+test "CPointer<@C struct> 前向引用按 DefFlags.is_c 回退解析" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // `foreign` 块先于 `@C struct` 登记：解析 `CPointer<PInfo>` 时该 struct 的声明头尚未构建
+    const src =
+        \\package demo.cffi_fwd
+        \\
+        \\foreign {
+        \\    func probeFree(info_cp: CPointer<PInfo>): Unit
+        \\
+        \\    func probeStr(): CPointer<PStr>
+        \\}
+        \\
+        \\@C
+        \\struct PInfo {
+        \\    var kind: Int32 = 0
+        \\}
+        \\
+        \\@C
+        \\struct PStr {
+        \\    var buffer: CPointer<UInt8> = CPointer<UInt8>()
+        \\}
+        \\
+        \\func useProbe(p: CPointer<PInfo>): Unit {
+        \\    unsafe { probeFree(p) }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/cffi_fwd/ok.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try expectTotalDiags("@C struct 前向引用", diags, 0);
+
+    // 回退只认 `@C struct`：普通 class 仍不满足 CType 约束
+    const bad_src =
+        \\package demo.cffi_bad
+        \\
+        \\foreign {
+        \\    func probeBad(c: CPointer<Plain>): Unit
+        \\}
+        \\
+        \\class Plain {
+        \\    var kind: Int32 = 0
+        \\}
+    ;
+    const f_bad = try db.addWorkspaceFile("/cffi_fwd/bad.cj", bad_src, .{});
+    const d_bad = try db.allDiagnostics(gpa, f_bad);
+    defer gpa.free(d_bad);
+    try expectErrDiagsContaining("@C struct 前向引用拒绝普通 class", d_bad, "CPointer 的元素类型必须满足 CType", 1);
+
+    // 错误类型实参不再叠加“必须是 CPointer 或 CFunc”
+    const err_src =
+        \\package demo.cp_err
+        \\
+        \\func f(): CPointer<Int64> {
+        \\    CPointer<Int64>(missingVar)
+        \\}
+    ;
+    const f_err = try db.addWorkspaceFile("/cffi_fwd/err.cj", err_src, .{});
+    const d_err = try db.allDiagnostics(gpa, f_err);
+    defer gpa.free(d_err);
+    try expectTotalDiags("CPointer 错误类型实参", d_err, 1);
 }
 
 test "CFunc 类型别名调用等价于 CFunc 构造器" {

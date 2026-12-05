@@ -1924,6 +1924,7 @@ pub const Lowerer = struct {
         defer members.deinit(self.gpa);
 
         var seen_kw = false;
+        var is_block = false;
         var offset = start_offset;
         for (green.children()) |child| {
             const c_start = offset;
@@ -1932,6 +1933,8 @@ pub const Lowerer = struct {
                 .annotation => try annos.append(self.gpa, try self.lowerAnnotation(child, c_start)),
                 .kw_foreign => seen_kw = true,
                 .foreign_block => {
+                    // 出现 `foreign_block` 子节点即为花括号块形式 `foreign { ... }`。
+                    is_block = true;
                     const block_members = try self.lowerMemberBody(child, c_start);
                     try members.appendSlice(self.gpa, block_members);
                 },
@@ -1953,6 +1956,7 @@ pub const Lowerer = struct {
             .modifiers = try self.arena.dupe(Modifier, mods.items),
             .annotations = try self.arena.dupe(Annotation, annos.items),
             .members = try self.dupeItemsAndSyncNodes(members.items),
+            .is_block = is_block,
             .range = trimmedRange(green, start_offset),
         };
     }

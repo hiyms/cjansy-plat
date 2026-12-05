@@ -15,6 +15,7 @@ pub const package_state = @import("db/PackageState.zig");
 pub const preload_index = @import("db/PreloadIndex.zig");
 pub const database = @import("db/Database.zig");
 pub const builtin_catalog = @import("builtin/Catalog.zig");
+pub const builtin_annotations = @import("builtin/Annotations.zig");
 pub const access = @import("resolve/access.zig");
 pub const scope = @import("resolve/scope.zig");
 pub const resolve_package = @import("resolve/package.zig");
@@ -77,6 +78,12 @@ pub const FileQueryState = file_state.FileQueryState;
 pub const DefOrigin = package_state.DefOrigin;
 pub const DefFlags = package_state.DefFlags;
 pub const BuiltinType = package_state.BuiltinType;
+pub const CallingConvention = package_state.CallingConvention;
+pub const OverflowStrategy = package_state.OverflowStrategy;
+pub const DeprecatedInfo = package_state.DeprecatedInfo;
+pub const AnnotationTarget = package_state.AnnotationTarget;
+pub const AnnotationMeta = package_state.AnnotationMeta;
+pub const annotation_targets_all = package_state.annotation_targets_all;
 pub const DefEntry = package_state.DefEntry;
 pub const GenericBoundSig = package_state.GenericBoundSig;
 pub const NominalHeader = package_state.NominalHeader;
@@ -124,6 +131,7 @@ test {
     _ = type_interner;
     _ = file_state;
     _ = builtin_catalog;
+    _ = builtin_annotations;
     _ = scope;
     _ = platform;
     _ = literal;
@@ -1420,6 +1428,422 @@ test "Java/ObjC 互操作注解按 feature 门控并在 lowering 中分类" {
     const objc_item = objc_lowered.hir_file.items[0];
     try std.testing.expectEqual(std.meta.Tag(common.HirItem).class, std.meta.activeTag(objc_item));
     try std.testing.expectEqual(common.annotation.BuiltinAnnotation.objc, objc_item.class.annotations[0].builtin.?);
+}
+
+test "内置注解派生声明元数据写入包状态" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@C
+        \\@CallingConv[CDECL]
+        \\@FastNative
+        \\@Intrinsic
+        \\@Frozen
+        \\@OverflowWrapping
+        \\@OverflowSaturating
+        \\@ConstSafe
+        \\@Deprecated[message: "old", since: "1.2.3", strict: true]
+        \\@Attribute[State, "Binding"]
+        \\public func nativeAdd(a: Int64, b: Int64): Int64 {
+        \\    a + b
+        \\}
+        \\
+        \\public func plain(): Int64 {
+        \\    0
+        \\}
+        \\
+        \\@Annotation[target: [MemberFunction]]
+        \\public class Marker {
+        \\    @Frozen
+        \\    public func mark(): Unit {}
+        \\}
+    ;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/annotation_meta/meta.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+
+    // 顶层函数：`@C` 与 `@CallingConv[CDECL]` 同时置位 `DefFlags.is_c`，其余编译标记写入 `AnnotationMeta`。
+    const fn_def = ps.lookupTop(try db.strings.intern("nativeAdd"))[0].def;
+    const fn_meta = ps.annotationMetaOf(fn_def);
+    try std.testing.expect((try db.getDef(fn_def)).flags.is_c);
+    try std.testing.expectEqual(CallingConvention.cdecl, fn_meta.calling_conv);
+    try std.testing.expect(fn_meta.is_intrinsic);
+    try std.testing.expect(fn_meta.is_fast_native);
+    try std.testing.expect(fn_meta.is_frozen);
+    try std.testing.expect(fn_meta.is_const_safe);
+    // 多个 `@Overflow*` 按最后一个生效。
+    try std.testing.expectEqual(OverflowStrategy.saturating, fn_meta.overflow);
+    // `@Deprecated` 的 message/since 为去引号的驻留文本，strict 取布尔字面量。
+    const deprecated = fn_meta.deprecated.?;
+    try std.testing.expectEqualStrings("old", db.strings.get(deprecated.message.?));
+    try std.testing.expectEqualStrings("1.2.3", db.strings.get(deprecated.since.?));
+    try std.testing.expect(deprecated.strict);
+    // `@Attribute` 同时接受标识符与字符串字面量属性名。
+    try std.testing.expectEqual(@as(usize, 2), fn_meta.attrs.len);
+    try std.testing.expectEqualStrings("State", db.strings.get(fn_meta.attrs[0]));
+    try std.testing.expectEqualStrings("Binding", db.strings.get(fn_meta.attrs[1]));
+
+    // 未附加注解的声明保持默认值。
+    const plain_def = ps.lookupTop(try db.strings.intern("plain"))[0].def;
+    const plain_meta = ps.annotationMetaOf(plain_def);
+    try std.testing.expect(!(try db.getDef(plain_def)).flags.is_c);
+    try std.testing.expectEqual(CallingConvention.none, plain_meta.calling_conv);
+    try std.testing.expectEqual(OverflowStrategy.default, plain_meta.overflow);
+    try std.testing.expectEqual(@as(?DeprecatedInfo, null), plain_meta.deprecated);
+    try std.testing.expectEqual(@as(usize, 0), plain_meta.attrs.len);
+    try std.testing.expectEqual(@as(u16, 0), plain_meta.annotation_targets);
+
+    // `@Annotation` 类：`is_annotation_class` 置位，`target` 数组字面量转换为位置位掩码。
+    const marker_def = ps.lookupTop(try db.strings.intern("Marker"))[0].def;
+    const marker_meta = ps.annotationMetaOf(marker_def);
+    try std.testing.expect(marker_meta.is_annotation_class);
+    try std.testing.expectEqual(package_state.annotationTargetMask(.member_function), marker_meta.annotation_targets);
+
+    // 成员函数与顶层函数走同一转换路径。
+    const marker_entry = try db.getDef(marker_def);
+    var mark_meta: ?AnnotationMeta = null;
+    for (marker_entry.members) |member| {
+        const member_entry = try db.getDef(member);
+        if (member_entry.name == try db.strings.intern("mark")) mark_meta = member_entry.annotation;
+    }
+    try std.testing.expect(mark_meta.?.is_frozen);
+}
+
+test "内置注解：@C 结构体声明约束" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\interface Marker {}
+        \\
+        \\@C
+        \\struct Generic<T> {
+        \\    let value: T
+        \\}
+        \\
+        \\@C
+        \\struct WithIface <: Marker {}
+        \\
+        \\@C
+        \\struct WithString {
+        \\    let s: String
+        \\}
+        \\
+        \\@C
+        \\struct WithUnit {
+        \\    let u: Unit
+        \\}
+        \\
+        \\@C
+        \\struct WithStaticString {
+        \\    static let s: String = ""
+        \\}
+        \\
+        \\@C
+        \\struct Point {
+        \\    let x: Int64
+        \\    let y: Int64
+        \\}
+        \\
+        \\struct Plain {
+        \\    let s: String
+        \\}
+        \\
+        \\enum Holder {
+        \\    | Payload(Point)
+        \\}
+        \\
+        \\func tupleOf(p: Point): (Point, Int64) {
+        \\    (p, 1)
+        \\}
+        \\
+        \\func boxPoint(p: Point): Any {
+        \\    p
+        \\}
+        \\
+        \\func keepPlain(p: Plain): String {
+        \\    p.s
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/cstruct/constraints.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(diags, "@C 结构体不能带泛型参数"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(diags, "@C 结构体不能实现接口"));
+    // 实例成员与静态成员变量都要满足 `CType` 约束。
+    try std.testing.expectEqual(@as(usize, 2), countDiagsContaining(diags, "@C 结构体成员类型必须满足 CType 约束"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(diags, "@C 结构体成员类型不能为 Unit"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(diags, "@C 结构体不能作为枚举关联值类型"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(diags, "@C 结构体不能作为元组成员类型"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(diags, "@C 结构体实例不能自动装箱为接口"));
+    try std.testing.expectEqual(@as(usize, 8), diags.len);
+}
+
+test "内置注解：@Annotation 类约束与 target 实参" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const valid_src =
+        \\@Annotation[target: [MemberFunction, GlobalFunction]]
+        \\public class FunctionMarker {
+        \\    public const init() {}
+        \\}
+        \\
+        \\@Annotation
+        \\public class AllMarker {
+        \\    public const init() {}
+        \\}
+    ;
+    const valid_f = try db.addWorkspaceFile("/annotation/class_valid.cj", valid_src, .{});
+    const valid_diags = try db.allDiagnostics(gpa, valid_f);
+    defer gpa.free(valid_diags);
+    for (valid_diags) |d| {
+        std.debug.print("@Annotation 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), valid_diags.len);
+
+    // `target` 数组字面量写入位掩码；省略 `target` 时为全部位置。
+    const valid_ps = try db.packageState(try db.packageOfFile(valid_f));
+    const function_meta = valid_ps.annotationMetaOf(valid_ps.lookupTop(try db.strings.intern("FunctionMarker"))[0].def);
+    const expected_mask = package_state.annotationTargetMask(.member_function) | package_state.annotationTargetMask(.global_function);
+    try std.testing.expectEqual(expected_mask, function_meta.annotation_targets);
+    const all_meta = valid_ps.annotationMetaOf(valid_ps.lookupTop(try db.strings.intern("AllMarker"))[0].def);
+    try std.testing.expectEqual(annotation_targets_all, all_meta.annotation_targets);
+
+    const invalid_src =
+        \\@Annotation
+        \\public class NoConstInit {
+        \\    public init() {}
+        \\}
+        \\
+        \\@Annotation
+        \\class InternalMarker {
+        \\    public const init() {}
+        \\}
+        \\
+        \\@Annotation
+        \\public abstract class AbstractMarker {
+        \\    public const init() {}
+        \\}
+        \\
+        \\@Annotation
+        \\public struct NotAClass {}
+        \\
+        \\@Annotation[target: MemberFunction]
+        \\public class BadShape {
+        \\    public const init() {}
+        \\}
+        \\
+        \\@Annotation[target: [NotAKind]]
+        \\public class BadName {
+        \\    public const init() {}
+        \\}
+        \\
+        \\@Annotation[target: [MemberFunction], target: [GlobalFunction]]
+        \\public class DuplicateTarget {
+        \\    public const init() {}
+        \\}
+    ;
+    const invalid_f = try db.addWorkspaceFile("/annotation/class_invalid.cj", invalid_src, .{});
+    const invalid_diags = try db.allDiagnostics(gpa, invalid_f);
+    defer gpa.free(invalid_diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(invalid_diags, "@Annotation 类必须提供至少一个 const init"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(invalid_diags, "@Annotation 类不能声明为 abstract、open 或 sealed"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(invalid_diags, "@Annotation 只能修饰 class 声明"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(invalid_diags, "@Annotation 的 target 实参必须为 AnnotationKind 数组字面量"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(invalid_diags, "@Annotation 的 target 实参只能使用 AnnotationKind 成员名"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(invalid_diags, "@Annotation 最多只能指定一个 target 实参"));
+    // 内置注解预校验额外报告：`@Annotation` 不允许修饰 struct，且两个 `target` 实参超出个数上限。
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(invalid_diags, "注解 '@Annotation' 不能修饰该声明"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(invalid_diags, "注解 '@Annotation' 实参个数不合法"));
+    // 非 public 的注解类只产生警告，不产生错误。
+    var warnings: usize = 0;
+    var errors: usize = 0;
+    for (invalid_diags) |d| {
+        if (d.severity == .warning and std.mem.indexOf(u8, d.message, "@Annotation 类必须声明为 public") != null) warnings += 1;
+        if (d.severity == .err) errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), warnings);
+    try std.testing.expectEqual(@as(usize, 8), errors);
+}
+
+test "内置注解：@Intrinsic 顶层无函数体声明与包限制" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // 允许的标准库包中，顶层无函数体声明被接受。
+    const allowed_src =
+        \\package std.math
+        \\
+        \\@Intrinsic
+        \\public func sin(x: Float64): Float64
+    ;
+    const allowed_f = try db.addWorkspaceFile("/std/math/sin.cj", allowed_src, .{});
+    const allowed_diags = try db.allDiagnostics(gpa, allowed_f);
+    defer gpa.free(allowed_diags);
+    for (allowed_diags) |d| {
+        std.debug.print("@Intrinsic 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), allowed_diags.len);
+
+    // 非允许包中的 `@Intrinsic` 声明报错。
+    const foreign_pkg_src =
+        \\package demo.intrinsic
+        \\
+        \\@Intrinsic
+        \\public func cos(x: Float64): Float64
+    ;
+    const foreign_pkg_f = try db.addWorkspaceFile("/demo/intrinsic/cos.cj", foreign_pkg_src, .{});
+    const foreign_pkg_diags = try db.allDiagnostics(gpa, foreign_pkg_f);
+    defer gpa.free(foreign_pkg_diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(foreign_pkg_diags, "@Intrinsic 只能声明在允许的标准库包中"));
+    try std.testing.expectEqual(@as(usize, 1), foreign_pkg_diags.len);
+
+    // 成员函数上的 `@Intrinsic` 报错。
+    const member_src =
+        \\package std.math
+        \\
+        \\public class Native {
+        \\    @Intrinsic
+        \\    public func tan(x: Float64): Float64
+        \\}
+    ;
+    const member_f = try db.addWorkspaceFile("/std/math/native.cj", member_src, .{});
+    const member_diags = try db.allDiagnostics(gpa, member_f);
+    defer gpa.free(member_diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(member_diags, "@Intrinsic 只能修饰顶层函数"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(member_diags, "注解 '@Intrinsic' 不能修饰该声明"));
+    try std.testing.expectEqual(@as(usize, 2), member_diags.len);
+
+    // 省略返回类型标注的 `@Intrinsic` 函数报错。
+    const omitted_ret_src =
+        \\package std.math
+        \\
+        \\@Intrinsic
+        \\public func floor(x: Float64) {
+        \\    x
+        \\}
+    ;
+    const omitted_ret_f = try db.addWorkspaceFile("/std/math/floor.cj", omitted_ret_src, .{});
+    const omitted_ret_diags = try db.allDiagnostics(gpa, omitted_ret_f);
+    defer gpa.free(omitted_ret_diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(omitted_ret_diags, "@Intrinsic 函数必须显式书写返回类型"));
+    try std.testing.expectEqual(@as(usize, 1), omitted_ret_diags.len);
+}
+
+test "内置注解预校验：位置、实参个数、模块范围与重复" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // 位置：`@C` 只允许顶层函数、`main` 与结构体；`@Intrinsic` 只允许顶层函数。
+    const position_src =
+        \\@C
+        \\class CClass {}
+        \\
+        \\@C
+        \\interface CInterface {}
+        \\
+        \\@C
+        \\enum CEnum {
+        \\    | Only
+        \\}
+        \\
+        \\@C
+        \\type CAlias = Int64
+        \\
+        \\class Carrier {
+        \\    @C
+        \\    public func cMethod(): Int64 {
+        \\        0
+        \\    }
+        \\
+        \\    @Intrinsic
+        \\    public func intrinsicMethod(): Int64 {
+        \\        0
+        \\    }
+        \\}
+    ;
+    const position_f = try db.addWorkspaceFile("/annotation_check/position.cj", position_src, .{});
+    const position_diags = try db.allDiagnostics(gpa, position_f);
+    defer gpa.free(position_diags);
+    try std.testing.expectEqual(@as(usize, 5), countDiagsContaining(position_diags, "注解 '@C' 不能修饰该声明"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(position_diags, "注解 '@Intrinsic' 不能修饰该声明"));
+
+    // 实参个数与重复：`@OverflowWrapping` 只接受 0 或 1 个实参，同名重复报错。
+    const duplicate_src =
+        \\@Frozen
+        \\@Frozen
+        \\public func twiceFrozen(): Unit {}
+        \\
+        \\@OverflowWrapping
+        \\@OverflowWrapping
+        \\public func twiceWrapping(): Int64 {
+        \\    0
+        \\}
+        \\
+        \\@OverflowWrapping[wrapping, throwing]
+        \\public func badArgCount(): Int64 {
+        \\    0
+        \\}
+    ;
+    const duplicate_f = try db.addWorkspaceFile("/annotation_check/duplicate.cj", duplicate_src, .{});
+    const duplicate_diags = try db.allDiagnostics(gpa, duplicate_f);
+    defer gpa.free(duplicate_diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(duplicate_diags, "注解 '@Frozen' 重复"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(duplicate_diags, "注解 '@OverflowWrapping' 重复"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(duplicate_diags, "注解 '@OverflowWrapping' 实参个数不合法"));
+
+    // 模块范围：`@ConstSafe` 只允许在 `std` 模块声明。
+    const outside_std_src =
+        \\@ConstSafe
+        \\public func constSafeOutsideStd(): Int64 {
+        \\    0
+        \\}
+    ;
+    const outside_std_f = try db.addWorkspaceFile("/annotation_check/const_safe.cj", outside_std_src, .{});
+    const outside_std_diags = try db.allDiagnostics(gpa, outside_std_f);
+    defer gpa.free(outside_std_diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(outside_std_diags, "注解 '@ConstSafe' 只能在 std 模块使用"));
+    try std.testing.expectEqual(@as(usize, 1), outside_std_diags.len);
+
+    // 合法对照：`std` 模块内的 `@C`、`@Frozen`、`@OverflowWrapping` 与 `@ConstSafe` 均不产生诊断。
+    const valid_src =
+        \\package std.demo
+        \\
+        \\@C
+        \\public func cAdd(a: Int64, b: Int64): Int64 {
+        \\    a + b
+        \\}
+        \\
+        \\@C
+        \\public struct Point {
+        \\    let x: Int64
+        \\}
+        \\
+        \\@Frozen
+        \\public func frozenFn(): Unit {}
+        \\
+        \\@OverflowWrapping
+        \\public func wrapAround(): Int64 {
+        \\    0
+        \\}
+        \\
+        \\@ConstSafe
+        \\public func constSafeInsideStd(): Int64 {
+        \\    0
+        \\}
+    ;
+    const valid_f = try db.addWorkspaceFile("/std/demo/annotations.cj", valid_src, .{});
+    const valid_diags = try db.allDiagnostics(gpa, valid_f);
+    defer gpa.free(valid_diags);
+    for (valid_diags) |d| {
+        std.debug.print("内置注解预校验意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), valid_diags.len);
 }
 
 test "内建泛型 CPointer 扩展、CPointer 与 CString 转换调用" {

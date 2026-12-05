@@ -361,6 +361,15 @@ pub const PackageState = struct {
         return if (idx < self.defs.len) &self.defs[idx] else null;
     }
 
+    /// 返回本包当前世代内 `def` 的编译标记元数据；`def` 不属于本包或不属于当前世代时返回默认值 `.{}`。
+    ///
+    /// 指针内存约定：返回值的 `attrs` 切片借用自 `PackageState.arena`，调用者不得释放。
+    pub inline fn annotationMetaOf(self: *const PackageState, def: DefId) AnnotationMeta {
+        if (def.pkg != self.pkg_id or def.pkg_gen != self.generation) return .{};
+        const entry = self.getDef(def.idx) orelse return .{};
+        return entry.annotation;
+    }
+
     /// 查找顶层名称对应的全部导出条目；返回切片借用自 `PackageState.arena`，调用者不得释放。
     pub inline fn lookupTop(self: *const PackageState, name: InternedId) []const ExportEntry {
         return self.top_exports.get(name) orelse &.{};

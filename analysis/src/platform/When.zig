@@ -51,12 +51,13 @@ const ConditionValue = union(enum) {
     invalid: void,
 };
 
-/// 判定该注解是否为 `@When`：`Annotation.path` 最后一段文本为 `When`。
+/// 判定该注解是否为生效的内置 `@When`。
 ///
-/// 指针内存约定：`annotation` 仅作只读借用，不转移所有权。
+/// 只认 lowering 已按 feature 总表填好的 `builtin`：单段路径与非 raw 标识符已在
+/// `lowerAnnotation` 过滤，`@pkg.When` 这类点分写法不会带 `builtin`。
 inline fn isWhenAnnotation(annotation: common.Annotation) bool {
-    if (annotation.path.len == 0) return false;
-    return std.mem.eql(u8, annotation.path[annotation.path.len - 1].text, "When");
+    const kind = annotation.builtin orelse return false;
+    return kind == .when;
 }
 
 /// 取注解的第一个位置实参表达式；无位置实参时返回 `null`。

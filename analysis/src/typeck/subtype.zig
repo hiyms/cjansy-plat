@@ -95,6 +95,26 @@ fn isCTypeDepth(db: *Database, ty: TypeId, depth: u32) PlatformError!bool {
     };
 }
 
+/// 判定 `ty` 是否为 `@C` 修饰的 `struct` 实例类型。
+pub fn isCStructType(db: *Database, ty: TypeId) PlatformError!bool {
+    const data = db.types.get(ty);
+    if (data != .nominal) return false;
+    const nh = db.nominalHeaderOf(data.nominal.def) catch return false;
+    return nh.is_c_type;
+}
+
+/// 判定 `sub` 到 `sup` 的转换只能由 `@C` 结构体向接口的隐式装箱完成。
+///
+/// 仅当 `sub` 为 `@C` 结构体、`sup` 为接口类型且两者不同时返回 `true`。
+pub fn isCStructBoxedToInterface(db: *Database, sub: TypeId, sup: TypeId) PlatformError!bool {
+    if (sub == sup) return false;
+    if (!try isCStructType(db, sub)) return false;
+    const sup_data = db.types.get(sup);
+    if (sup_data != .nominal) return false;
+    const sup_entry = db.getDef(sup_data.nominal.def) catch return false;
+    return sup_entry.kind == .interface_;
+}
+
 /// 判定 `sub <: sup` 是否在 `file` 的可见扩展上下文下成立。
 pub fn isSubtype(
     db: *Database,
