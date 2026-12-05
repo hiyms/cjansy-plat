@@ -144,6 +144,8 @@ pub const ItemChecker = struct {
     pipeline_lhs_ty: ?TypeId = null,
     /// 当前是否在循环体内（检查 `break`/`continue`）。
     loop_depth: u32 = 0,
+    /// 当前所处的不安全上下文深度：`unsafe { ... }` 块与 `unsafe func` 体递增。
+    unsafe_depth: u32 = 0,
     /// 是否处于重载候选试探阶段（按形参类型重检实参时抑制试探产生的重复诊断）。
     suppressing_diags: bool = false,
     /// 当前控制流路径上已确定初始化的未初始化 `let` 局部符号下标（升序唯一）。
@@ -493,6 +495,63 @@ pub const ItemChecker = struct {
         });
     }
 
+    /// 判定定义是否带 `unsafe` 修饰；`@C` 与 `foreign` 函数体仍为普通上下文。
+    fn defIsUnsafe(self: *ItemChecker, def: DefId) bool {
+        const entry = self.db.getDef(def) catch return false;
+        return entry.flags.is_unsafe;
+    }
+
+    /// 进入可调用体时重建 unsafe 上下文：仅 `unsafe func` 体为不安全上下文，普通函数与 `@C` 函数体为普通上下文。
+    ///
+    /// 返回进入前的深度，调用者须在离开函数体后恢复。
+    fn enterCallableBody(self: *ItemChecker, is_unsafe: bool) u32 {
+        const prev = self.unsafe_depth;
+        self.unsafe_depth = if (is_unsafe) 1 else 0;
+        return prev;
+    }
+
+    /// 在普通上下文里调用 `unsafe`、`foreign` 或 `@C` 函数时报告诊断。
+    fn checkUnsafeCallTarget(self: *ItemChecker, range: common.TextRange, target: SymbolRef) PlatformError!void {
+        if (self.unsafe_depth != 0 or target != .def) return;
+        const entry = try self.db.getDef(target.def);
+        if (entry.flags.is_unsafe or entry.flags.is_foreign or entry.flags.is_c) {
+            try self.emitDiag(range, .err, "必须在 unsafe 上下文中调用");
+        }
+    }
+
+    /// 判定 `recv_ty` 上名为 `member_name` 的可见成员中存在 `unsafe` 声明。
+    ///
+    /// 仅供绕过成员调用决议的内建快捷分支（`CPointer` 方法）使用，成员属性以引导
+    /// 包或源码登记的 `DefFlags.is_unsafe` 为真源。
+    fn memberIsUnsafe(self: *ItemChecker, recv_ty: TypeId, member_name: []const u8) PlatformError!bool {
+        const name_id = try self.db.strings.intern(member_name);
+        for (try self.collectMemberCandidates(recv_ty, name_id, false)) |cand| {
+            if (cand.ref != .def) continue;
+            const entry = try self.db.getDef(cand.ref.def);
+            if (entry.flags.is_unsafe) return true;
+        }
+        return false;
+    }
+
+    /// 在普通上下文里调用 `CFunc` 函数值时报告诊断。
+    fn checkUnsafeCallValue(self: *ItemChecker, range: common.TextRange, callee_ty: TypeId) PlatformError!void {
+        if (self.unsafe_depth != 0) return;
+        const raw_ty = try self.db.types.replaceIdeal(callee_ty);
+        const data = self.db.types.get(raw_ty);
+        if (data == .func and data.func.is_cfunc) {
+            try self.emitDiag(range, .err, "必须在 unsafe 上下文中调用");
+        }
+    }
+
+    /// 在未被调用的值位置上引用 `unsafe` 或 `@Intrinsic` 函数时报告诊断（两者共用该诊断文本）。
+    fn checkUnsafeFunctionValue(self: *ItemChecker, range: common.TextRange, target: SymbolRef) PlatformError!void {
+        if (target != .def) return;
+        const entry = self.db.getDef(target.def) catch return;
+        if (entry.flags.is_unsafe or entry.annotation.is_intrinsic) {
+            try self.emitDiag(range, .err, "unsafe 或 @Intrinsic 函数只能被调用，不能作为值引用");
+        }
+    }
+
     /// 记录晚绑定段级定位并按需登记跨项引用边。
     pub fn recordLateRef(
         self: *ItemChecker,
@@ -737,7 +796,11 @@ pub const ItemChecker = struct {
             .spawn => |sp| return builtin_expr_mod.checkSpawnExpr(self, &sp, expected),
             .synchronized => |sy| return builtin_expr_mod.checkSynchronizedExpr(self, &sy, expected, .none),
             .block => |*blk| return self.checkBlock(blk, expected),
-            .unsafe => |us| return self.checkBlock(us.body, expected),
+            .unsafe => |us| {
+                self.unsafe_depth += 1;
+                defer self.unsafe_depth -= 1;
+                return self.checkBlock(us.body, expected);
+            },
             .if_expr => |ie| return self.checkIfExpr(&ie, expected, .none),
             .match_expr => |me| return self.checkMatchExpr(&me, expected, .none),
             .call => |c| return self.checkCallExpr(&c, expected, .none),
@@ -1075,7 +1138,11 @@ pub const ItemChecker = struct {
             .lambda => |lam| return lambda_mod.synthLambda(self, &lam),
             .spawn => |sp| return builtin_expr_mod.checkSpawnExpr(self, &sp, null),
             .synchronized => |sy| return builtin_expr_mod.checkSynchronizedExpr(self, &sy, null, pos),
-            .unsafe => |us| return self.synthBlock(us.body, pos),
+            .unsafe => |us| {
+                self.unsafe_depth += 1;
+                defer self.unsafe_depth -= 1;
+                return self.synthBlock(us.body, pos);
+            },
             .quote => |q| {
                 for (q.parts) |part| {
                     if (part == .interpolation) _ = try self.synthExpr(part.interpolation, .none);
@@ -2000,6 +2067,7 @@ pub const ItemChecker = struct {
         return switch (outcome) {
             .resolved => |r| blk: {
                 try self.recordLateRef(null, range, r.target, .call);
+                try self.checkUnsafeCallTarget(range, r.target);
                 break :blk .{ .resolved = r.ret_ty };
             },
             .ambiguous => blk: {
@@ -2072,14 +2140,14 @@ pub const ItemChecker = struct {
                 _ = try self.checkExpr(&idx.indices[0], TypeInterner.int64_ty);
                 break :blk elem;
             },
-            .cpointer => |elem| blk: {
+            .cpointer => blk: {
                 if (idx.indices.len != 1) {
                     try self.emitDiag(idx.range, .err, "CPointer 下标索引必须恰好提供 1 个 Int64 参数");
                     for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
                     break :blk TypeInterner.err_ty;
                 }
-                _ = try self.checkExpr(&idx.indices[0], TypeInterner.int64_ty);
-                break :blk elem;
+                // 编译器只对 Tuple 与 VArray 提供内建下标，其余类型（含 CPointer）经 `operator func []` 决议。
+                break :blk try self.resolveIndexOperator(base_ty, idx, "CPointer 类型没有内建下标索引，且当前文件未声明可见的 operator func []");
             },
             .nominal => |nom| blk: {
                 if (db.types.known.array_struct != null and DefId.eql(nom.def, db.types.known.array_struct.?)) {
@@ -2121,40 +2189,7 @@ pub const ItemChecker = struct {
                     try self.checkAssignable(idx.indices[0].range(), idx_ty, TypeInterner.int64_ty);
                     break :blk TypeInterner.uint8_ty;
                 }
-                const op_id = try db.strings.intern("[]");
-                const cands = try self.collectMemberCandidates(base_ty, op_id, true);
-                if (cands.len == 0) {
-                    for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
-                    try self.emitDiag(idx.range, .err, "该类型未定义下标索引运算符 []");
-                    break :blk TypeInterner.err_ty;
-                }
-                const scratch = self.scratch.allocator();
-                const call_args = try scratch.alloc(common.HirCallArg, idx.indices.len);
-                for (idx.indices, 0..) |*i_expr, i| {
-                    call_args[i] = .{ .name = null, .is_inout = false, .value = i_expr, .range = i_expr.range() };
-                }
-                const outcome = try overload_mod.resolveCallOverload(self, .{
-                    .file = self.global_item.file,
-                    .access_ctx = self.currentAccessContext(),
-                    .call_range = idx.range,
-                    .candidates = cands,
-                    .args = call_args,
-                    .receiver_ty = base_ty,
-                });
-                break :blk switch (outcome) {
-                    .resolved => |r| r_blk: {
-                        try self.recordLateRef(idx.id, idx.range, r.target, .call);
-                        break :r_blk r.ret_ty;
-                    },
-                    .ambiguous => a_blk: {
-                        try self.emitDiag(idx.range, .err, "下标运算符 [] 命中多个重载候选，存在二义性");
-                        break :a_blk TypeInterner.err_ty;
-                    },
-                    .no_match => |nm| n_blk: {
-                        try self.emitCallNoMatchDiag(idx.range, nm, "未找到匹配的下标运算符 [] 实现");
-                        break :n_blk TypeInterner.err_ty;
-                    },
-                };
+                break :blk try self.resolveIndexOperator(base_ty, idx, "该类型未定义下标索引运算符 []");
             },
             else => blk: {
                 for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
@@ -2166,6 +2201,52 @@ pub const ItemChecker = struct {
         if (elem_res == TypeInterner.err_ty) return TypeInterner.err_ty;
         const wrap_opt = is_opt_chain and !self.in_optional_chain and pos != .left_value;
         return if (wrap_opt) try db.types.internOption(elem_res) else elem_res;
+    }
+
+    /// 按 `operator func []` 决议下标表达式（接收者成员与可见 extend）；无候选时以
+    /// `no_candidates_msg` 报告。返回元素类型，失败返回 `err_ty`。
+    fn resolveIndexOperator(
+        self: *ItemChecker,
+        base_ty: TypeId,
+        idx: *const common.IndexExpr,
+        no_candidates_msg: []const u8,
+    ) PlatformError!TypeId {
+        const db = self.db;
+        const op_id = try db.strings.intern("[]");
+        const cands = try self.collectMemberCandidates(base_ty, op_id, true);
+        if (cands.len == 0) {
+            for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
+            try self.emitDiag(idx.range, .err, no_candidates_msg);
+            return TypeInterner.err_ty;
+        }
+        const scratch = self.scratch.allocator();
+        const call_args = try scratch.alloc(common.HirCallArg, idx.indices.len);
+        for (idx.indices, 0..) |*i_expr, i| {
+            call_args[i] = .{ .name = null, .is_inout = false, .value = i_expr, .range = i_expr.range() };
+        }
+        const outcome = try overload_mod.resolveCallOverload(self, .{
+            .file = self.global_item.file,
+            .access_ctx = self.currentAccessContext(),
+            .call_range = idx.range,
+            .candidates = cands,
+            .args = call_args,
+            .receiver_ty = base_ty,
+        });
+        return switch (outcome) {
+            .resolved => |r| blk: {
+                try self.recordLateRef(idx.id, idx.range, r.target, .call);
+                try self.checkUnsafeCallTarget(idx.range, r.target);
+                break :blk r.ret_ty;
+            },
+            .ambiguous => blk: {
+                try self.emitDiag(idx.range, .err, "下标运算符 [] 命中多个重载候选，存在二义性");
+                break :blk TypeInterner.err_ty;
+            },
+            .no_match => |nm| blk: {
+                try self.emitCallNoMatchDiag(idx.range, nm, "未找到匹配的下标运算符 [] 实现");
+                break :blk TypeInterner.err_ty;
+            },
+        };
     }
 
     /// 判定接收者表达式是否源自可选链（`a?`、`a?.b`、`a?(x)`、`a?[0]`）。
@@ -2260,6 +2341,7 @@ pub const ItemChecker = struct {
                     return TypeInterner.err_ty;
                 }
                 const cur_ty = try self.typeOfSymbolRef(sym, seg0.type_args, expected);
+                if (!allow_type_or_pkg) try self.checkUnsafeFunctionValue(seg0.name.range, sym);
                 if (sym == .def) {
                     try self.outgoing_refs.append(self.arena, .{
                         .target = sym.def,
@@ -2312,6 +2394,7 @@ pub const ItemChecker = struct {
                     try self.emitDiag(seg1.name.range, .err, "类型名或包名不能直接作为表达式值使用");
                     return TypeInterner.err_ty;
                 }
+                if (p.segments.len == 2 and !allow_type_or_pkg) try self.checkUnsafeFunctionValue(seg1.name.range, target_sym);
                 try self.recordLateRef(p.id, seg1.name.range, target_sym, .read);
                 cur_ty = try self.typeOfSymbolRef(target_sym, seg1.type_args, expected);
                 seg_start = 2;
@@ -2324,6 +2407,7 @@ pub const ItemChecker = struct {
             if (ov.candidates.len > 0) {
                 switch (try self.pickFunctionValueCandidate(ov.candidates, expected)) {
                     .resolved => |c_ref| {
+                        if (p.segments.len == 1 and !allow_type_or_pkg) try self.checkUnsafeFunctionValue(seg0.name.range, c_ref);
                         try self.recordLateRef(p.id, seg0.name.range, c_ref, .read);
                         const fn_ty = try self.typeOfSymbolRef(c_ref, seg0.type_args, expected);
                         return self.resolveRemainingSegments(p.id, fn_ty, p.segments[1..], expected);
@@ -2566,12 +2650,17 @@ pub const ItemChecker = struct {
     fn checkCPointerMethodCall(
         self: *ItemChecker,
         c: *const common.CallExpr,
-        elem_ty: TypeId,
+        recv_ty: TypeId,
         method_name: []const u8,
         expected: ?TypeId,
         wrap_opt: bool,
     ) PlatformError!?TypeId {
         const db = self.db;
+        const elem_ty = db.types.get(recv_ty).cpointer;
+        // 该快捷分支绕过普通成员调用检查和 `DefFlags` 调用位检查，因此在这里按成员的 `is_unsafe` 复核。
+        if (self.unsafe_depth == 0 and try self.memberIsUnsafe(recv_ty, method_name)) {
+            try self.emitDiag(c.range, .err, "必须在 unsafe 上下文中调用");
+        }
         const ret_inner: TypeId = if (std.mem.eql(u8, method_name, "isNull") or std.mem.eql(u8, method_name, "isNotNull")) blk: {
             if (c.args.len != 0 or c.trailing_lambda != null) {
                 try self.emitDiag(c.range, .err, "CPointer 判空方法不接受任何实参");
@@ -3292,7 +3381,7 @@ pub const ItemChecker = struct {
                             }
                             receiver_ty = try db.types.replaceIdeal(rty);
                             if (db.types.get(receiver_ty.?) == .cpointer) {
-                                if (try self.checkCPointerMethodCall(c, db.types.get(receiver_ty.?).cpointer, last.name.text, expected, wrap_opt)) |cp_res| {
+                                if (try self.checkCPointerMethodCall(c, receiver_ty.?, last.name.text, expected, wrap_opt)) |cp_res| {
                                     return cp_res;
                                 }
                             }
@@ -3316,7 +3405,7 @@ pub const ItemChecker = struct {
                         }
                         receiver_ty = try db.types.replaceIdeal(rty);
                         if (db.types.get(receiver_ty.?) == .cpointer) {
-                            if (try self.checkCPointerMethodCall(c, db.types.get(receiver_ty.?).cpointer, last.name.text, expected, wrap_opt)) |cp_res| {
+                            if (try self.checkCPointerMethodCall(c, receiver_ty.?, last.name.text, expected, wrap_opt)) |cp_res| {
                                 return cp_res;
                             }
                         }
@@ -3350,7 +3439,7 @@ pub const ItemChecker = struct {
                 }
                 receiver_ty = rty;
                 if (db.types.get(rty) == .cpointer) {
-                    if (try self.checkCPointerMethodCall(c, db.types.get(rty).cpointer, f.name.text, expected, wrap_opt)) |cp_res| {
+                    if (try self.checkCPointerMethodCall(c, rty, f.name.text, expected, wrap_opt)) |cp_res| {
                         return cp_res;
                     }
                 }
@@ -3387,6 +3476,7 @@ pub const ItemChecker = struct {
             switch (outcome) {
                 .resolved => |res| {
                     try self.recordLateRef(c.id, callee_range, res.target, .call);
+                    try self.checkUnsafeCallTarget(c.range, res.target);
                     if (res.type_args != TypeListId.empty) {
                         try self.instantiated_type_args.put(self.arena, c.id, res.type_args);
                     }
@@ -3427,6 +3517,7 @@ pub const ItemChecker = struct {
 
         if (db.types.get(callee_ty) == .func) {
             const f = db.types.get(callee_ty).func;
+            try self.checkUnsafeCallValue(c.range, callee_ty);
             const p_tys = db.types.getList(f.params);
             const total_args = c.args.len + @as(usize, if (c.trailing_lambda != null) 1 else 0);
             if (total_args != p_tys.len) {
@@ -3484,6 +3575,7 @@ pub const ItemChecker = struct {
             switch (outcome) {
                 .resolved => |res| {
                     try self.recordLateRef(c.id, callee_range, res.target, .call);
+                    try self.checkUnsafeCallTarget(c.range, res.target);
                     const final_ret = if (wrap_opt and res.ret_ty != TypeInterner.err_ty)
                         try db.types.internOption(res.ret_ty)
                     else
@@ -4331,6 +4423,8 @@ pub const ItemChecker = struct {
 
         try self.bindFuncParamTypes(f.params, sig);
         if (f.body) |body| {
+            const prev_unsafe = self.enterCallableBody(std.mem.indexOfScalar(common.Modifier, f.modifiers, .unsafe) != null);
+            defer self.unsafe_depth = prev_unsafe;
             const ret_ty = if (sig != null and sig.?.explicit_ret != null)
                 try self.checkCallableBody(body, sig.?.explicit_ret.?)
             else blk: {
@@ -4694,6 +4788,8 @@ pub const ItemChecker = struct {
                     if (s.explicit_ret) |er| try self.checkDeclVisibilityExposure(def_id, er, f.range);
                 }
                 if (f.body) |body| {
+                    const prev_unsafe = self.enterCallableBody(self.defIsUnsafe(def_id));
+                    defer self.unsafe_depth = prev_unsafe;
                     const ret = if (sig != null and sig.?.explicit_ret != null)
                         try self.checkCallableBody(body, sig.?.explicit_ret.?)
                     else blk: {
@@ -4784,6 +4880,8 @@ pub const ItemChecker = struct {
                     defer self.in_mut_method = prev_mut_method;
 
                     if (f.body) |body| {
+                        const prev_unsafe = self.enterCallableBody(if (m_def) |md| self.defIsUnsafe(md) else false);
+                        defer self.unsafe_depth = prev_unsafe;
                         const ret = if (sig != null and sig.?.explicit_ret != null)
                             try self.checkCallableBody(body, sig.?.explicit_ret.?)
                         else blk: {
@@ -4841,6 +4939,8 @@ pub const ItemChecker = struct {
                         self.in_ctor = prev_ctor;
                         self.in_static_ctor = prev_static_ctor;
                     }
+                    const prev_unsafe = self.enterCallableBody(if (m_def) |md| self.defIsUnsafe(md) else false);
+                    defer self.unsafe_depth = prev_unsafe;
                     _ = try self.checkCallableBody(in.body, TypeInterner.unit_ty);
                 },
                 .primary_ctor => |pc| {
@@ -4854,10 +4954,14 @@ pub const ItemChecker = struct {
                         self.in_ctor = prev_ctor;
                         self.in_static_ctor = prev_static_ctor;
                     }
+                    const prev_unsafe = self.enterCallableBody(if (m_def) |md| self.defIsUnsafe(md) else false);
+                    defer self.unsafe_depth = prev_unsafe;
                     _ = try self.checkCallableBody(pc.body, TypeInterner.unit_ty);
                 },
                 .finalizer => |fin| {
                     try self.bindFuncParamTypes(fin.params, null);
+                    const prev_unsafe = self.enterCallableBody(false);
+                    defer self.unsafe_depth = prev_unsafe;
                     _ = try self.checkCallableBody(fin.body, TypeInterner.unit_ty);
                 },
                 .prop => |p| {
@@ -5040,6 +5144,8 @@ pub fn inferFuncReturnType(db: *Database, def_id: DefId) PlatformError!TypeId {
     const sig = db.callableHeaderSig(.{ .def = def_id }) catch null;
     try checker.bindFuncParamTypes(f.params, sig);
     const body = f.body orelse return TypeInterner.unit_ty;
+    const prev_unsafe = checker.enterCallableBody(entry.flags.is_unsafe);
+    defer checker.unsafe_depth = prev_unsafe;
     return checker.synthCallableBody(body);
 }
 
@@ -5151,6 +5257,84 @@ fn expectTotalDiags(label: []const u8, diags: []const common.Diagnostic, expecte
 fn dumpDiags(label: []const u8, diags: []const common.Diagnostic) void {
     std.debug.print("\n{s} ({d} 条诊断)\n", .{ label, diags.len });
     for (diags) |d| std.debug.print("  - [{d}..{d}] {s}: {s}\n", .{ d.range.start, d.range.end, @tagName(d.severity), d.message });
+}
+
+test "@Intrinsic 函数只能被调用：作为值引用报错，直接调用通过" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package std.math
+        \\
+        \\@Intrinsic
+        \\public func intrin(): Int64
+        \\
+        \\public func asValue(): () -> Int64 {
+        \\    intrin
+        \\}
+        \\
+        \\public func called(): Int64 {
+        \\    intrin()
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/std/math/intrin_value.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try expectErrDiagsContaining("@Intrinsic 值引用", diags, "unsafe 或 @Intrinsic 函数只能被调用，不能作为值引用", 1);
+    try expectTotalDiags("@Intrinsic 值引用", diags, 1);
+}
+
+test "CPointer 的 += 与 -= 在普通上下文报错，unsafe 块内通过" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // 普通上下文：`+=` 与 `-=` 各一条 unsafe 诊断。
+    const plain_src =
+        \\package demo.cp_plain
+        \\
+        \\func shift(p: CPointer<UInt8>): CPointer<UInt8> {
+        \\    var q = p
+        \\    q += 1
+        \\    q
+        \\}
+        \\
+        \\func dec(p: CPointer<UInt8>): CPointer<UInt8> {
+        \\    var q = p
+        \\    q -= 1
+        \\    q
+        \\}
+    ;
+    const plain_f = try db.addWorkspaceFile("/demo/cp_plain/plain.cj", plain_src, .{});
+    const plain_diags = try db.allDiagnostics(gpa, plain_f);
+    defer gpa.free(plain_diags);
+    try expectErrDiagsContaining("CPointer 普通上下文复合赋值", plain_diags, "必须在 unsafe 上下文中调用", 2);
+    try expectTotalDiags("CPointer 普通上下文复合赋值", plain_diags, 2);
+
+    // unsafe 块内不报错；数值复合赋值不受影响。
+    const unsafe_src =
+        \\package demo.cp_unsafe
+        \\
+        \\func shift(p: CPointer<UInt8>): CPointer<UInt8> {
+        \\    var q = p
+        \\    unsafe {
+        \\        q += 1
+        \\    }
+        \\    q
+        \\}
+        \\
+        \\func numeric(): Int64 {
+        \\    var n: Int64 = 1
+        \\    n += 1
+        \\    n *= 3
+        \\    n
+        \\}
+    ;
+    const unsafe_f = try db.addWorkspaceFile("/demo/cp_unsafe/unsafe.cj", unsafe_src, .{});
+    const unsafe_diags = try db.allDiagnostics(gpa, unsafe_f);
+    defer gpa.free(unsafe_diags);
+    try expectTotalDiags("CPointer unsafe 块与数值复合赋值", unsafe_diags, 0);
 }
 
 test "RawArray repeat 字面量按元素类型窄化并拒绝越界值" {

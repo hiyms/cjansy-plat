@@ -3941,6 +3941,86 @@ fn countDiagsContaining(diags: []const common.Diagnostic, needle: []const u8) us
     return count;
 }
 
+test "unsafe 上下文：foreign 与 unsafe 函数调用" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\foreign func nativeAdd(a: Int64, b: Int64): Int64
+        \\
+        \\unsafe func uncheckedValue(): Int64 {
+        \\    0
+        \\}
+        \\
+        \\func foreignOutside(): Int64 {
+        \\    nativeAdd(1, 2)
+        \\}
+        \\
+        \\func foreignInside(): Int64 {
+        \\    unsafe { nativeAdd(1, 2) }
+        \\}
+        \\
+        \\func unsafeOutside(): Int64 {
+        \\    uncheckedValue()
+        \\}
+        \\
+        \\func unsafeInside(): Int64 {
+        \\    unsafe { uncheckedValue() }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/unsafe/foreign.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 2), countDiagsContaining(diags, "必须在 unsafe 上下文中调用"));
+    try std.testing.expectEqual(@as(usize, 2), diags.len);
+}
+
+test "unsafe 运算符与 CPointer 下标按成员声明检查" {
+    const gpa = std.testing.allocator;
+    // `CPointer` 的内建构造与运算符需要嵌入 API 可见。
+    var db = try Database.init(gpa, .{ .features = try expectFeatureSet("opencj/global_embed_api") });
+    defer db.deinit();
+
+    const src =
+        \\package demo.unsafe_op
+        \\
+        \\class Pair {
+        \\    var a: Int64 = 0
+        \\}
+        \\
+        \\extend Pair {
+        \\    public unsafe operator func +(rhs: Int64): Pair {
+        \\        this
+        \\    }
+        \\}
+        \\
+        \\func plusOutside(p: Pair): Pair {
+        \\    p + 1
+        \\}
+        \\
+        \\func plusInside(p: Pair): Pair {
+        \\    unsafe { p + 1 }
+        \\}
+        \\
+        \\func indexOutside(p: CPointer<Int64>): Int64 {
+        \\    p[0]
+        \\}
+        \\
+        \\func readOutside(p: CPointer<Int64>): Int64 {
+        \\    p.read()
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/unsafe/operator.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    // 非 unsafe 上下文下的 `+` 与 `read()` 各一条；`unsafe { ... }` 内无诊断；
+    // `p[0]` 报告没有内建下标。
+    try std.testing.expectEqual(@as(usize, 2), countDiagsContaining(diags, "必须在 unsafe 上下文中调用"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(diags, "CPointer 类型没有内建下标索引"));
+    try std.testing.expectEqual(@as(usize, 3), diags.len);
+}
+
 test "inout 操作数约束在普通函数调用与函数值调用位置生效" {
     const src =
         \\package demo.inout_arg
@@ -3958,6 +4038,125 @@ test "inout 操作数约束在普通函数调用与函数值调用位置生效" 
         \\}
     ;
     try expectDiagContainsWithFeatures(src, "'inout' 只能修饰用 'var' 定义的变量", "opencj/global_embed_api");
+}
+
+test "unsafe 上下文：@C 函数调用与函数体" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\unsafe func uncheckedValue(): Int64 {
+        \\    0
+        \\}
+        \\
+        \\@C
+        \\func cAdd(a: Int64, b: Int64): Int64 {
+        \\    a + b
+        \\}
+        \\
+        \\func cOutside(): Int64 {
+        \\    cAdd(1, 2)
+        \\}
+        \\
+        \\func cInside(): Int64 {
+        \\    unsafe { cAdd(1, 2) }
+        \\}
+        \\
+        \\@C
+        \\func cBodyOutside(): Int64 {
+        \\    uncheckedValue()
+        \\}
+        \\
+        \\@C
+        \\func cBodyInside(): Int64 {
+        \\    unsafe { uncheckedValue() }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/unsafe/cfunc.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 2), countDiagsContaining(diags, "必须在 unsafe 上下文中调用"));
+    try std.testing.expectEqual(@as(usize, 2), diags.len);
+}
+
+test "unsafe 上下文：CFunc 值调用与 unsafe 块嵌套" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\unsafe func unsafeValue(): Int64 {
+        \\    1
+        \\}
+        \\
+        \\func callCFuncOutside(f: CFunc<(Int64) -> Int64>): Int64 {
+        \\    f(1)
+        \\}
+        \\
+        \\func callCFuncInside(f: CFunc<(Int64) -> Int64>): Int64 {
+        \\    unsafe { f(1) }
+        \\}
+        \\
+        \\func constructCFunc(): CFunc<(Int64) -> Int64> {
+        \\    CFunc<(Int64) -> Int64>(CPointer<Int64>())
+        \\}
+        \\
+        \\func nestedUnsafe(): Int64 {
+        \\    unsafe {
+        \\        unsafe {
+        \\            unsafeValue()
+        \\        }
+        \\    }
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/unsafe/cfunc_value.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(diags, "必须在 unsafe 上下文中调用"));
+    try std.testing.expectEqual(@as(usize, 1), diags.len);
+}
+
+test "unsafe 上下文：CPointer 成员与运算符" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\func badPointer(p: CPointer<Int64>): Unit {
+        \\    let a = p.read()
+        \\    let b = p + 1
+        \\    p.write(0)
+        \\    let _ = (a, b)
+        \\}
+        \\
+        \\func goodPointer(p: CPointer<Int64>): Unit {
+        \\    let a = unsafe { p.read() }
+        \\    let b = unsafe { p + 1 }
+        \\    unsafe { p.write(0) }
+        \\    let _ = (a, b)
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/unsafe/cpointer_members.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 3), countDiagsContaining(diags, "必须在 unsafe 上下文中调用"));
+}
+
+test "unsafe 函数不能作为值引用" {
+    try expectDiagContains(
+        \\unsafe func unsafeValue(): Int64 {
+        \\    1
+        \\}
+        \\
+        \\func apply(f: () -> Int64): Int64 {
+        \\    f()
+        \\}
+        \\
+        \\func useAsValue(): Int64 {
+        \\    apply(unsafeValue)
+        \\}
+    , "unsafe 或 @Intrinsic 函数只能被调用");
 }
 
 test "嵌套空泛型构造器按外层形参类型实例化" {
