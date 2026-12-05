@@ -15,6 +15,7 @@ pub const annotation = @import("annotation.zig");
 pub const utf8 = @import("utf8.zig");
 pub const tree = @import("tree.zig");
 pub const hir = @import("hir.zig");
+pub const features = @import("features.zig");
 
 pub const Span = common.Span;
 
@@ -33,6 +34,7 @@ pub const TokenEvent = event.TokenEvent;
 pub const Event = event.Event;
 
 pub const isBuiltinAnnotationName = annotation.isBuiltinAnnotationName;
+pub const isBuiltinAnnotationNameWithFeatures = annotation.isBuiltinAnnotationNameWithFeatures;
 
 pub const Source = source.Source;
 pub const FileId = source.FileId;
@@ -80,6 +82,7 @@ pub const GreenToHirMap = hir.GreenToHirMap;
 pub const Name = hir.Name;
 pub const Modifier = hir.Modifier;
 pub const Annotation = hir.Annotation;
+pub const BuiltinAnnotation = annotation.BuiltinAnnotation;
 pub const IntSuffix = hir.IntSuffix;
 pub const FloatSuffix = hir.FloatSuffix;
 pub const BindingKind = hir.BindingKind;
@@ -208,6 +211,12 @@ pub const FeaturesDirective = hir.FeaturesDirective;
 pub const HirItem = hir.HirItem;
 pub const HirFile = hir.HirFile;
 
+pub const Feature = features.Feature;
+pub const FeatureRef = features.FeatureRef;
+pub const FeatureSet = features.FeatureSet;
+pub const Part = features.Part;
+pub const PartTable = features.PartTable;
+
 test {
     _ = common;
     _ = token;
@@ -220,4 +229,5 @@ test {
     _ = utf8;
     _ = tree;
     _ = hir;
+    _ = features;
 }

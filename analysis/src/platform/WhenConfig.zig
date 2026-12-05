@@ -6,6 +6,7 @@
 //! 逐文件覆盖以及 `cjc_version` 版本号解析比较。
 
 const std = @import("std");
+const common = @import("common");
 const frontend = @import("frontend");
 
 /// 未配置时使用的编译器版本，与平台对齐的 `cjc` 版本保持一致。
@@ -145,11 +146,15 @@ pub fn compareVersion(left: Version, right: Version) std.math.Order {
     return std.math.order(left.patch, right.patch);
 }
 
-/// 判定文本是否为单个普通标识符（由词法分析器判定，关键字与反引号标识符均不算）。
+/// 判定文本在 `table` 下是否为单个普通标识符。
+///
+/// `table.part` 必须是 `.lexer`，调试构建下断言。启用代数效应后 `perform` 等词进入关键字表，
+/// 不能再作为自定义条件键。
 ///
 /// 指针内存约定：`text` 仅作只读借用，不转移所有权。
-pub fn isPlainIdentifier(text: []const u8) bool {
-    var lexer = frontend.lexer.Lexer.new(text) catch return false;
+pub fn isPlainIdentifierWithTable(text: []const u8, table: common.features.PartTable) bool {
+    std.debug.assert(table.part == .lexer);
+    var lexer = frontend.lexer.Lexer.newWithTable(text, table) catch return false;
     const first = lexer.gen() catch return false;
     if (first.tag != .identifier) return false;
     const second = lexer.gen() catch return false;
@@ -178,10 +183,24 @@ test "版本号解析与比较" {
 }
 
 test "标识符判定拒绝关键字与多段文本" {
-    try std.testing.expect(isPlainIdentifier("feature"));
-    try std.testing.expect(isPlainIdentifier("_api"));
-    try std.testing.expect(!isPlainIdentifier("class"));
-    try std.testing.expect(!isPlainIdentifier("a b"));
-    try std.testing.expect(!isPlainIdentifier(""));
-    try std.testing.expect(!isPlainIdentifier("a-b"));
+    const default_table = common.features.default_lexer_table;
+    try std.testing.expect(isPlainIdentifierWithTable("feature", default_table));
+    try std.testing.expect(isPlainIdentifierWithTable("_api", default_table));
+    try std.testing.expect(!isPlainIdentifierWithTable("class", default_table));
+    try std.testing.expect(!isPlainIdentifierWithTable("a b", default_table));
+    try std.testing.expect(!isPlainIdentifierWithTable("", default_table));
+    try std.testing.expect(!isPlainIdentifierWithTable("a-b", default_table));
+}
+
+test "标识符判定按传入的 lexer 部分表区分关键字" {
+    try std.testing.expect(isPlainIdentifierWithTable("perform", common.features.default_lexer_table));
+
+    const effect_set = switch (common.features.resolveList("hw/effect:1.0")) {
+        .ok => |set| set,
+        .invalid_ref, .failure => return error.UnexpectedFeatureOutcome,
+    };
+    const effect_lexer = effect_set.part(.lexer);
+
+    try std.testing.expect(!isPlainIdentifierWithTable("perform", effect_lexer));
+    try std.testing.expect(isPlainIdentifierWithTable("feature", effect_lexer));
 }

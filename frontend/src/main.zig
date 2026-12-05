@@ -67,33 +67,38 @@ const ParseOutputType = enum {
 };
 
 const lexer_option_params = clap.parseParamsComptime(
-    \\-h, --help             Display this help and exit.
-    \\-f, --format <format>  Output format: plain or json.
+    \\-h, --help                 Display this help and exit.
+    \\-f, --format <format>      Output format: plain or json.
+    \\-F, --features <features>  Comma-separated feature enables; omitted uses defaults, empty disables all.
     \\
 );
 
 const lexer_params = clap.parseParamsComptime(
-    \\-h, --help             Display this help and exit.
-    \\-f, --format <format>  Output format: plain or json.
-    \\<file>...              Input file path (exactly one required).
+    \\-h, --help                 Display this help and exit.
+    \\-f, --format <format>      Output format: plain or json.
+    \\-F, --features <features>  Comma-separated feature enables; omitted uses defaults, empty disables all.
+    \\<file>...                  Input file path (exactly one required).
     \\
 );
 
 const lexer_parsers = .{
     .format = clap.parsers.enumeration(OutputFormat),
+    .features = clap.parsers.string,
     .file = clap.parsers.string,
 };
 
 const parser_params = clap.parseParamsComptime(
-    \\-h, --help                Display this help and exit.
-    \\-f, --format <format>     Output format: plain or json.
-    \\-t <type>                 Output type: event, tree, or hir (default: tree).
-    \\-s, --source-file <file>  Read and lex a Cangjie source file instead of reading JSON tokens from stdin.
+    \\-h, --help                 Display this help and exit.
+    \\-f, --format <format>      Output format: plain or json.
+    \\-F, --features <features>  Comma-separated feature enables; omitted uses defaults, empty disables all.
+    \\-t <type>                  Output type: event, tree, or hir (default: tree).
+    \\-s, --source-file <file>   Read and lex a Cangjie source file instead of reading JSON tokens from stdin.
     \\
 );
 
 const parser_parsers = .{
     .format = clap.parsers.enumeration(OutputFormat),
+    .features = clap.parsers.string,
     .type = clap.parsers.enumeration(ParseOutputType),
     .file = clap.parsers.string,
 };
@@ -230,13 +235,14 @@ fn dispatchSubCommand(
 const ParsedLexerArgs = struct {
     show_help: bool = false,
     format: ?OutputFormat = null,
+    features: ?[]const u8 = null,
     file_path: ?[]const u8 = null,
     file_count: usize = 0,
 };
 
 /// 解析 `lexer` 子命令的参数并返回原始 `clap` 解析结果及提取后的字段。
 /// 调用者须在结束使用后调用返回值的 `res.deinit()` 释放由 `gpa` 分配的资源；
-/// `parsed.file_path` 借用自 `iter` 与 `res`，不可通过 `gpa` 单独释放，且生命周期不超过 `iter` 与 `res`。
+/// `parsed.file_path` 与 `parsed.features` 借用自 `iter` 与 `res`，不可通过 `gpa` 单独释放，且生命周期不超过 `iter` 与 `res`。
 /// 本函数不负责释放 `iter` 底层内存。
 fn parseLexerArgs(
     gpa: std.mem.Allocator,
@@ -257,14 +263,46 @@ fn parseLexerArgs(
         .parsed = .{
             .show_help = res.args.help != 0,
             .format = res.args.format,
+            .features = res.args.features,
             .file_path = if (files.len == 1) files[0] else null,
             .file_count = files.len,
         },
     };
 }
 
-/// 执行 `lexer` 子命令：校验单文件输入、确定输出格式、读取源码并将词法单元输出到 `stdout`。
-/// 成功返回 `0`，参数错误、文件读取错误或词法分析错误返回 `1`。
+/// 按 `-F/--features` 的原始取值得到启用总表：选项缺省时使用内置默认总表，否则解析逗号分隔的列表。
+fn resolveFeaturesOption(text: ?[]const u8) common.features.Outcome {
+    return if (text) |list|
+        common.features.resolveList(list)
+    else
+        .{ .ok = common.features.default_set };
+}
+
+/// 解析 `-F/--features` 取值并返回启用总表；解析失败时按 `format` 写出错误，冲刷
+/// `file_writer` 的缓冲区并返回 `null`，调用者应随即返回 `1`。
+///
+/// `out` 必须是 `file_writer.interface`，否则错误无法随同一缓冲区冲刷。
+fn resolveFeaturesOrReport(
+    gpa: std.mem.Allocator,
+    file_writer: anytype,
+    out: *Io.Writer,
+    format: OutputFormat,
+    text: ?[]const u8,
+) !?common.features.FeatureSet {
+    const outcome = resolveFeaturesOption(text);
+    return switch (outcome) {
+        .ok => |set| set,
+        .invalid_ref, .failure => blk: {
+            writeFeatureOutcomeError(gpa, out, format, outcome) catch |err|
+                return file_writer.err orelse err;
+            try flushFileWriter(file_writer);
+            break :blk null;
+        },
+    };
+}
+
+/// 执行 `lexer` 子命令：校验单文件输入、确定输出格式、解析 features、读取源码并将词法单元输出到 `stdout`。
+/// 成功返回 `0`，参数错误、features 解析错误、文件读取错误或词法分析错误返回 `1`。
 fn lexerMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
     var diag = clap.Diagnostic{};
     var args_bundle = parseLexerArgs(gpa, iter, &diag) catch |err| {
@@ -298,6 +336,14 @@ fn lexerMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
     var stdout_writer = stdout_file.writerStreaming(io, &stdout_buf);
     const out = &stdout_writer.interface;
 
+    const feature_set = (try resolveFeaturesOrReport(
+        gpa,
+        &stdout_writer,
+        out,
+        format,
+        args_bundle.parsed.features,
+    )) orelse return 1;
+
     const source = Io.Dir.cwd().readFileAlloc(io, file_path, gpa, max_source_limit) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const err_name = if (err == error.StreamTooLong) "SourceTooLarge" else @errorName(err);
@@ -308,7 +354,7 @@ fn lexerMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
     };
     defer gpa.free(source);
 
-    const ok = lexSource(gpa, source, format, out) catch |err|
+    const ok = lexSourceWithFeatures(gpa, source, format, out, feature_set) catch |err|
         return stdout_writer.err orelse err;
     try flushFileWriter(&stdout_writer);
     return if (ok) 0 else 1;
@@ -317,13 +363,14 @@ fn lexerMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
 const ParsedParserArgs = struct {
     show_help: bool = false,
     format: ?OutputFormat = null,
+    features: ?[]const u8 = null,
     output_type: ParseOutputType = .tree,
     source_file: ?[]const u8 = null,
 };
 
 /// 解析 `parser` 子命令的参数并返回原始 `clap` 解析结果及提取后的字段。
 /// 调用者须在结束使用后调用返回值的 `res.deinit()` 释放由 `gpa` 分配的资源；
-/// `parsed.source_file` 借用自 `iter` 与 `res`，不可通过 `gpa` 单独释放，且生命周期不超过 `iter` 与 `res`。
+/// `parsed.source_file` 与 `parsed.features` 借用自 `iter` 与 `res`，不可通过 `gpa` 单独释放，且生命周期不超过 `iter` 与 `res`。
 /// 本函数不负责释放 `iter` 底层内存。
 fn parseParserArgs(
     gpa: std.mem.Allocator,
@@ -343,6 +390,7 @@ fn parseParserArgs(
         .parsed = .{
             .show_help = res.args.help != 0,
             .format = res.args.format,
+            .features = res.args.features,
             .output_type = res.args.t orelse .tree,
             .source_file = res.args.@"source-file",
         },
@@ -351,7 +399,7 @@ fn parseParserArgs(
 
 /// 执行 `parser` 子命令：默认从 `stdin` 逐行读取 JSON 序列化的 `Token` 并按 `-t` 输出语法树、事件流或 HIR，
 /// 指定 `-s` / `--source-file` 时自动读取并词法扫描对应源文件后再解析。
-/// 成功返回 `0`，参数错误、读取错误、词法错误或输入 JSON 非法返回 `1`。
+/// 成功返回 `0`，参数错误、features 解析错误、读取错误、词法错误或输入 JSON 非法返回 `1`。
 fn parserMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
     var diag = clap.Diagnostic{};
     var args_bundle = parseParserArgs(gpa, iter, &diag) catch |err| {
@@ -375,6 +423,14 @@ fn parserMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
     var stdout_writer = stdout_file.writerStreaming(io, &stdout_buf);
     const out = &stdout_writer.interface;
 
+    const feature_set = (try resolveFeaturesOrReport(
+        gpa,
+        &stdout_writer,
+        out,
+        format,
+        args_bundle.parsed.features,
+    )) orelse return 1;
+
     const ok = if (args_bundle.parsed.source_file) |file_path| blk: {
         const source = Io.Dir.cwd().readFileAlloc(io, file_path, gpa, max_source_limit) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -386,13 +442,20 @@ fn parserMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
         };
         defer gpa.free(source);
 
-        break :blk parseSource(gpa, source, format, output_type, out) catch |err|
+        break :blk parseSourceWithFeatures(gpa, source, format, output_type, out, feature_set) catch |err|
             return stdout_writer.err orelse err;
     } else blk: {
         var stdin_buf: [4096]u8 = undefined;
         var stdin_reader = Io.File.stdin().readerStreaming(io, &stdin_buf);
 
-        break :blk parseTokenJsonStream(gpa, &stdin_reader.interface, format, output_type, out) catch |err| switch (err) {
+        break :blk parseTokenJsonStreamWithFeatures(
+            gpa,
+            &stdin_reader.interface,
+            format,
+            output_type,
+            out,
+            feature_set,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.ReadFailed => read_err_blk: {
                 const read_err = stdin_reader.err orelse err;
@@ -408,8 +471,7 @@ fn parserMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
     return if (ok) 0 else 1;
 }
 
-/// 对仓颉源码执行内部词法分析与语法解析，并按 `output_type` 与 `format` 将结果写入 `out`。
-/// 词法分析出现 `Lexer.Error` 时按对应格式输出错误并返回 `false`。
+/// 用内置默认启用表对仓颉源码执行内部词法分析与语法解析，并按 `output_type` 与 `format` 将结果写入 `out`。
 fn parseSource(
     gpa: std.mem.Allocator,
     source: []const u8,
@@ -417,7 +479,20 @@ fn parseSource(
     output_type: ParseOutputType,
     out: *Io.Writer,
 ) !bool {
-    var lexer = frontend.lexer.Lexer.new(source) catch |err| {
+    return parseSourceWithFeatures(gpa, source, format, output_type, out, common.features.default_set);
+}
+
+/// 用启用总表 `set` 对仓颉源码执行内部词法分析与语法解析，并按 `output_type` 与 `format` 将结果写入 `out`。
+/// 词法分析出现 `Lexer.Error` 时按对应格式输出错误并返回 `false`。
+fn parseSourceWithFeatures(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    format: OutputFormat,
+    output_type: ParseOutputType,
+    out: *Io.Writer,
+    set: common.features.FeatureSet,
+) !bool {
+    var lexer = frontend.lexer.Lexer.newWithFeatures(source, set) catch |err| {
         try writeError(gpa, out, format, @errorName(err), null);
         return false;
     };
@@ -434,18 +509,37 @@ fn parseSource(
         if (tok.tag == .end) break;
     }
 
-    try parseTokens(gpa, source, tokens.items, format, output_type, out);
+    try parseTokensWithFeatures(gpa, source, tokens.items, format, output_type, out, set);
     return true;
 }
 
-/// 从 `reader` 逐行读取 JSON 序列化的 `common.Token` 并执行语法解析，按 `output_type` 与 `format` 将结果写入 `out`。
-/// 输入行格式非法、包含上游错误对象或区间倒置时按对应格式输出错误并返回 `false`。
+/// 用内置默认启用表从 `reader` 逐行读取 JSON 序列化的 `common.Token` 并执行语法解析，按 `output_type` 与 `format` 将结果写入 `out`。
 fn parseTokenJsonStream(
     gpa: std.mem.Allocator,
     reader: *Io.Reader,
     format: OutputFormat,
     output_type: ParseOutputType,
     out: *Io.Writer,
+) !bool {
+    return parseTokenJsonStreamWithFeatures(
+        gpa,
+        reader,
+        format,
+        output_type,
+        out,
+        common.features.default_set,
+    );
+}
+
+/// 用启用总表 `set` 从 `reader` 逐行读取 JSON 序列化的 `common.Token` 并执行语法解析，按 `output_type` 与 `format` 将结果写入 `out`。
+/// 输入行格式非法、包含上游错误对象或区间倒置时按对应格式输出错误并返回 `false`。
+fn parseTokenJsonStreamWithFeatures(
+    gpa: std.mem.Allocator,
+    reader: *Io.Reader,
+    format: OutputFormat,
+    output_type: ParseOutputType,
+    out: *Io.Writer,
+    set: common.features.FeatureSet,
 ) !bool {
     const UpstreamError = struct {
         @"error": []const u8,
@@ -512,20 +606,21 @@ fn parseTokenJsonStream(
     defer gpa.free(placeholder_source);
     @memset(placeholder_source, ' ');
 
-    try parseTokens(gpa, placeholder_source, tokens.items, format, output_type, out);
+    try parseTokensWithFeatures(gpa, placeholder_source, tokens.items, format, output_type, out, set);
     return true;
 }
 
-/// 将词法单元切片送入语法解析器，按 `output_type` 与 `format` 输出事件流、绿树或 HIR 到 `out`。
-fn parseTokens(
+/// 用启用总表 `set` 将词法单元切片送入语法解析器，按 `output_type` 与 `format` 输出事件流、绿树或 HIR 到 `out`。
+fn parseTokensWithFeatures(
     gpa: std.mem.Allocator,
     source: []const u8,
     tokens: []const common.Token,
     format: OutputFormat,
     output_type: ParseOutputType,
     out: *Io.Writer,
+    set: common.features.FeatureSet,
 ) !void {
-    var parser = frontend.parser.Parser.new(gpa, source, tokens);
+    var parser = frontend.parser.Parser.newWithFeatures(gpa, source, tokens, set);
     defer parser.deinit();
     try parser.parse();
 
@@ -550,7 +645,7 @@ fn parseTokens(
                 .version = 0,
                 .tree = tree,
             };
-            const lowered = try frontend.lowerFile(gpa, arena.allocator(), syntax_tree, null);
+            const lowered = try frontend.lowerFileWithFeatures(gpa, arena.allocator(), syntax_tree, null, set);
             try writeHir(gpa, out, format, lowered);
         },
     }
@@ -1247,15 +1342,26 @@ fn writeEvent(
     }
 }
 
-/// 将源码按指定格式逐个词法单元写入 `out`。
-/// 词法分析过程中出现 `Lexer.Error` 时按对应格式输出错误并返回 `false`。
+/// 用内置默认启用表将源码按指定格式逐个词法单元写入 `out`。
 fn lexSource(
     gpa: std.mem.Allocator,
     source: []const u8,
     format: OutputFormat,
     out: *Io.Writer,
 ) !bool {
-    var lexer = frontend.lexer.Lexer.new(source) catch |err| {
+    return lexSourceWithFeatures(gpa, source, format, out, common.features.default_set);
+}
+
+/// 用启用总表 `set` 将源码按指定格式逐个词法单元写入 `out`。
+/// 词法分析过程中出现 `Lexer.Error` 时按对应格式输出错误并返回 `false`。
+fn lexSourceWithFeatures(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    format: OutputFormat,
+    out: *Io.Writer,
+    set: common.features.FeatureSet,
+) !bool {
+    var lexer = frontend.lexer.Lexer.newWithFeatures(source, set) catch |err| {
         try writeError(gpa, out, format, @errorName(err), null);
         return false;
     };
@@ -1281,6 +1387,20 @@ fn lexSource(
     }
 
     return true;
+}
+
+/// 把 features 解析失败结果按 `format` 写入 `out`：`plain` 输出 `error: ...`，`json` 输出 `{"error":"..."}`。
+/// 消息文本由 `common.features.writeOutcomeMessage` 生成，本函数不为 `outcome` 分配或释放内存。
+fn writeFeatureOutcomeError(
+    gpa: std.mem.Allocator,
+    out: *Io.Writer,
+    format: OutputFormat,
+    outcome: common.features.Outcome,
+) !void {
+    var message: Io.Writer.Allocating = .init(gpa);
+    defer message.deinit();
+    try common.features.writeOutcomeMessage(outcome, &message.writer);
+    try writeError(gpa, out, format, message.written(), null);
 }
 
 /// 按 `format` 将错误信息（及可选的字节游标位置）写入 `out`。
@@ -1442,6 +1562,79 @@ test "writeError 无游标位置时的 plain 与 json 输出" {
     }
 }
 
+/// 用内置注册表解析外部启用表文本 `text`；解析失败即终止测试。
+fn expectFeatureSet(text: []const u8) !common.features.FeatureSet {
+    return common.features.resolveListOrError(text) catch error.UnexpectedFeatureOutcome;
+}
+
+test "writeFeatureOutcomeError 输出 plain 与 json 的 features 解析失败消息" {
+    const gpa = std.testing.allocator;
+
+    // 注册项带版本而外部未写版本：plain 直接输出消息
+    {
+        const outcome = common.features.resolveList("hw/effect");
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try writeFeatureOutcomeError(gpa, &aw.writer, .plain, outcome);
+        try std.testing.expectEqualStrings(
+            "error: feature 'hw/effect' requires version '1.0'\n",
+            aw.written(),
+        );
+    }
+
+    // 空列表项：json 把消息作为 error 字段值
+    {
+        const outcome = common.features.resolveList(",");
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try writeFeatureOutcomeError(gpa, &aw.writer, .json, outcome);
+        try std.testing.expectEqualStrings(
+            "{\"error\":\"invalid feature reference ''\"}\n",
+            aw.written(),
+        );
+    }
+}
+
+test "lexSourceWithFeatures 按启用总表区分 effect 关键字与 Rune 字面量" {
+    const gpa = std.testing.allocator;
+
+    // 默认启用表下 `perform` 是标识符
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        const ok = try lexSourceWithFeatures(gpa, "perform", .plain, &aw.writer, common.features.default_set);
+        try std.testing.expect(ok);
+        try std.testing.expectEqualStrings("identifier 0 7\n", aw.written());
+    }
+
+    // 启用 `hw/effect:1.0` 后 `perform` 是关键字
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        const ok = try lexSourceWithFeatures(gpa, "perform", .plain, &aw.writer, try expectFeatureSet("hw/effect:1.0"));
+        try std.testing.expect(ok);
+        try std.testing.expectEqualStrings("kw_perform 0 7\n", aw.written());
+    }
+
+    // 空启用表关闭 `hw/rune_literal`：`r` 为标识符，引号内容为字符串字面量
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        const ok = try lexSourceWithFeatures(gpa, "r\"a\"", .plain, &aw.writer, try expectFeatureSet(""));
+        try std.testing.expect(ok);
+        try std.testing.expectEqualStrings("identifier 0 1\nstring_literal 1 4\n", aw.written());
+    }
+
+    // 默认启用表下 `r"a"` 是 Rune 字面量
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        const ok = try lexSourceWithFeatures(gpa, "r\"a\"", .plain, &aw.writer, common.features.default_set);
+        try std.testing.expect(ok);
+        try std.testing.expectEqualStrings("rune_literal 0 4\n", aw.written());
+    }
+}
+
 test "parseEnabledSubCommand 仅接受已启用子命令" {
     inline for (std.enums.values(SubCommand)) |cmd| {
         if (comptime isSubCommandEnabled(cmd)) {
@@ -1558,6 +1751,66 @@ test "parseLexerArgs 校验输入文件数量、帮助参数与 -f/--format 选�
     }
 }
 
+test "parseLexerArgs 解析 -F/--features 选项" {
+    const gpa = std.testing.allocator;
+
+    // `--features=<列表>` 长选项赋值形式
+    {
+        const raw = [_][]const u8{ "--features=hw/effect:1.0", "foo.cj" };
+        var iter = clap.args.SliceIterator{ .args = &raw };
+        var diag = clap.Diagnostic{};
+        var bundle = try parseLexerArgs(gpa, &iter, &diag);
+        defer bundle.res.deinit();
+
+        try std.testing.expectEqualStrings("hw/effect:1.0", bundle.parsed.features.?);
+        try std.testing.expectEqualStrings("foo.cj", bundle.parsed.file_path.?);
+    }
+
+    // `-F` 空格分隔形式
+    {
+        const raw = [_][]const u8{ "-F", "hw/effect:1.0", "foo.cj" };
+        var iter = clap.args.SliceIterator{ .args = &raw };
+        var diag = clap.Diagnostic{};
+        var bundle = try parseLexerArgs(gpa, &iter, &diag);
+        defer bundle.res.deinit();
+
+        try std.testing.expectEqualStrings("hw/effect:1.0", bundle.parsed.features.?);
+    }
+
+    // `--features=` 空值得到 `some("")`，表示全部关闭
+    {
+        const raw = [_][]const u8{ "--features=", "foo.cj" };
+        var iter = clap.args.SliceIterator{ .args = &raw };
+        var diag = clap.Diagnostic{};
+        var bundle = try parseLexerArgs(gpa, &iter, &diag);
+        defer bundle.res.deinit();
+
+        try std.testing.expectEqualStrings("", bundle.parsed.features.?);
+    }
+
+    // `--features ""` 独立参数空串同样得到 `some("")`
+    {
+        const raw = [_][]const u8{ "--features", "", "foo.cj" };
+        var iter = clap.args.SliceIterator{ .args = &raw };
+        var diag = clap.Diagnostic{};
+        var bundle = try parseLexerArgs(gpa, &iter, &diag);
+        defer bundle.res.deinit();
+
+        try std.testing.expectEqualStrings("", bundle.parsed.features.?);
+    }
+
+    // 未给出选项时为 `null`，表示采用默认启用表
+    {
+        const raw = [_][]const u8{"foo.cj"};
+        var iter = clap.args.SliceIterator{ .args = &raw };
+        var diag = clap.Diagnostic{};
+        var bundle = try parseLexerArgs(gpa, &iter, &diag);
+        defer bundle.res.deinit();
+
+        try std.testing.expectEqual(@as(?[]const u8, null), bundle.parsed.features);
+    }
+}
+
 test "writeMainHelp 明确列出已启用的子命令" {
     const gpa = std.testing.allocator;
     var aw: Io.Writer.Allocating = .init(gpa);
@@ -1583,6 +1836,7 @@ test "writeLexerHelp 展示单文件用法与选项" {
     const out = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "Usage: cjfrontend lexer [options] <file>") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "-f, --format <format>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "-F, --features <features>") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "--output") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "<file>...") == null);
 }
@@ -1596,6 +1850,7 @@ test "writeParserHelp 展示标准输入默认用法与选项" {
     const out = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "Usage: cjfrontend parser [options]") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "-f, --format <format>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "-F, --features <features>") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "-t <type>") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "event, tree, or hir") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "--output") == null);
@@ -1718,6 +1973,32 @@ test "parseParserArgs 校验帮助参数、-f/--format、-t 与 -s/--source-file
     }
 }
 
+test "parseParserArgs 解析 -F/--features 选项" {
+    const gpa = std.testing.allocator;
+
+    // `-F` 空格分隔形式
+    {
+        const raw = [_][]const u8{ "-F", "hw/effect:1.0", "-s", "foo.cj" };
+        var iter = clap.args.SliceIterator{ .args = &raw };
+        var diag = clap.Diagnostic{};
+        var bundle = try parseParserArgs(gpa, &iter, &diag);
+        defer bundle.res.deinit();
+
+        try std.testing.expectEqualStrings("hw/effect:1.0", bundle.parsed.features.?);
+    }
+
+    // 未给出选项时为 `null`，表示采用默认启用表
+    {
+        const raw = [_][]const u8{"-s=foo.cj"};
+        var iter = clap.args.SliceIterator{ .args = &raw };
+        var diag = clap.Diagnostic{};
+        var bundle = try parseParserArgs(gpa, &iter, &diag);
+        defer bundle.res.deinit();
+
+        try std.testing.expectEqual(@as(?[]const u8, null), bundle.parsed.features);
+    }
+}
+
 test "parseSource event 模式 plain 与 json 输出可往返反序列化为 Event" {
     const gpa = std.testing.allocator;
 
@@ -1762,6 +2043,38 @@ test "parseSource event 模式 plain 与 json 输出可往返反序列化为 Eve
         try std.testing.expect(open_count > 0);
         try std.testing.expectEqual(open_count, close_count);
         try std.testing.expect(saw_wrap);
+    }
+}
+
+test "parseSourceWithFeatures 字符串插值内的 effect 语法按启用总表解析" {
+    const gpa = std.testing.allocator;
+    const src = "func f() { let s = \"${perform Cmd()}\" }";
+
+    // 默认启用表下 `perform` 是标识符，不产生 `perform_expr`
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        const ok = try parseSourceWithFeatures(gpa, src, .plain, .event, &aw.writer, common.features.default_set);
+        try std.testing.expect(ok);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "start_node str_interpolation_expr\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "start_node perform_expr\n") == null);
+    }
+
+    // 启用 `hw/effect:1.0` 后同一源码产生 `perform_expr`
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        const ok = try parseSourceWithFeatures(
+            gpa,
+            src,
+            .plain,
+            .event,
+            &aw.writer,
+            try expectFeatureSet("hw/effect:1.0"),
+        );
+        try std.testing.expect(ok);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "start_node perform_expr\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "parse_error") == null);
     }
 }
 

@@ -69,6 +69,11 @@ pub const Config = struct {
     shutdown_timeout_ms: u32 = 2_000,
     /// 单帧字节上限。
     max_message_bytes: u32 = 64 * 1024 * 1024,
+    /// 启用的 feature 总表。
+    ///
+    /// `null` 表示 worker 使用内置默认总表；非 `null` 时把该总表内的规范文本通过 `--features`
+    /// 下发给 worker。
+    features: ?common.features.FeatureSet = null,
 };
 
 /// 宏调用在源码中的位置类别。

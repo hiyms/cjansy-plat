@@ -16,6 +16,7 @@ pub const LoweredItem = lower.LoweredItem;
 pub const LoweredFile = lower.LoweredFile;
 pub const lowerItem = lower.lowerItem;
 pub const lowerFile = lower.lowerFile;
+pub const lowerFileWithFeatures = lower.lowerFileWithFeatures;
 
 test {
     _ = @import("./lexer.zig");

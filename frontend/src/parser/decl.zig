@@ -283,21 +283,17 @@ fn skipParenIndex(p: *const Parser, start_idx: usize) ?usize {
     return null;
 }
 
-/// 只读判断物理下标 `at_idx` 处的 `@...` 是否命中内置注解名称表。
+/// 只读判断物理下标 `at_idx` 处的 `@...` 是否命中当前 feature 总表下生效的内置注解名称表。
+///
+/// 编译器只取 `@` 后的第一个标识符（`ParseAnnotations.cpp` 的 `SeeingBuiltinAnnotation`）：
+/// `@pkg.When` 是宏调用，不是内置注解。判定必须与 lowering 的 `lowerAnnotation` 保持一致。
 pub fn isBuiltinAnnotationAtIndex(p: *const Parser, at_idx: usize) bool {
     if (at_idx >= p.tokens.len or p.tokens[at_idx].tag != .at) return false;
-    var idx = p.nextSignificantIndex(at_idx + 1, true);
-    if (idx >= p.tokens.len or !p.tokens[idx].tag.isIdentLike()) return false;
-
-    var last_name = p.tokenText(p.tokens[idx]);
-    idx = p.nextSignificantIndex(idx + 1, true);
-    while (idx < p.tokens.len and p.tokens[idx].tag == .dot) {
-        const next_id = p.nextSignificantIndex(idx + 1, true);
-        if (next_id >= p.tokens.len or !p.tokens[next_id].tag.isIdentLike()) break;
-        last_name = p.tokenText(p.tokens[next_id]);
-        idx = p.nextSignificantIndex(next_id + 1, true);
-    }
-    return common.isBuiltinAnnotationName(last_name);
+    const name_idx = p.nextSignificantIndex(at_idx + 1, true);
+    if (name_idx >= p.tokens.len or !p.tokens[name_idx].tag.isIdentLike()) return false;
+    const after = p.nextSignificantIndex(name_idx + 1, true);
+    if (after < p.tokens.len and p.tokens[after].tag == .dot) return false;
+    return common.annotation.isBuiltinAnnotationNameWithFeatures(p.tokenText(p.tokens[name_idx]), p.features);
 }
 
 /// 只读判断当前位置是否位于内置注解起始处。

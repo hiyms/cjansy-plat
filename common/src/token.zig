@@ -348,8 +348,10 @@ pub const TokenTag = enum {
 
     /// 判定该标签是否为上下文关键字（`public`、`open` 等可在标识符位置复用的软关键字）。
     ///
-    /// 集合与编译器 `Lexer.cpp` 的 `GetContextualKeyword` 一致；`with`、`throwing`、
-    /// `handle` 不是上下文关键字，不能出现在标识符位置。
+    /// 集合与编译器 `Lexer.cpp` 的 `GetContextualKeyword` 一致；`with` 不是上下文关键字，
+    /// 不能出现在标识符位置。`perform`、`handle`、`resume`、`throwing` 是否为上下文关键字
+    /// 取决于是否启用 `hw/effect:1.0`：启用时它们是关键字，不能出现在标识符位置；
+    /// 禁用时词法阶段就将它们产出为 `identifier`，不会得到这些标签。
     pub inline fn isContextKeyword(self: TokenTag) bool {
         return switch (self) {
             .kw_public,

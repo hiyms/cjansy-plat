@@ -2110,7 +2110,7 @@ fn parseStringOrInterpolation(p: *Parser) std.mem.Allocator.Error!void {
         var heap_tokens: std.ArrayList(common.Token) = .empty;
         defer heap_tokens.deinit(p.allocator);
 
-        if (try lexInterpolationUntilClose(p.allocator, text, expr_rel_start, &inline_tokens, &heap_tokens)) |interp_res| {
+        if (try lexInterpolationUntilClose(p.allocator, text, expr_rel_start, p.lexer_features, &inline_tokens, &heap_tokens)) |interp_res| {
             const r_curl_rel = interp_res.close_rel;
             try p.startNode(.interpolation_expr);
             try p.emitLeaf(.dollar, .{
@@ -2197,17 +2197,20 @@ const InterpLexResult = struct {
 
 /// 单遍扫描自 `${` 之后第一字节至配对 `}` 的全部词法单元，同时定位闭合 `}` 相对位置。
 ///
+/// `feature_table` 为调用方解析器的 lexer 部分表，二次词法分析沿用同一张表，
+/// 保证插值体内的关键字分类与外层词法分析一致。
 /// 短插值直接写入调用方提供的 `inline_buf`（零堆分配），超长插值溢出到 `heap_buf`（由调用方释放）；
 /// 返回结果中的 `tokens` 切片借用自 `inline_buf` 或 `heap_buf`，调用方不得单独释放。
 fn lexInterpolationUntilClose(
     allocator: std.mem.Allocator,
     text: []const u8,
     start: u32,
+    feature_table: common.features.PartTable,
     inline_buf: []common.Token,
     heap_buf: *std.ArrayList(common.Token),
 ) std.mem.Allocator.Error!?InterpLexResult {
     const sub = text[start..];
-    var lex = parser_mod.lexer.Lexer.new(sub) catch return null;
+    var lex = parser_mod.lexer.Lexer.newWithTable(sub, feature_table) catch return null;
     var brace_depth: u32 = 1;
     var inline_len: usize = 0;
     var using_heap = false;

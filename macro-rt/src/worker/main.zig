@@ -40,6 +40,8 @@ const Args = struct {
     call_timeout_ms: i64 = 10_000,
     toolchain_version: []const u8 = "",
     max_message_bytes: u32 = 64 * 1024 * 1024,
+    /// 逗号分隔的启用 feature 列表；`null` 表示使用内置默认总表，重复出现时取最后一个。
+    features: ?[]const u8 = null,
 };
 
 /// 入口。
@@ -59,6 +61,9 @@ pub fn main(init: std.process.Init) !void {
 
     const channel_fd = args.channel_fd orelse std.process.exit(exit_config_error);
     const runtime_lib = args.runtime_lib orelse std.process.exit(exit_config_error);
+
+    const feature_set = resolveFeatures(args.features);
+    hooks.setFeatures(feature_set);
 
     var runtime = cj_runtime.Runtime.open(runtime_lib) catch |err| {
         std.debug.print("macro-rt-worker: {s}: {s}\n", .{ runtime_lib, @errorName(err) });
@@ -80,6 +85,7 @@ pub fn main(init: std.process.Init) !void {
         .encoder = wire.FrameEncoder.init(gpa),
         .driver = core.session.Session.init(gpa, &runtime, args.macro_libs.items, .{
             .call_timeout_ms = args.call_timeout_ms,
+            .features = feature_set,
         }),
     };
     defer worker.deinit();
@@ -87,6 +93,28 @@ pub fn main(init: std.process.Init) !void {
         .toolchain_version = args.toolchain_version,
         .max_message_bytes = args.max_message_bytes,
     }) catch |err| std.process.exit(exitCodeFor(err));
+}
+
+/// 把 `--features` 的值解析为总表。
+///
+/// `null` 用内置默认总表；解析失败时打印失败文本并以 `exit_config_error` 退出，
+/// 不在 worker 内做部分启用。
+fn resolveFeatures(list: ?[]const u8) common.features.FeatureSet {
+    const text = list orelse return common.features.default_set;
+    const outcome = common.features.resolveList(text);
+    switch (outcome) {
+        .ok => |set| return set,
+        .invalid_ref, .failure => {
+            var buffer: [1024]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buffer);
+            common.features.writeOutcomeMessage(outcome, &writer) catch |err| {
+                std.debug.print("macro-rt-worker: {s}\n", .{@errorName(err)});
+                std.process.exit(exit_config_error);
+            };
+            std.debug.print("macro-rt-worker: {s}\n", .{writer.buffered()});
+            std.process.exit(exit_config_error);
+        },
+    }
 }
 
 /// 把 worker 的失败映射成退出码：超时与协议错误分开，便于主进程区分处置。
@@ -115,6 +143,8 @@ fn parseArgs(gpa: std.mem.Allocator, argv: []const []const u8, out: *Args) !void
             out.toolchain_version = try argumentValue(argv, index);
         } else if (std.mem.eql(u8, arg, "--max-message-bytes")) {
             out.max_message_bytes = try std.fmt.parseInt(u32, try argumentValue(argv, index), 10);
+        } else if (std.mem.eql(u8, arg, "--features")) {
+            out.features = try argumentValue(argv, index);
         } else {
             return error.UnknownArgument;
         }
@@ -300,6 +330,11 @@ test "命令行参数解析" {
         "cjc-1.3",
         "--max-message-bytes",
         "1024",
+        // `--features` 可出现多次，取最后一个值。
+        "--features",
+        "hw/rune_literal",
+        "--features",
+        "hw/effect:1.0",
     };
     try parseArgs(gpa, &argv, &args);
     try std.testing.expectEqual(@as(std.posix.fd_t, 7), args.channel_fd.?);
@@ -309,6 +344,7 @@ test "命令行参数解析" {
     try std.testing.expectEqual(@as(i64, 250), args.call_timeout_ms);
     try std.testing.expectEqualStrings("cjc-1.3", args.toolchain_version);
     try std.testing.expectEqual(@as(u32, 1024), args.max_message_bytes);
+    try std.testing.expectEqualStrings("hw/effect:1.0", args.features.?);
 }
 
 test "缺少必要参数被拒绝" {

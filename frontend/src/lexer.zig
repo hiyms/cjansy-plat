@@ -135,6 +135,9 @@ fn isPackageIdentContent(content: []const u8) bool {
 ///
 /// `common`、`specific`、`features` 是上下文关键字（编译器 `Lexer.cpp` 的 `LookupKeyword`
 /// 同样无条件产出对应标签），能否出现在某位置由语法阶段按 `isContextKeyword` 判定。
+///
+/// `perform`、`resume`、`throwing`、`handle` 是否生效由 `hw/effect:1.0` 决定，
+/// 降级逻辑在 `Lexer.keywordTag`。
 const keywords = std.StaticStringMap(TokenTag).initComptime(.{
     // 运算符形式的关键字
     .{ "is", TokenTag.kw_is },
@@ -242,7 +245,7 @@ const max_interpolation_depth: u32 = 128;
 /// 字节区间（`common.Span`，左闭右开），不分配额外内存；`raw` 仅借用外部源码切片，
 /// 调用方须保证在 `Lexer` 使用期间底层切片持续有效。
 ///
-/// 使用方式：通过 `new` 创建实例后循环调用 `gen`，直至返回 `TokenTag.end`。
+/// 使用方式：通过 `new` 或 `newWithFeatures` 创建实例后循环调用 `gen`，直至返回 `TokenTag.end`。
 /// 词法非法片段产出 `TokenTag.illegal` 并继续推进游标；超出 `u32` 长度上限、游标越界
 /// 或插值嵌套超出深度上限时返回 `Error`。
 pub const Lexer = struct {
@@ -262,17 +265,35 @@ pub const Lexer = struct {
     index: u32,
     /// 记录已确认后无引号的连续 `#` 结束位置，避免连续 `#` 重复前瞻导致二次时间复杂度。
     plain_hash_end: u32 = 0,
+    /// 本实例使用的 lexer 部分启用表，决定 Rune 字面量与代数效应关键字的识别。
+    feature_table: common.features.PartTable = common.features.default_lexer_table,
 
     fn validateSourceLen(len: usize) Error!void {
         if (len > std.math.maxInt(u32)) return error.SourceTooLarge;
     }
 
-    /// 创建词法分析器，借用 `source` 切片（不拷贝也不负责释放）。
+    /// 用默认启用表创建词法分析器，借用 `source` 切片（不拷贝也不负责释放）。
     ///
     /// 当 `source.len > std.math.maxInt(u32)` 时返回 `error.SourceTooLarge`。
     pub inline fn new(source: []const u8) Error!Lexer {
+        return newWithTable(source, common.features.default_lexer_table);
+    }
+
+    /// 用总表 `set` 派生出的 lexer 部分表创建词法分析器，借用 `source` 切片（不拷贝也不负责释放）。
+    ///
+    /// 当 `source.len > std.math.maxInt(u32)` 时返回 `error.SourceTooLarge`。
+    pub inline fn newWithFeatures(source: []const u8, set: common.features.FeatureSet) Error!Lexer {
+        return newWithTable(source, set.part(.lexer));
+    }
+
+    /// 用已经派生好的 lexer 部分表 `table` 创建词法分析器，借用 `source` 切片（不拷贝也不负责释放）。
+    ///
+    /// `table.part` 必须是 `.lexer`，调试构建下断言；当 `source.len > std.math.maxInt(u32)` 时
+    /// 返回 `error.SourceTooLarge`。
+    pub inline fn newWithTable(source: []const u8, table: common.features.PartTable) Error!Lexer {
+        std.debug.assert(table.part == .lexer);
         try validateSourceLen(source.len);
-        return .{ .raw = source, .index = 0 };
+        return .{ .raw = source, .index = 0, .feature_table = table };
     }
 
     inline fn peekAt(self: *const @This(), offset: usize) ?u8 {
@@ -509,8 +530,12 @@ pub const Lexer = struct {
     }
 
     /// 尝试扫描带单字母前缀的字面量（`r'...'`、`r"..."`、`b'...'`）。
+    ///
+    /// `r` 前缀只在启用 `hw/rune_literal` 时识别，否则 `r` 按标识符扫描、引号内容按字符串扫描；
+    /// `b` 前缀控制 Byte 字面量，不受启用表影响。
     fn scanPrefixedLiteral(self: *@This(), c: u8) ?TokenTag {
         if (c == 'r' and (self.peekAt(1) == '\'' or self.peekAt(1) == '"')) {
+            if (!self.feature_table.contains(.rune_literal)) return null;
             return self.scanCharLiteral(false);
         }
         if (c == 'b' and self.peekAt(1) == '\'') {
@@ -1035,6 +1060,19 @@ pub const Lexer = struct {
         };
     }
 
+    /// 按当前启用表把标识符整词映射为关键字标签；不命中关键字表时返回 `null`。
+    ///
+    /// 未启用 `hw/effect:1.0` 时 `perform`、`handle`、`resume`、`throwing` 按普通标识符处理，
+    /// 其余关键字（含 `with`）不受启用表影响。
+    fn keywordTag(self: *const @This(), text: []const u8) ?TokenTag {
+        const tag = keywords.get(text) orelse return null;
+        if (self.feature_table.contains(.effect_1_0)) return tag;
+        return switch (tag) {
+            .kw_perform, .kw_handle, .kw_resume, .kw_throwing => null,
+            else => tag,
+        };
+    }
+
     fn nextTag(self: *@This()) Error!TokenTag {
         if (self.index >= self.raw.len) return .end;
 
@@ -1045,7 +1083,7 @@ pub const Lexer = struct {
             if (first == 'J' and self.peekAt(1) == '"') return self.scanJString();
             if (isIdentifierStart(first)) {
                 const span = self.scanIdentifier();
-                return keywords.get(self.raw[span.start..span.end]) orelse .identifier;
+                return self.keywordTag(self.raw[span.start..span.end]) orelse .identifier;
             }
             return switch (first) {
                 '0'...'9' => self.scanNumber(),
@@ -1069,7 +1107,7 @@ pub const Lexer = struct {
         if (self.peekCodepoint()) |cp| {
             if (isIdentifierStart(cp.value)) {
                 const span = self.scanIdentifier();
-                return keywords.get(self.raw[span.start..span.end]) orelse .identifier;
+                return self.keywordTag(self.raw[span.start..span.end]) orelse .identifier;
             }
             // 非 ASCII 的非标识符码点整体消费，避免把单个码点分成多个非法词法单元
             self.index += @intCast(cp.len);
@@ -1108,11 +1146,21 @@ fn verify_token_kind(lexer_result: []const common.Token, hope_kind: []const comm
     }
 }
 
+/// 用默认启用表把 `source` 完整词法分析为词法单元序列，不包含末尾的 `.end`。
 fn collectTokens(allocator: std.mem.Allocator, source: []const u8) ![]common.Token {
+    return collectTokensWithFeatures(allocator, source, common.features.default_set);
+}
+
+/// 用总表 `set` 把 `source` 完整词法分析为词法单元序列，不包含末尾的 `.end`。
+fn collectTokensWithFeatures(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    set: common.features.FeatureSet,
+) ![]common.Token {
     var list: std.ArrayList(common.Token) = .empty;
     errdefer list.deinit(allocator);
 
-    var lexer = try Lexer.new(source);
+    var lexer = try Lexer.newWithFeatures(source, set);
     while (true) {
         const tok = try lexer.gen();
         if (tok.tag == .end) break;
@@ -1121,12 +1169,27 @@ fn collectTokens(allocator: std.mem.Allocator, source: []const u8) ![]common.Tok
     return list.toOwnedSlice(allocator);
 }
 
+/// 用默认启用表断言 `src` 恰好产生一个跨整个源码的 `expected_tag` 词法单元。
 fn expectSingleToken(src: []const u8, expected_tag: TokenTag) !void {
-    var lexer = try Lexer.new(src);
+    return expectSingleTokenWithFeatures(src, common.features.default_set, expected_tag);
+}
+
+/// 用总表 `set` 断言 `src` 恰好产生一个跨整个源码的 `expected_tag` 词法单元。
+fn expectSingleTokenWithFeatures(
+    src: []const u8,
+    set: common.features.FeatureSet,
+    expected_tag: TokenTag,
+) !void {
+    var lexer = try Lexer.newWithFeatures(src, set);
     const tok = try lexer.gen();
     try std.testing.expectEqual(expected_tag, tok.tag);
     try std.testing.expectEqual(common.Span{ .start = 0, .end = @intCast(src.len) }, tok.span);
     try std.testing.expectEqual(TokenTag.end, (try lexer.gen()).tag);
+}
+
+/// 用内置注册表解析外部启用表文本 `text`；解析失败即测试失败。
+fn expectFeatureSet(text: []const u8) !common.features.FeatureSet {
+    return common.features.resolveListOrError(text) catch error.UnexpectedFeatureOutcome;
 }
 
 test "关键字按整词识别" {
@@ -1169,8 +1232,10 @@ test "关键字表覆盖 TokenTag 中保留的标识符形态关键字" {
 }
 
 test "关键字表的每一项都能被 gen 识别" {
+    // 代数效应四个词只在启用 `hw/effect:1.0` 时才产出对应关键字标签。
+    const effect_set = try expectFeatureSet("hw/effect:1.0");
     for (keywords.keys()) |key| {
-        try expectSingleToken(key, keywords.get(key).?);
+        try expectSingleTokenWithFeatures(key, effect_set, keywords.get(key).?);
     }
 }
 
@@ -1204,7 +1269,7 @@ test "内置类型关键字区分大小写" {
     }
 }
 
-test "上下文关键字与代数效应关键字按关键字产出" {
+test "上下文关键字按关键字产出" {
     // `common`、`specific`、`features` 与编译器 `LookupKeyword` 一致地无条件产出关键字标签，
     // 能否在标识符位置使用由 `TokenTag.isContextKeyword` 判定。
     const context_cases = [_]struct { src: []const u8, tag: TokenTag }{
@@ -1216,8 +1281,18 @@ test "上下文关键字与代数效应关键字按关键字产出" {
     for (context_cases) |case| {
         try expectSingleToken(case.src, case.tag);
     }
+}
 
-    // 代数效应关键字等价于编译器 `ehEnabled=true`：一律按关键字产出，不能出现在标识符位置。
+test "代数效应关键字按启用表产出" {
+    // 默认表未启用 `hw/effect:1.0`：四个词是普通标识符，`with` 仍是关键字。
+    const effect_words = [_][]const u8{ "perform", "resume", "throwing", "handle" };
+    for (effect_words) |src| {
+        try expectSingleToken(src, .identifier);
+    }
+    try expectSingleToken("with", .kw_with);
+
+    // 启用 `hw/effect:1.0` 后四个词按关键字产出，不能出现在标识符位置。
+    const effect_set = try expectFeatureSet("hw/effect:1.0");
     const effect_cases = [_]struct { src: []const u8, tag: TokenTag }{
         .{ .src = "perform", .tag = .kw_perform },
         .{ .src = "resume", .tag = .kw_resume },
@@ -1226,7 +1301,7 @@ test "上下文关键字与代数效应关键字按关键字产出" {
         .{ .src = "with", .tag = .kw_with },
     };
     for (effect_cases) |case| {
-        try expectSingleToken(case.src, case.tag);
+        try expectSingleTokenWithFeatures(case.src, effect_set, case.tag);
     }
 }
 
@@ -2000,6 +2075,38 @@ test "Rune 字面量与 Byte 字面量" {
         .jstring_literal,
         .kw_return,
     });
+}
+
+test "Rune 字面量按启用表识别" {
+    // 默认表启用 `hw/rune_literal`：`r` 前缀进入字符字面量扫描。
+    for ([_][]const u8{ "r'a'", "r\"a\"" }) |src| {
+        try expectSingleToken(src, .rune_literal);
+    }
+
+    // 空启用表关闭 `hw/rune_literal`：`r` 是标识符，引号内容按字符串字面量扫描。
+    const none_set = try expectFeatureSet("");
+    for ([_][]const u8{ "r'a'", "r\"a\"" }) |src| {
+        const tokens = try collectTokensWithFeatures(std.testing.allocator, src, none_set);
+        defer std.testing.allocator.free(tokens);
+        try verify_token_kind(tokens, &.{ .identifier, .string_literal });
+        try std.testing.expectEqual(common.Span{ .start = 0, .end = 1 }, tokens[0].span);
+        try std.testing.expectEqual(common.Span{ .start = 1, .end = 4 }, tokens[1].span);
+    }
+
+    // Byte 字面量不受 `hw/rune_literal` 控制。
+    try expectSingleTokenWithFeatures("b'a'", none_set, .rune_byte_literal);
+}
+
+test "Meta feature 与 effect 表对 Rune 与 effect 关键字的影响" {
+    // `hw/release:1.2` 是 Meta feature，启用后 `hw/rune_literal` 随之可用。
+    try expectSingleTokenWithFeatures("r'a'", try expectFeatureSet("hw/release:1.2"), .rune_literal);
+
+    // 外部表完全替代默认表：只写 `hw/effect:1.0` 时 Rune 关闭，effect 四个词按关键字产出。
+    const effect_set = try expectFeatureSet("hw/effect:1.0");
+    const tokens = try collectTokensWithFeatures(std.testing.allocator, "r'a'", effect_set);
+    defer std.testing.allocator.free(tokens);
+    try verify_token_kind(tokens, &.{ .identifier, .string_literal });
+    try expectSingleTokenWithFeatures("perform", effect_set, .kw_perform);
 }
 
 test "J 字符串是单个词法单元且不与标识符混合" {

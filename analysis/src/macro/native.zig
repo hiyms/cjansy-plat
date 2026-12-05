@@ -44,6 +44,8 @@ pub const Config = struct {
     shutdown_timeout_ms: u32 = 2_000,
     /// 单帧字节上限。
     max_message_bytes: u32 = 64 * 1024 * 1024,
+    /// 启用的 feature 总表；`null` 表示 worker 使用内置默认总表。
+    features: ?common.features.FeatureSet = null,
 };
 
 /// 仅用于互斥量阻塞的静态单线程 `Io` 实例：不创建线程、不安装信号处理函数，
@@ -81,6 +83,7 @@ pub const Native = struct {
             .session_timeout_ms = config.session_timeout_ms,
             .shutdown_timeout_ms = config.shutdown_timeout_ms,
             .max_message_bytes = config.max_message_bytes,
+            .features = config.features,
         }) catch |err| return mapError(err);
         // 实例分配失败时回收已启动的引擎，否则驱动线程与 worker 子进程无人回收。
         errdefer engine.deinit();

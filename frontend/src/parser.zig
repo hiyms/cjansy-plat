@@ -128,8 +128,12 @@ pub const Parser = struct {
     restrictions: Restrictions = .{},
     /// 是否处于语句块内部；此时文档注释按普通块注释处理，不产生 `dangling_doc_comment` 诊断。
     in_stmt_block: bool = false,
+    /// 词法分析采用的 lexer 部分表，由 `features` 派生；字符串插值的二次词法分析沿用该表。
+    lexer_features: common.features.PartTable = common.features.default_lexer_table,
+    /// 生效的 feature 总表，内置注解识别与字符串插值共用同一份总表。
+    features: common.features.FeatureSet = common.features.default_set,
 
-    /// 创建语法解析器，此时尚未解析。
+    /// 用默认 feature 总表创建语法解析器，此时尚未解析。
     ///
     /// `source` 与 `tokens` 均借用自调用者，本结构体不复制也不负责释放它们的内存；
     /// 使用结束后调用者须调用 `deinit` 释放内部事件与错误缓冲区。
@@ -138,12 +142,36 @@ pub const Parser = struct {
         source: []const u8,
         tokens: []const common.Token,
     ) Parser {
+        return initWithFeatures(allocator, source, tokens, common.features.default_set);
+    }
+
+    /// 用 feature 总表 `set` 创建语法解析器。
+    ///
+    /// 总表是唯一来源：lexer 部分表在构造时从它派生。`source` 与 `tokens` 借用约定与 `new` 相同。
+    pub fn newWithFeatures(
+        allocator: std.mem.Allocator,
+        source: []const u8,
+        tokens: []const common.Token,
+        set: common.features.FeatureSet,
+    ) Parser {
+        return initWithFeatures(allocator, source, tokens, set);
+    }
+
+    /// 唯一构造点：保存总表并派生 lexer 部分表，然后同步前瞻状态。
+    fn initWithFeatures(
+        allocator: std.mem.Allocator,
+        source: []const u8,
+        tokens: []const common.Token,
+        set: common.features.FeatureSet,
+    ) Parser {
         const clamped_len: u32 = @intCast(@min(source.len, std.math.maxInt(u32)));
         var p: Parser = .{
             .allocator = allocator,
             .source = source,
             .tokens = tokens,
             .source_len = clamped_len,
+            .features = set,
+            .lexer_features = set.part(.lexer),
         };
         p.syncLookahead();
         return p;
@@ -1206,21 +1234,45 @@ const ParseTestResult = struct {
     }
 };
 
-/// 词法分析并运行 `Parser.parse()`，模拟 `GreenBuilder` 消费全部事件，强制校验：
+/// 用默认启用表词法分析并运行 `Parser.parse()`，模拟 `GreenBuilder` 消费全部事件，强制校验：
 /// 1. `start_node`/`wrap_node` 与 `finish_node` 严格成对平衡；
 /// 2. 全部叶子区间单调不重叠且无损还原原源码文本。
 fn parseAndVerify(allocator: std.mem.Allocator, source: []const u8) !ParseTestResult {
+    return parseAndVerifyWithFeatures(allocator, source, common.features.default_set);
+}
+
+/// 用总表 `set` 词法分析并运行 `Parser.parse()`，强制校验与 `parseAndVerify` 相同的条件。
+///
+/// 解析器由 `Parser.newWithFeatures` 构造，因此同时覆盖解析器保存的 lexer 部分表。
+fn parseAndVerifyWithFeatures(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    set: common.features.FeatureSet,
+) !ParseTestResult {
     var tok_list: std.ArrayList(common.Token) = .empty;
     defer tok_list.deinit(allocator);
 
-    var lex = try lexer.Lexer.new(source);
+    var lex = try lexer.Lexer.newWithFeatures(source, set);
     while (true) {
         const tok = try lex.gen();
         try tok_list.append(allocator, tok);
         if (tok.tag == .end) break;
     }
 
-    return parseTokensAndVerify(allocator, source, tok_list.items, true);
+    return parseTokensAndVerifyWithFeatures(allocator, source, tok_list.items, set, true);
+}
+
+/// 使用外部提供的词法切片与总表 `set` 运行 `Parser.parse()`，并验证与 `parseTokensAndVerify` 相同的条件。
+fn parseTokensAndVerifyWithFeatures(
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    tokens: []const common.Token,
+    set: common.features.FeatureSet,
+    check_lossless: bool,
+) !ParseTestResult {
+    var parser = Parser.newWithFeatures(allocator, source, tokens, set);
+    defer parser.deinit();
+    return verifyParserEvents(allocator, &parser, source, check_lossless);
 }
 
 /// 使用外部提供的词法切片运行 `Parser.parse()` 并验证事件流平衡、叶子区间单调性与无损还原。
@@ -1232,6 +1284,16 @@ fn parseTokensAndVerify(
 ) !ParseTestResult {
     var parser = Parser.new(allocator, source, tokens);
     defer parser.deinit();
+    return verifyParserEvents(allocator, &parser, source, check_lossless);
+}
+
+/// 在已完成构造的 `parser` 上运行 `parse()` 并校验事件流，返回测试树与错误列表。
+fn verifyParserEvents(
+    allocator: std.mem.Allocator,
+    parser: *Parser,
+    source: []const u8,
+    check_lossless: bool,
+) !ParseTestResult {
     try parser.parse();
 
     var frames: std.ArrayList(TestNode) = .empty;
@@ -1547,6 +1609,8 @@ test "非结合比较、非结合赋值、非结合区间与非法后缀自增�
 
 test "控制流、模式匹配、异常与代数效应、并发与条件表达式边界" {
     const gpa = std.testing.allocator;
+    // 源码含 `perform`、`handle`、`resume`、`throwing`，需启用 `hw/effect:1.0` 才是关键字。
+    const effect_set = try expectFeatureSet("hw/effect:1.0");
     const src =
         \\func flow(opt: ?Int64, optBool: ?Bool, public: Int64) {
         \\    if (optBool ?? false) {
@@ -1605,7 +1669,7 @@ test "控制流、模式匹配、异常与代数效应、并发与条件表达�
         \\}
         \\
     ;
-    var res = try parseAndVerify(gpa, src);
+    var res = try parseAndVerifyWithFeatures(gpa, src, effect_set);
     defer res.deinit(gpa);
 
     try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
@@ -1632,6 +1696,86 @@ test "控制流、模式匹配、异常与代数效应、并发与条件表达�
     try std.testing.expect(res.root.hasKind(.spawn_expr));
     try std.testing.expect(res.root.hasKind(.synchronized_expr));
     try std.testing.expect(res.root.hasKind(.unsafe_expr));
+}
+
+/// 解析 feature 列表文本，返回启用总表；列表非法或校验失败时终止测试。
+fn expectFeatureSet(text: []const u8) !common.features.FeatureSet {
+    return common.features.resolveListOrError(text) catch error.UnexpectedFeatureOutcome;
+}
+
+/// 返回让内置注解 `name` 生效的 feature 总表；无条件注解返回默认总表。
+fn featureSetForAnnotation(name: []const u8) !common.features.FeatureSet {
+    var set = common.features.default_set;
+    if (common.annotation.requiredFeature(name)) |required| set.insert(required);
+    return set;
+}
+
+test "默认启用表下代数效应关键字按标识符解析，不产生效应节点" {
+    const gpa = std.testing.allocator;
+
+    var perform_res = try parseAndVerify(gpa, "func f(): Unit { perform Ask(1) }");
+    defer perform_res.deinit(gpa);
+    try std.testing.expect(!perform_res.root.hasKind(.perform_expr));
+
+    var handle_res = try parseAndVerify(gpa,
+        \\func f() {
+        \\    try {
+        \\        let x = 1
+        \\    } catch (e: Exception) {
+        \\    } handle (cmd: Ask) {
+        \\        resume cmd with 42
+        \\    }
+        \\}
+    );
+    defer handle_res.deinit(gpa);
+    try std.testing.expect(!handle_res.root.hasKind(.handle_clause));
+    try std.testing.expect(!handle_res.root.hasKind(.resume_expr));
+}
+
+test "启用 hw/effect:1.0 后同一源码产生代数效应节点" {
+    const gpa = std.testing.allocator;
+    const effect_set = try expectFeatureSet("hw/effect:1.0");
+
+    var perform_res = try parseAndVerifyWithFeatures(gpa, "func f(): Unit { perform Ask(1) }", effect_set);
+    defer perform_res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), perform_res.errors.items.len);
+    try std.testing.expect(perform_res.root.hasKind(.perform_expr));
+
+    var handle_res = try parseAndVerifyWithFeatures(gpa,
+        \\func f() {
+        \\    try {
+        \\        let x = 1
+        \\    } catch (e: Exception) {
+        \\    } handle (cmd: Ask) {
+        \\        resume cmd with 42
+        \\    }
+        \\}
+    , effect_set);
+    defer handle_res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), handle_res.errors.items.len);
+    try std.testing.expect(handle_res.root.hasKind(.handle_clause));
+    try std.testing.expect(handle_res.root.hasKind(.resume_expr));
+}
+
+test "字符串插值的二次词法分析沿用解析器的 lexer 部分表" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\func f() {
+        \\    let s = "${perform Cmd()}"
+        \\}
+    ;
+
+    var default_res = try parseAndVerify(gpa, src);
+    defer default_res.deinit(gpa);
+    try std.testing.expect(default_res.root.hasKind(.str_interpolation_expr));
+    try std.testing.expect(!default_res.root.hasKind(.perform_expr));
+
+    const effect_set = try expectFeatureSet("hw/effect:1.0");
+    var effect_res = try parseAndVerifyWithFeatures(gpa, src, effect_set);
+    defer effect_res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), effect_res.errors.items.len);
+    try std.testing.expect(effect_res.root.hasKind(.str_interpolation_expr));
+    try std.testing.expect(effect_res.root.hasKind(.perform_expr));
 }
 
 test "quote 表达式：转义、插值边界、token_part 干净切分与错误校验" {
@@ -1750,11 +1894,12 @@ test "宏调用、自定义注解、内置注解、参数宏、枚举构造器�
 test "内置注解表与内部类型写法全部进入 CST" {
     const gpa = std.testing.allocator;
 
-    // 每个内置注解名都按 annotation 节点归属声明，不会退化为宏展开
+    // 每个内置注解名在启用其所需 feature 后都按 annotation 节点归属声明，不会退化为宏展开
     for (common.annotation.names) |name| {
         const src = try std.fmt.allocPrint(gpa, "@{s}[arg]\nfunc f(): Unit {{}}\n", .{name});
         defer gpa.free(src);
-        var res = try parseAndVerify(gpa, src);
+        const set = try featureSetForAnnotation(name);
+        var res = try parseAndVerifyWithFeatures(gpa, src, set);
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
         try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.macro_expand_decl));
@@ -1818,6 +1963,102 @@ test "内置注解表与内部类型写法全部进入 CST" {
     try std.testing.expect(res.root.hasKind(.this_type));
     try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.macro_expand_decl));
     try std.testing.expectEqual(@as(usize, 3), res.root.countKind(.foreign_decl));
+}
+
+test "点分路径注解按宏调用解析，只有单段内置名归属声明" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@pkg.When[false]
+        \\class A {}
+        \\
+        \\@When[debug]
+        \\class B {}
+        \\
+        \\@`When`[false]
+        \\class C {}
+        \\
+    ;
+    var res = try parseAndVerify(gpa, src);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+    // 点分路径与反引号标识符都是宏调用，只有单段 `@When` 归属声明。
+    try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.macro_expand_decl));
+    try std.testing.expectEqual(@as(usize, 1), res.root.countKind(.annotation));
+}
+
+test "默认总表下 Java 与 ObjC 注解不按内置注解解析" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@Java[Pack: "p", Name: "A"]
+        \\class A {}
+        \\
+        \\@ObjC
+        \\class B {}
+        \\
+    ;
+    var res = try parseAndVerify(gpa, src);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.macro_expand_decl));
+    try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.annotation));
+}
+
+test "启用 cjmp/java:1.0 后 Java 组按内置注解解析且 ObjC 组仍不生效" {
+    const gpa = std.testing.allocator;
+    const java_set = try expectFeatureSet("cjmp/java:1.0");
+    const src =
+        \\@Java[Pack: "p", Name: "A"]
+        \\class A {}
+        \\
+        \\@JavaMirror[Java: A]
+        \\class M {}
+        \\
+        \\@ObjC
+        \\class B {}
+        \\
+    ;
+    var res = try parseAndVerifyWithFeatures(gpa, src, java_set);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+    // 仅 @ObjC 退化为声明位置宏调用，Java 组两个注解均归属声明。
+    try std.testing.expectEqual(@as(usize, 1), res.root.countKind(.macro_expand_decl));
+    try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.annotation));
+}
+
+test "启用 cjmp/objc:1.0 后 ObjC 组按内置注解解析且 Java 组仍不生效" {
+    const gpa = std.testing.allocator;
+    const objc_set = try expectFeatureSet("cjmp/objc:1.0");
+    const src =
+        \\@ObjC
+        \\class A {}
+        \\
+        \\@ObjCOptional
+        \\class B {}
+        \\
+        \\@Java[Pack: "p", Name: "C"]
+        \\class C {}
+        \\
+    ;
+    var res = try parseAndVerifyWithFeatures(gpa, src, objc_set);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 1), res.root.countKind(.macro_expand_decl));
+    try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.annotation));
+}
+
+test "opencj/global_embed_api 不改变注解识别结果" {
+    const gpa = std.testing.allocator;
+    const embed_set = try expectFeatureSet("opencj/global_embed_api");
+    const src =
+        \\@Java[Pack: "p", Name: "A"]
+        \\class A {}
+        \\
+    ;
+    var res = try parseAndVerifyWithFeatures(gpa, src, embed_set);
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 1), res.root.countKind(.macro_expand_decl));
+    try std.testing.expectEqual(@as(usize, 0), res.root.countKind(.annotation));
 }
 
 test "声明消歧：上下文关键字主构造器、const 消歧、块内上下文关键字与非法前置修饰符防自递归" {

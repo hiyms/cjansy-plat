@@ -410,6 +410,14 @@ pub const Engine = struct {
         try appendArg(&list, self.gpa, self.config.toolchain_version);
         try appendArg(&list, self.gpa, "--max-message-bytes");
         try appendNumber(&list, self.gpa, self.config.max_message_bytes);
+        if (self.config.features) |set| {
+            try appendArg(&list, self.gpa, "--features");
+            const text = try writeFeatureList(self.gpa, set);
+            list.append(self.gpa, text) catch {
+                self.gpa.free(text);
+                return error.OutOfMemory;
+            };
+        }
         self.worker_args = list;
     }
 
@@ -1047,6 +1055,23 @@ fn appendJoined(
     };
 }
 
+/// 把总表写成逗号分隔的规范文本，按 `common.features.Feature` 的枚举顺序输出。
+///
+/// 空总表得到空串，与未指定 `--features` 区分。返回值由 `gpa` 分配，空串不占内存，
+/// 两者都由 `Engine.freeWorkerArgs` 统一释放。
+fn writeFeatureList(gpa: std.mem.Allocator, set: common.features.FeatureSet) Error![]u8 {
+    var buffer: std.Io.Writer.Allocating = .init(gpa);
+    errdefer buffer.deinit();
+    var first = true;
+    for (std.enums.values(common.features.Feature)) |feature| {
+        if (!set.contains(feature)) continue;
+        if (!first) buffer.writer.writeByte(',') catch return error.OutOfMemory;
+        first = false;
+        common.features.writeFeature(feature, &buffer.writer) catch return error.OutOfMemory;
+    }
+    return buffer.toOwnedSlice() catch return error.OutOfMemory;
+}
+
 /// 释放 worker 参数表。
 fn freeWorkerArgs(engine: *Engine) void {
     for (engine.worker_args.items) |arg| engine.gpa.free(arg);
@@ -1068,6 +1093,76 @@ test "worker 数按模式与上限计算" {
     try std.testing.expectEqual(@as(usize, 3), workerCount(parallel));
     parallel.max_workers = 0;
     try std.testing.expect(workerCount(parallel) >= 1);
+}
+
+test "features 非空时生成逗号分隔的 --features 参数" {
+    const gpa = std.testing.allocator;
+    const effect_set: common.features.FeatureSet = switch (common.features.resolveList("hw/effect:1.0")) {
+        .ok => |set| set,
+        .invalid_ref, .failure => return error.UnexpectedFeatureOutcome,
+    };
+    var engine: Engine = .{
+        .gpa = gpa,
+        .config = .{
+            .runtime_lib = "/x",
+            .worker_exe = "/y",
+            .macro_libs = &.{},
+            .expand_mode = .serial,
+            .toolchain_version = "t",
+            .features = effect_set,
+        },
+        .env = .{ .gpa = gpa },
+    };
+    defer freeWorkerArgs(&engine);
+    try engine.buildWorkerArgs();
+    try std.testing.expectEqualStrings("hw/effect:1.0", workerArgValue(&engine, "--features").?);
+}
+
+test "空总表下发空的 --features 参数值" {
+    const gpa = std.testing.allocator;
+    var engine: Engine = .{
+        .gpa = gpa,
+        .config = .{
+            .runtime_lib = "/x",
+            .worker_exe = "/y",
+            .macro_libs = &.{},
+            .expand_mode = .serial,
+            .toolchain_version = "t",
+            .features = .{},
+        },
+        .env = .{ .gpa = gpa },
+    };
+    defer freeWorkerArgs(&engine);
+    try engine.buildWorkerArgs();
+    try std.testing.expectEqualStrings("", workerArgValue(&engine, "--features").?);
+}
+
+test "features 为 null 时不下发 --features 参数" {
+    const gpa = std.testing.allocator;
+    var engine: Engine = .{
+        .gpa = gpa,
+        .config = .{
+            .runtime_lib = "/x",
+            .worker_exe = "/y",
+            .macro_libs = &.{},
+            .expand_mode = .serial,
+            .toolchain_version = "t",
+        },
+        .env = .{ .gpa = gpa },
+    };
+    defer freeWorkerArgs(&engine);
+    try engine.buildWorkerArgs();
+    try std.testing.expect(workerArgValue(&engine, "--features") == null);
+}
+
+/// 取 worker 参数表里 `name` 之后的值；`name` 不在表里或它位于末尾时返回 `null`。
+fn workerArgValue(engine: *const Engine, name: []const u8) ?[]const u8 {
+    for (engine.worker_args.items, 0..) |arg, index| {
+        if (!std.mem.eql(u8, arg, name)) continue;
+        if (index + 1 >= engine.worker_args.items.len) return null;
+        return engine.worker_args.items[index + 1];
+    }
+    return null;
 }
 
 test "失败结果的根调用标记为失败" {

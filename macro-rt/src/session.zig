@@ -48,6 +48,8 @@ pub const Error = error{
 pub const Options = struct {
     /// 单次宏体调用等待超时（毫秒）；`<= 0` 表示无限等待。
     call_timeout_ms: i64 = 10_000,
+    /// 片段解析采用的 feature 总表，与 worker 启动参数设定的总表一致。
+    features: common.features.FeatureSet = common.features.default_set,
 };
 
 /// 已加载的宏包。
@@ -271,7 +273,7 @@ pub const Session = struct {
             };
             const escaped_at = try escapedOffsets(self.arena, escaped, layout.spans);
             var err_text: []const u8 = "";
-            const parsed = fragment.parse(self.arena, self.arena, kind, layout.text, current, self.file_id, &err_text) catch |err| switch (err) {
+            const parsed = fragment.parse(self.arena, self.arena, kind, layout.text, current, self.options.features, self.file_id, &err_text) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 // 输入不构成合法片段时无法定位子调用，原样交给宏体。
                 else => return .{ .tokens = current, .parse = null },
@@ -1053,7 +1055,7 @@ test "子调用位置取片段 token 的行列，宏包取绑定表" {
     };
     const layout = try fragment.layoutText(arena, &tokens);
     var err_text: []const u8 = "";
-    const parsed = try fragment.parse(arena, arena, .expr, layout.text, &tokens, 7, &err_text);
+    const parsed = try fragment.parse(arena, arena, .expr, layout.text, &tokens, common.features.default_set, 7, &err_text);
 
     const bindings = [_]wire.MacroBinding{
         .{ .name = "Inner", .package = "demo::macros", .lib_path = "/lib/libdemo.so" },
@@ -1173,7 +1175,7 @@ test "从片段中收集嵌套宏调用的名称、属性与输入" {
     };
     const layout = try fragment.layoutText(arena, &tokens);
     var err_text: []const u8 = "";
-    const parsed = try fragment.parse(arena, arena, .expr, layout.text, &tokens, 1, &err_text);
+    const parsed = try fragment.parse(arena, arena, .expr, layout.text, &tokens, common.features.default_set, 1, &err_text);
 
     const root: wire.CallSite = .{
         .name = "Outer",
@@ -1206,6 +1208,7 @@ test "从片段中收集嵌套宏调用的名称、属性与输入" {
         .expr,
         inner_layout.text,
         calls[0].site.input_tokens,
+        common.features.default_set,
         1,
         &err_text,
     );
@@ -1333,7 +1336,7 @@ test "起点位于转义偏移的宏调用不被收集" {
     try std.testing.expectEqualSlices(u32, &[_]u32{0}, escaped_at);
 
     var err_text: []const u8 = "";
-    const parsed = try fragment.parse(arena, arena, .expr, layout.text, preprocessed.tokens, 1, &err_text);
+    const parsed = try fragment.parse(arena, arena, .expr, layout.text, preprocessed.tokens, common.features.default_set, 1, &err_text);
     const root: wire.CallSite = .{
         .name = "Outer",
         .package = "demo.macros",

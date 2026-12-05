@@ -120,6 +120,10 @@ pub const DatabaseConfig = struct {
     target: TargetConfig = .{},
     /// `@When` 条件编译求值配置：默认取值与逐文件覆盖。
     when: when_config_mod.Config = .{},
+    /// 启用的 feature 总表；为 `null` 时使用 `common.features.default_set`。
+    ///
+    /// 非 `null` 时这份总表完全替代默认总表（默认的 `hw/rune_literal` 也不再生效）。
+    features: ?common.features.FeatureSet = null,
     default_pkg_name: []const u8 = "default",
     /// 外部预编译标准库索引加载器；在 `Database.init` 阶段一次性挂载 `std.core` 并固定 `KnownDefs`。
     preload_provider: ?PackageIndexProvider = null,
@@ -139,6 +143,15 @@ pub const Database = struct {
     strings: StringInterner,
     pkg_interner: PackageInterner,
     types: TypeInterner,
+
+    /// 词法分析使用的 lexer 部分表，由 `config.features` 派生；在实例生命周期内固定。
+    lexer_features: common.features.PartTable,
+    /// 语法分析使用的 parser 部分表，由 `config.features` 派生；在实例生命周期内固定。
+    parser_features: common.features.PartTable,
+    /// 语义分析使用的 sema 部分表，由 `config.features` 派生；在实例生命周期内固定。
+    sema_features: common.features.PartTable,
+    /// 完整的 feature 总表，供 parser 内置注解识别与 lowering 注解分类使用。
+    feature_set: common.features.FeatureSet,
 
     file_states: std.AutoHashMapUnmanaged(common.FileId, *FileQueryState) = .empty,
     /// 合成源到其展开记录的索引；记录本身分配在调用点文件的 `expansion_arena`。
@@ -171,6 +184,7 @@ pub const Database = struct {
 
     /// 初始化分析数据库与三级内存基础设施；挂载预编译或内置最小 `std.core` 并绑定 `types.known`。
     pub fn init(gpa: std.mem.Allocator, config: DatabaseConfig) PlatformError!Database {
+        const feature_set = config.features orelse common.features.default_set;
         var db: Database = .{
             .gpa = gpa,
             .config = config,
@@ -178,6 +192,10 @@ pub const Database = struct {
             .strings = StringInterner.init(gpa),
             .pkg_interner = PackageInterner.init(gpa),
             .types = try TypeInterner.init(gpa, config.target),
+            .lexer_features = feature_set.part(.lexer),
+            .parser_features = feature_set.part(.parser),
+            .sema_features = feature_set.part(.sema),
+            .feature_set = feature_set,
         };
         errdefer db.deinit();
 
@@ -836,14 +854,15 @@ pub const Database = struct {
         var tokens: std.ArrayListUnmanaged(common.Token) = .empty;
         defer tokens.deinit(self.gpa);
 
-        var lex = try frontend.lexer.Lexer.new(text);
+        var lex = try frontend.lexer.Lexer.newWithTable(text, self.lexer_features);
         while (true) {
             const tok = try lex.gen();
             try tokens.append(self.gpa, tok);
             if (tok.tag == .end) break;
         }
 
-        var parser = frontend.parser.Parser.new(self.gpa, text, tokens.items);
+        // 解析器与 lowering 共用同一份 feature 总表：内置注解识别、字符串插值二次词化与 HIR 注解分类一致。
+        var parser = frontend.parser.Parser.newWithFeatures(self.gpa, text, tokens.items, self.feature_set);
         defer parser.deinit();
         try parser.parse();
 
@@ -874,7 +893,7 @@ pub const Database = struct {
 
         const a = fs.ast_hir_arena.allocator();
         fs.green_to_hir = .empty;
-        fs.lowered = try frontend.lowerFile(self.gpa, a, st, &fs.green_to_hir);
+        fs.lowered = try frontend.lowerFileWithFeatures(self.gpa, a, st, &fs.green_to_hir, self.feature_set);
         return &fs.lowered.?;
     }
 
@@ -2844,3 +2863,110 @@ test "gcTypes 重建基础类型后写路径重建展开" {
     const ps = try db.packageState(try db.packageOfFile(caller));
     try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("DeriveGen")).len);
 }
+
+/// 用内置注册表解析外部启用表文本，返回总表；列表非法或校验失败时终止测试。
+fn expectFeatureSet(text: []const u8) !common.features.FeatureSet {
+    return common.features.resolveListOrError(text) catch error.UnexpectedFeatureOutcome;
+}
+
+test "启用 hw/effect:1.0 时含代数效应语法的源码解析无诊断，默认表下有诊断" {
+    const gpa = std.testing.allocator;
+    const src = "func f(): Unit { perform Ask(1) }\n";
+
+    var effect_db = try Database.init(gpa, .{ .features = try expectFeatureSet("hw/effect:1.0") });
+    defer effect_db.deinit();
+    const effect_fid = try effect_db.addWorkspaceFile("/app/effect.cj", src, .{});
+    _ = try effect_db.parse(effect_fid);
+    try std.testing.expectEqual(@as(usize, 0), effect_db.file_states.get(effect_fid).?.parse_diagnostics.len);
+
+    var default_db = try Database.init(gpa, .{});
+    defer default_db.deinit();
+    const default_fid = try default_db.addWorkspaceFile("/app/effect.cj", src, .{});
+    _ = try default_db.parse(default_fid);
+    try std.testing.expect(default_db.file_states.get(default_fid).?.parse_diagnostics.len > 0);
+}
+
+test "启用 hw/effect:1.0 时字符串插值的二次词法分析沿用同一张表" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\func f() {
+        \\    let s = "${perform Cmd()}"
+        \\}
+        \\
+    ;
+
+    var effect_db = try Database.init(gpa, .{ .features = try expectFeatureSet("hw/effect:1.0") });
+    defer effect_db.deinit();
+    const effect_fid = try effect_db.addWorkspaceFile("/app/interp.cj", src, .{});
+    _ = try effect_db.parse(effect_fid);
+    try std.testing.expectEqual(@as(usize, 0), effect_db.file_states.get(effect_fid).?.parse_diagnostics.len);
+
+    var default_db = try Database.init(gpa, .{});
+    defer default_db.deinit();
+    const default_fid = try default_db.addWorkspaceFile("/app/interp.cj", src, .{});
+    _ = try default_db.parse(default_fid);
+    try std.testing.expect(default_db.file_states.get(default_fid).?.parse_diagnostics.len > 0);
+}
+
+test "Database 部分表由总表派生并按部分过滤 Meta 与单部分 feature" {
+    const gpa = std.testing.allocator;
+
+    var default_db = try Database.init(gpa, .{});
+    defer default_db.deinit();
+    try std.testing.expectEqual(common.features.Part.lexer, default_db.lexer_features.part);
+    try std.testing.expectEqual(common.features.Part.parser, default_db.parser_features.part);
+    try std.testing.expectEqual(common.features.Part.sema, default_db.sema_features.part);
+    try std.testing.expect(default_db.lexer_features.contains(.rune_literal));
+    try std.testing.expect(!default_db.lexer_features.contains(.effect_1_0));
+    // 新增 feature 默认全部禁用。
+    try std.testing.expect(!default_db.sema_features.contains(.opencj_global_embed_api));
+    try std.testing.expect(!default_db.sema_features.contains(.cjmp_java_1_0));
+    try std.testing.expect(!default_db.sema_features.contains(.cjmp_objc_1_0));
+
+    var effect_db = try Database.init(gpa, .{ .features = try expectFeatureSet("hw/effect:1.0") });
+    defer effect_db.deinit();
+    try std.testing.expectEqual(common.features.Part.lexer, effect_db.lexer_features.part);
+    try std.testing.expectEqual(common.features.Part.parser, effect_db.parser_features.part);
+    // 外部总表完全替代默认表：effect 启用时 rune 不再生效，Meta 与单部分 feature 按部分过滤。
+    try std.testing.expect(effect_db.lexer_features.contains(.effect_1_0));
+    try std.testing.expect(!effect_db.lexer_features.contains(.rune_literal));
+    try std.testing.expect(effect_db.parser_features.contains(.effect_1_0));
+    try std.testing.expect(!effect_db.parser_features.contains(.rune_literal));
+    try std.testing.expect(!effect_db.parser_features.contains(.release_1_2));
+    // hw/effect:1.0 不声明影响 sema。
+    try std.testing.expect(!effect_db.sema_features.contains(.effect_1_0));
+
+    var cjmp_db = try Database.init(gpa, .{ .features = try expectFeatureSet("cjmp/java:1.0") });
+    defer cjmp_db.deinit();
+    // cjmp/java:1.0 声明影响 parser 与 sema，不进入 lexer 部分表。
+    try std.testing.expect(!cjmp_db.lexer_features.contains(.cjmp_java_1_0));
+    try std.testing.expect(cjmp_db.parser_features.contains(.cjmp_java_1_0));
+    try std.testing.expect(cjmp_db.sema_features.contains(.cjmp_java_1_0));
+    try std.testing.expect(!cjmp_db.sema_features.contains(.cjmp_objc_1_0));
+    try std.testing.expect(cjmp_db.feature_set.contains(.cjmp_java_1_0));
+}
+
+test "cjmp/java:1.0 同时影响内置注解识别与 Annotation.builtin 填充" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\@Java[Pack: "p"]
+        \\class A {}
+        \\
+    ;
+
+    var java_db = try Database.init(gpa, .{ .features = try expectFeatureSet("cjmp/java:1.0") });
+    defer java_db.deinit();
+    const java_fid = try java_db.addWorkspaceFile("/app/java.cj", src, .{});
+    const java_lowered = try java_db.lower(java_fid);
+    try std.testing.expectEqual(@as(usize, 0), java_lowered.diagnostics.len);
+    const java_anno = java_lowered.hir_file.items[0].class.annotations[0];
+    try std.testing.expectEqual(common.annotation.BuiltinAnnotation.java, java_anno.builtin.?);
+
+    var default_db = try Database.init(gpa, .{});
+    defer default_db.deinit();
+    const default_fid = try default_db.addWorkspaceFile("/app/java.cj", src, .{});
+    const default_lowered = try default_db.lower(default_fid);
+    // 默认总表下 @Java 不是内置注解，退化为声明位置宏调用，不产生注解节点。
+    try std.testing.expectEqual(std.meta.Tag(common.HirItem).macro_expand, std.meta.activeTag(default_lowered.hir_file.items[0]));
+}
+

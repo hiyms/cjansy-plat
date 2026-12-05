@@ -4,7 +4,7 @@
 
 //! 把一段仓颉源码片段编码成 `ASTFormat.Node` 缓冲区，供 `flatc` 解码验证。
 //!
-//! 用法：`ast-dump --kind <expr|decl|type|pattern|file|annotation> --source <file> -o <out> [--file-id N]`
+//! 用法：`ast-dump --kind <expr|decl|type|pattern|file|annotation> --source <file> -o <out> [--file-id N] [--features LIST]`
 
 const std = @import("std");
 const common = @import("common");
@@ -20,6 +20,7 @@ pub fn main(init: std.process.Init) !void {
     var source_path: ?[]const u8 = null;
     var out_path: ?[]const u8 = null;
     var file_id: u32 = 1;
+    var feature_list: ?[]const u8 = null;
 
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -40,6 +41,10 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             file_id = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--features")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            feature_list = args[i];
         } else {
             return error.UnknownArgument;
         }
@@ -66,20 +71,34 @@ pub fn main(init: std.process.Init) !void {
     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(common.source.max_file_bytes));
     defer gpa.free(text);
 
+    const feature_set = if (feature_list) |list| blk: {
+        const outcome = common.features.resolveList(list);
+        switch (outcome) {
+            .ok => |set| break :blk set,
+            .invalid_ref, .failure => {
+                var message_buf: [1024]u8 = undefined;
+                var message_writer = std.Io.Writer.fixed(&message_buf);
+                try common.features.writeOutcomeMessage(outcome, &message_writer);
+                std.debug.print("ast-dump: {s}\n", .{message_writer.buffered()});
+                return error.InvalidFeatures;
+            },
+        }
+    } else common.features.default_set;
+
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var tokens: std.ArrayListUnmanaged(common.Token) = .empty;
     defer tokens.deinit(gpa);
-    var lex = try frontend.lexer.Lexer.new(text);
+    var lex = try frontend.lexer.Lexer.newWithFeatures(text, feature_set);
     while (true) {
         const tok = try lex.gen();
         try tokens.append(gpa, tok);
         if (tok.tag == .end) break;
     }
 
-    var parser = frontend.parser.Parser.new(gpa, text, tokens.items);
+    var parser = frontend.parser.Parser.newWithFeatures(gpa, text, tokens.items, feature_set);
     defer parser.deinit();
     switch (kind) {
         .expr => try frontend.parser.expr.parseExpr(&parser),

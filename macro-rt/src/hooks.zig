@@ -15,6 +15,8 @@
 //! - token 缓冲区有两种布局：纯 token 流 `[u32 count][token]*`（`Tokens.toBytes`）与带长度头
 //!   `[u32 byteSize][u32 count][token]*`（`GetTokensBytesWithHead`）。`CJ_AST_Lex` 输出后者，
 //!   其余入口输入前者。
+//! - 词法分析用的 lexer 部分表由 worker 启动参数设定：worker 解析 `--features` 后调用
+//!   [`setLexerFeatures`]，本进程内全部解析入口沿用该表。
 //!
 //! 签名与钩子表布局不在这里定义：`ffi-abi` 模块就是 `macro-shim/src/ffi_abi.zig`，转发层与
 //! worker 共用同一份登记，这里只重导出 [`ParseRes`]、[`Hooks`] 与 [`shim_abi_version`]。
@@ -34,6 +36,21 @@ pub const ParseRes = ffi_abi.ParseRes;
 
 /// `macro-shim` 的钩子表布局版本，取自与转发层共用的 ABI 定义。
 pub const shim_abi_version: u32 = ffi_abi.shim_abi_version;
+
+/// 本进程内生效的 feature 总表与由它派生的 lexer 部分表，由 worker 启动参数设定。
+///
+/// 钩子入口没有携带启用表的参数，因此启用表放在进程级：worker 启动时解析一次后不再改变。
+var active_features: common.features.FeatureSet = common.features.default_set;
+/// 由 `active_features` 派生的 lexer 部分表，随 setter 一次性算出，避免每次钩子调用重复过滤。
+var active_lexer_features: common.features.PartTable = common.features.default_lexer_table;
+
+/// 设置本进程生效的 feature 总表，并派生 lexer 部分表供词法分析使用。
+///
+/// 本函数只在 worker 启动时调用一次。
+pub fn setFeatures(set: common.features.FeatureSet) void {
+    active_features = set;
+    active_lexer_features = set.part(.lexer);
+}
 
 /// `ITEM_TYPE_*`：子宏通过 `setItem` 发送的消息类型码，与 `ffi.cj` 一致。
 pub const ItemKind = enum(u8) {
@@ -291,7 +308,7 @@ fn parseFragment(
     const layout = fragment.layoutText(alloc, tokens) catch return null;
 
     var err_text: []const u8 = "";
-    const result = fragment.parse(alloc, alloc, kind, layout.text, tokens, file_id, &err_text) catch |err| switch (err) {
+    const result = fragment.parse(alloc, alloc, kind, layout.text, tokens, active_features, file_id, &err_text) catch |err| switch (err) {
         error.OutOfMemory => return null,
         error.ParseFailed => return failureRes(err_text),
         else => return failureRes(@errorName(err)),
@@ -336,7 +353,7 @@ pub export fn CJ_AST_Lex(fptr: ?*anyopaque, code: ?[*]const u8, code_len: i64) c
         break :blk ptr[0..@intCast(code_len)];
     } else "";
 
-    var lexer = frontend.lexer.Lexer.new(source) catch
+    var lexer = frontend.lexer.Lexer.newWithTable(source, active_lexer_features) catch
         return failureRes("Failed to lex the input: source is too large.");
     var raw: std.ArrayListUnmanaged(common.Token) = .empty;
     while (true) {

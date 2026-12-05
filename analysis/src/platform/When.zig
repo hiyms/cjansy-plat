@@ -260,7 +260,7 @@ pub fn validateFileConfig(ctx: Context) PlatformError!void {
 /// 校验一组自定义条件键：名称合法且不与内置键同名、同组内不重复、实际取值落在可能取值内。
 fn validateCustomKeys(ctx: Context, custom: []const CustomKey) PlatformError!void {
     for (custom, 0..) |entry, i| {
-        if (!when_config.isPlainIdentifier(entry.name)) {
+        if (!when_config.isPlainIdentifierWithTable(entry.name, ctx.db.lexer_features)) {
             try emit(ctx, TextRange.zero, .err, "自定义条件键 '{s}' 不是合法标识符", .{entry.name});
         } else if (when_config.isBuiltinKey(entry.name)) {
             try emit(ctx, TextRange.zero, .err, "自定义条件键 '{s}' 与内置条件键同名", .{entry.name});

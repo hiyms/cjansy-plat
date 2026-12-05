@@ -9,7 +9,7 @@
 //!
 //! 用法：`fixture-worker --channel-fd N <引擎下发的其余参数>`
 //!
-//! 其余 worker 参数（`--runtime-lib`、`--macro-lib`、超时等）接受并忽略，只有
+//! 其余 worker 参数（`--runtime-lib`、`--macro-lib`、`--features`、超时等）接受并忽略，只有
 //! `--toolchain-version` 用来选择行为模式：夹具需要在收到任何会话之前就决定行为（例如在首帧
 //! 之前退出），而引擎不提供额外的 worker 参数配置，只能靠已有的参数区分。会话级行为另由会话
 //! 名决定（见 `crash_first_marker`、`crash_always_marker`、`slow_marker`）。
@@ -100,6 +100,7 @@ fn parseArgs(argv: []const []const u8) !Args {
             std.mem.eql(u8, arg, "--macro-lib") or
             std.mem.eql(u8, arg, "--call-timeout-ms") or
             std.mem.eql(u8, arg, "--session-timeout-ms") or
+            std.mem.eql(u8, arg, "--features") or
             std.mem.eql(u8, arg, "--max-message-bytes"))
         {
             index += 1;

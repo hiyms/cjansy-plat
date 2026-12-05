@@ -204,14 +204,16 @@ pub fn layoutText(gpa: std.mem.Allocator, tokens: []const wire.WireToken) Error!
 /// 解析一段由 token 值拼接而成的片段。
 ///
 /// `text` 必须是 `layoutText(tokens)` 的输出，否则返回 `error.TextMismatch`；`arena` 持有
-/// 语法树、事件流与位置映射，必须比返回的 `Result` 活得久。语法诊断非空时返回
-/// `error.ParseFailed`，诊断文本写入 `err_text`（由 `arena` 持有）。
+/// 语法树、事件流与位置映射，必须比返回的 `Result` 活得久。`features` 是调用方选定的
+/// feature 总表，片段内字符串插值的二次词法分析与内置注解识别共用这份总表。语法诊断非空时
+/// 返回 `error.ParseFailed`，诊断文本写入 `err_text`（由 `arena` 持有）。
 pub fn parse(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     kind: Kind,
     text: []const u8,
     tokens: []const wire.WireToken,
+    features: common.features.FeatureSet,
     file_id: u32,
     err_text: ?*[]const u8,
 ) Error!Result {
@@ -221,14 +223,14 @@ pub fn parse(
 
     var lex_tokens: std.ArrayListUnmanaged(common.Token) = .empty;
     defer lex_tokens.deinit(gpa);
-    var lexer = frontend.lexer.Lexer.new(text) catch return error.TextTooLarge;
+    var lexer = frontend.lexer.Lexer.newWithFeatures(text, features) catch return error.TextTooLarge;
     while (true) {
         const tok = lexer.gen() catch return error.LexFailed;
         try lex_tokens.append(gpa, tok);
         if (tok.tag == .end) break;
     }
 
-    var parser = frontend.parser.Parser.new(gpa, text, lex_tokens.items);
+    var parser = frontend.parser.Parser.newWithFeatures(gpa, text, lex_tokens.items, features);
     defer parser.deinit();
     switch (kind) {
         .expr => try frontend.parser.expr.parseExpr(&parser),
@@ -450,7 +452,7 @@ test "表达式片段解析产出根节点与位置映射" {
     defer layout.deinit(gpa);
 
     var err_text: []const u8 = "";
-    const result = try parse(gpa, arena, .expr, layout.text, &tokens, 3, &err_text);
+    const result = try parse(gpa, arena, .expr, layout.text, &tokens, common.features.default_set, 3, &err_text);
     try std.testing.expectEqual(ast.RootKind.expr, result.root_kind);
     try std.testing.expectEqual(common.SyntaxKind.binary_expr, result.root.kind);
     try std.testing.expectEqual(@as(u32, 0), result.root_start);
@@ -482,7 +484,7 @@ test "无位置的 token 用片段自身坐标补齐全位置" {
     defer layout.deinit(gpa);
 
     var err_text: []const u8 = "";
-    const result = try parse(gpa, arena, .expr, layout.text, &tokens, 5, &err_text);
+    const result = try parse(gpa, arena, .expr, layout.text, &tokens, common.features.default_set, 5, &err_text);
     try std.testing.expectEqual(@as(i32, 1), result.source_map[0].line);
     try std.testing.expectEqual(@as(i32, 1), result.source_map[0].column);
     try std.testing.expectEqual(@as(i32, 5), result.source_map[2].column);
@@ -505,7 +507,7 @@ test "语法错误返回 ParseFailed 并携带文本" {
     var err_text: []const u8 = "";
     try std.testing.expectError(
         error.ParseFailed,
-        parse(gpa, arena, .expr, layout.text, &tokens, 0, &err_text),
+        parse(gpa, arena, .expr, layout.text, &tokens, common.features.default_set, 0, &err_text),
     );
     try std.testing.expect(err_text.len > 0);
 }
@@ -517,6 +519,119 @@ test "文本与 token 拼接不一致时被拒绝" {
     const tokens = [_]wire.WireToken{.{ .tag = .identifier, .value = "a" }};
     try std.testing.expectError(
         error.TextMismatch,
-        parse(gpa, arena_state.allocator(), .expr, "b", &tokens, 0, null),
+        parse(gpa, arena_state.allocator(), .expr, "b", &tokens, common.features.default_set, 0, null),
     );
+}
+
+/// 取得 `hw/effect:1.0` 的 feature 总表。
+fn effectFeatureSet() !common.features.FeatureSet {
+    return switch (common.features.resolveList("hw/effect:1.0")) {
+        .ok => |set| set,
+        .invalid_ref, .failure => error.UnexpectedFeatureOutcome,
+    };
+}
+
+test "effect lexer 表下 perform 调用解析为 perform_expr" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tokens = [_]wire.WireToken{
+        .{ .tag = .kw_perform, .value = "perform" },
+        .{ .tag = .identifier, .value = "Cmd" },
+        .{ .tag = .l_paren, .value = "(" },
+        .{ .tag = .r_paren, .value = ")" },
+    };
+    var layout = try layoutText(gpa, &tokens);
+    defer layout.deinit(gpa);
+
+    var err_text: []const u8 = "";
+    const result = try parse(
+        gpa,
+        arena,
+        .expr,
+        layout.text,
+        &tokens,
+        try effectFeatureSet(),
+        0,
+        &err_text,
+    );
+    try std.testing.expectEqual(common.SyntaxKind.perform_expr, result.root.kind);
+}
+
+test "默认 lexer 表下 perform 调用不解析为 perform_expr" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 默认表下 `perform` 是标识符，表达式只到该路径为止，不产生 `perform_expr`。
+    const tokens = [_]wire.WireToken{
+        .{ .tag = .identifier, .value = "perform" },
+        .{ .tag = .identifier, .value = "Cmd" },
+        .{ .tag = .l_paren, .value = "(" },
+        .{ .tag = .r_paren, .value = ")" },
+    };
+    var layout = try layoutText(gpa, &tokens);
+    defer layout.deinit(gpa);
+
+    var err_text: []const u8 = "";
+    const result = try parse(
+        gpa,
+        arena,
+        .expr,
+        layout.text,
+        &tokens,
+        common.features.default_set,
+        0,
+        &err_text,
+    );
+    try std.testing.expectEqual(common.SyntaxKind.path_expr, result.root.kind);
+}
+
+test "effect lexer 表下字符串插值中的 perform 调用解析成功" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tokens = [_]wire.WireToken{
+        .{ .tag = .string_literal, .value = "${perform Cmd()}" },
+    };
+    var layout = try layoutText(gpa, &tokens);
+    defer layout.deinit(gpa);
+
+    var err_text: []const u8 = "";
+    const result = try parse(
+        gpa,
+        arena,
+        .expr,
+        layout.text,
+        &tokens,
+        try effectFeatureSet(),
+        0,
+        &err_text,
+    );
+    try std.testing.expectEqual(common.SyntaxKind.str_interpolation_expr, result.root.kind);
+}
+
+test "默认 lexer 表下字符串插值中的 perform 调用解析失败" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tokens = [_]wire.WireToken{
+        .{ .tag = .string_literal, .value = "${perform Cmd()}" },
+    };
+    var layout = try layoutText(gpa, &tokens);
+    defer layout.deinit(gpa);
+
+    var err_text: []const u8 = "";
+    try std.testing.expectError(
+        error.ParseFailed,
+        parse(gpa, arena, .expr, layout.text, &tokens, common.features.default_set, 0, &err_text),
+    );
+    try std.testing.expect(err_text.len > 0);
 }

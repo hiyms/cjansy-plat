@@ -21,7 +21,7 @@ while IFS='|' read -r name kind source; do
     [[ -z "$name" ]] && continue
     # `\n` 代表真正的换行，用于多行字符串这类无法写在同一行里的片段。
     printf '%s\n' "${source//\\n/$'\n'}" >"$OUT_DIR/$name.cj"
-    "$AST_DUMP" --kind "$kind" --source "$OUT_DIR/$name.cj" -o "$OUT_DIR/$name.bin"
+    "$AST_DUMP" --kind "$kind" --source "$OUT_DIR/$name.cj" -o "$OUT_DIR/$name.bin" --features 'hw/effect:1.0,hw/rune_literal'
 done <"$CASE_FILE"
 
 echo "$OUT_DIR"

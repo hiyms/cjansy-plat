@@ -512,6 +512,47 @@ fn expectDiagContains(src: []const u8, expected_substr: []const u8) !void {
     return error.TestExpectedDiagnosticNotFound;
 }
 
+/// 测试辅助：按外部 feature 文本构造总表，列表非法或校验失败时终止测试。
+fn expectFeatureSet(text: []const u8) !common.features.FeatureSet {
+    return common.features.resolveListOrError(text) catch error.UnexpectedFeatureOutcome;
+}
+
+/// 测试辅助：在指定 feature 外部文本启用的总表下，检查单段仓颉源码至少产生 1 条包含
+/// `expected_substr` 的错误诊断。
+fn expectDiagContainsWithFeatures(src: []const u8, expected_substr: []const u8, features: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{ .features = try expectFeatureSet(features) });
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/diag_case.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    for (diags) |d| {
+        if (d.severity == .err and std.mem.indexOf(u8, d.message, expected_substr) != null) {
+            return;
+        }
+    }
+    std.debug.print("\n期望包含诊断: \"{s}\" (features: {s})\n源码:\n{s}\n实际诊断 ({d} 条):\n", .{ expected_substr, features, src, diags.len });
+    for (diags) |d| {
+        std.debug.print("  - [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    return error.TestExpectedDiagnosticNotFound;
+}
+
+/// 测试辅助：在指定 feature 外部文本启用的总表下，断言单段仓颉源码不产生任何诊断。
+fn expectNoDiagsWithFeatures(src: []const u8, features: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{ .features = try expectFeatureSet(features) });
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/diag_case.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    if (diags.len > 0) {
+        std.debug.print("\n意外诊断 (features: {s})\n源码:\n{s}\n", .{ features, src });
+        for (diags) |d| std.debug.print("  - [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
 test "诊断完整性：名称解析、显式类型、循环别名、继承与导入错误必产诊断" {
     try expectDiagContains(
         \\func f() { unknown_var }
@@ -1279,6 +1320,67 @@ test "RawArray 内建类型参数、下标与传递" {
         \\    takeU64(ra)
         \\}
     , "未找到匹配实参列表的函数重载");
+}
+
+test "Java/ObjC 互操作注解按 feature 门控并在 lowering 中分类" {
+    const gpa = std.testing.allocator;
+    const java_src =
+        \\@Java[Pack: "p"]
+        \\class A {}
+        \\
+    ;
+
+    // 默认总表：`@Java` 不是内置注解，退化为声明位置宏调用并因找不到宏定义报 name_res 错误。
+    var default_db = try Database.init(gpa, .{});
+    defer default_db.deinit();
+    const default_fid = try default_db.addWorkspaceFile("/cjmp/java_default.cj", java_src, .{});
+    const default_diags = try default_db.allDiagnostics(gpa, default_fid);
+    defer gpa.free(default_diags);
+    var default_errors: usize = 0;
+    for (default_diags) |d| {
+        if (d.severity == .err and d.source.eql(.name_res)) default_errors += 1;
+    }
+    try std.testing.expect(default_errors >= 1);
+
+    // 启用 `cjmp/java:1.0`：同一源码无诊断，首个顶层项为带 `.java` 内置注解的 class。
+    var java_db = try Database.init(gpa, .{ .features = try expectFeatureSet("cjmp/java:1.0") });
+    defer java_db.deinit();
+    const java_fid = try java_db.addWorkspaceFile("/cjmp/java_enabled.cj", java_src, .{});
+    const java_diags = try java_db.allDiagnostics(gpa, java_fid);
+    defer gpa.free(java_diags);
+    try std.testing.expectEqual(@as(usize, 0), java_diags.len);
+    const java_lowered = try java_db.lower(java_fid);
+    const java_item = java_lowered.hir_file.items[0];
+    try std.testing.expectEqual(std.meta.Tag(common.HirItem).class, std.meta.activeTag(java_item));
+    try std.testing.expectEqual(common.annotation.BuiltinAnnotation.java, java_item.class.annotations[0].builtin.?);
+
+    const objc_src =
+        \\@ObjC
+        \\class B {}
+        \\
+    ;
+
+    // 默认总表：`@ObjC` 同样按未知宏处理并报 name_res 错误。
+    const default_objc_fid = try default_db.addWorkspaceFile("/cjmp/objc_default.cj", objc_src, .{});
+    const default_objc_diags = try default_db.allDiagnostics(gpa, default_objc_fid);
+    defer gpa.free(default_objc_diags);
+    var default_objc_errors: usize = 0;
+    for (default_objc_diags) |d| {
+        if (d.severity == .err and d.source.eql(.name_res)) default_objc_errors += 1;
+    }
+    try std.testing.expect(default_objc_errors >= 1);
+
+    // 启用 `cjmp/objc:1.0`：同一源码无诊断，首个顶层项为带 `.objc` 内置注解的 class。
+    var objc_db = try Database.init(gpa, .{ .features = try expectFeatureSet("cjmp/objc:1.0") });
+    defer objc_db.deinit();
+    const objc_fid = try objc_db.addWorkspaceFile("/cjmp/objc_enabled.cj", objc_src, .{});
+    const objc_diags = try objc_db.allDiagnostics(gpa, objc_fid);
+    defer gpa.free(objc_diags);
+    try std.testing.expectEqual(@as(usize, 0), objc_diags.len);
+    const objc_lowered = try objc_db.lower(objc_fid);
+    const objc_item = objc_lowered.hir_file.items[0];
+    try std.testing.expectEqual(std.meta.Tag(common.HirItem).class, std.meta.activeTag(objc_item));
+    try std.testing.expectEqual(common.annotation.BuiltinAnnotation.objc, objc_item.class.annotations[0].builtin.?);
 }
 
 test "内建泛型 CPointer 扩展、CPointer 与 CString 转换调用" {

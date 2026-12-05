@@ -182,6 +182,8 @@ pub const Lowerer = struct {
     file: FileId,
     version: u32 = 0,
     green_to_hir: ?*GreenToHirMap = null,
+    /// 降低阶段使用的 feature 总表，决定内置注解是否按内置种类降低。
+    features: common.features.FeatureSet = common.features.default_set,
 
     current_item: ItemId = .fromIndex(0),
     nodes_buf: std.ArrayListUnmanaged(HirNode) = .empty,
@@ -768,8 +770,10 @@ pub const Lowerer = struct {
     // 注解与宏调用头部
     // =========================================================================
 
-    /// 降低内置注解节点 `annotation`（`@Name` 或 `@a.b.Name[args]`）。
+    /// 降低内置注解节点 `annotation`（`@Name[args]`）。
     ///
+    /// 只有单段且非原始标识符的名称才可能被判定为生效的内置注解；`builtin` 按
+    /// `self.features` 填充，`is_compile_time_visible` 由 CST 中的 `at_excl` 叶子识别。
     /// 指针内存约定：`green` 仅作只读借用；返回的切片由 `self.arena` 分配。
     fn lowerAnnotation(
         self: *Lowerer,
@@ -795,10 +799,17 @@ pub const Lowerer = struct {
         if (path.items.len == 0) {
             try path.append(self.gpa, emptyNameAt(r.start));
         }
+        const last = path.items[path.items.len - 1];
+        const builtin: ?common.annotation.BuiltinAnnotation = if (common.annotation.isBuiltinAnnotationNameWithFeatures(last.text, self.features))
+            common.annotation.kindOf(last.text)
+        else
+            null;
         return .{
             .path = try self.arena.dupe(Name, path.items),
             .args = try self.arena.dupe(HirCallArg, args.items),
             .range = r,
+            .builtin = builtin,
+            .is_compile_time_visible = green.childOfKind(.at_excl) != null,
         };
     }
 
@@ -4867,7 +4878,21 @@ pub fn lowerFile(
     syntax_tree: SyntaxTree,
     green_to_hir: ?*GreenToHirMap,
 ) std.mem.Allocator.Error!LoweredFile {
+    return lowerFileWithFeatures(gpa, arena, syntax_tree, green_to_hir, common.features.default_set);
+}
+
+/// 便捷函数：用 feature 总表 `features` 一次性将 `SyntaxTree` 降低为 `LoweredFile`。
+///
+/// `features` 决定内置注解的识别与 `HIR Annotation.builtin` 的填充；指针内存约定与 `lowerFile` 相同。
+pub fn lowerFileWithFeatures(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    syntax_tree: SyntaxTree,
+    green_to_hir: ?*GreenToHirMap,
+    features: common.features.FeatureSet,
+) std.mem.Allocator.Error!LoweredFile {
     var lowerer = Lowerer.init(gpa, arena, syntax_tree.file, syntax_tree.version, green_to_hir);
+    lowerer.features = features;
     defer lowerer.deinit();
     return lowerer.lowerFile(syntax_tree.tree.root);
 }
@@ -5555,16 +5580,28 @@ fn parseTestTree(
     arena: std.mem.Allocator,
     source: []const u8,
 ) !SyntaxTree {
+    return parseTestTreeWithFeatures(gpa, arena, source, common.features.default_set);
+}
+
+/// 测试辅助：用总表 `set` 执行词法扫描、语法解析与绿树构建，返回 `SyntaxTree`。
+///
+/// 指针内存约定：生成的绿树节点分配在 `arena` 中，随 `arena` 释放。
+fn parseTestTreeWithFeatures(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    source: []const u8,
+    set: common.features.FeatureSet,
+) !SyntaxTree {
     var tokens: std.ArrayList(common.Token) = .empty;
     defer tokens.deinit(gpa);
-    var lex = try lexer_mod.Lexer.new(source);
+    var lex = try lexer_mod.Lexer.newWithFeatures(source, set);
     while (true) {
         const tok = try lex.gen();
         try tokens.append(gpa, tok);
         if (tok.tag == .end) break;
     }
 
-    var p = parser_mod.Parser.new(gpa, source, tokens.items);
+    var p = parser_mod.Parser.newWithFeatures(gpa, source, tokens.items, set);
     defer p.deinit();
     try p.parse();
 
@@ -5940,6 +5977,12 @@ test "声明项、类型、模式与控制流表达式全量覆盖" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
+    // 源码含 `perform`、`handle`、`resume`，需启用 `hw/effect:1.0` 才是关键字。
+    const effect_set = switch (common.features.resolveList("hw/effect:1.0")) {
+        .ok => |set| set,
+        .invalid_ref, .failure => return error.UnexpectedFeatureOutcome,
+    };
+
     const source =
         \\public open class Base<T> <: I1 & I2 where T <: Object {
         \\    public var count: Int64 = 0
@@ -6019,7 +6062,7 @@ test "声明项、类型、模式与控制流表达式全量覆盖" {
         \\}
     ;
 
-    const stree = try parseTestTree(gpa, alloc, source);
+    const stree = try parseTestTreeWithFeatures(gpa, alloc, source, effect_set);
     var map: GreenToHirMap = .empty;
     const lowered = try lowerFile(gpa, alloc, stree, &map);
 
@@ -6446,3 +6489,41 @@ test "宏调用 input 扫描：四个构造点的无括号输入覆盖被修饰�
     try std.testing.expect(inner_call.call.input != null);
     try std.testing.expect(inner_call.call.input.?.len() < inner_call.range.len());
 }
+
+test "Lowerer 按 feature 总表填充 Annotation.builtin" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const java_set = switch (common.features.resolveList("cjmp/java:1.0")) {
+        .ok => |set| set,
+        .invalid_ref, .failure => return error.UnexpectedFeatureOutcome,
+    };
+
+    const source =
+        \\@Java[Pack: "p"]
+        \\class A {}
+        \\
+    ;
+
+    // 先启用 cjmp/java:1.0 解析，注解才会成为 annotation 节点。
+    const stree = try parseTestTreeWithFeatures(gpa, alloc, source, java_set);
+
+    var enabled_map: GreenToHirMap = .empty;
+    const enabled = try lowerFileWithFeatures(gpa, alloc, stree, &enabled_map, java_set);
+    try std.testing.expectEqual(@as(usize, 0), enabled.diagnostics.len);
+    const java_anno = enabled.hir_file.items[0].class.annotations[0];
+    try std.testing.expectEqual(common.annotation.BuiltinAnnotation.java, java_anno.builtin.?);
+    try std.testing.expect(!java_anno.is_compile_time_visible);
+
+    // 同一棵树改用默认总表降低：feature 未启用时 Java 注解不再算内置注解。
+    var default_map: GreenToHirMap = .empty;
+    const default_lowered = try lowerFileWithFeatures(gpa, alloc, stree, &default_map, common.features.default_set);
+    try std.testing.expectEqual(@as(usize, 0), default_lowered.diagnostics.len);
+    try std.testing.expectEqual(
+        @as(?common.annotation.BuiltinAnnotation, null),
+        default_lowered.hir_file.items[0].class.annotations[0].builtin,
+    );
+}
+

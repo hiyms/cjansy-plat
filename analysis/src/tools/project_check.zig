@@ -28,6 +28,7 @@ const usage =
     \\  --only <子串>            只对路径含该子串的文件跑诊断，可重复
     \\  --exclude <子串>         跳过路径含该子串的文件（不再登记），可重复
     \\  --max-err <n>            最多打印的 error 诊断条数，默认 200
+    \\  --features <列表>        启用的 feature，逗号分隔，整份列表替代默认表
     \\
 ;
 
@@ -40,6 +41,8 @@ const Options = struct {
     only: std.ArrayListUnmanaged([]const u8) = .empty,
     exclude: std.ArrayListUnmanaged([]const u8) = .empty,
     max_err: usize = 200,
+    /// 原始 feature 启用表文本（逗号分隔）；为 `null` 时使用默认表。
+    features: ?[]const u8 = null,
 };
 
 const Collected = struct {
@@ -142,6 +145,9 @@ fn parseArgs(gpa: std.mem.Allocator, io: Io, args: anytype) !Options {
         } else if (std.mem.eql(u8, arg, "--max-err")) {
             const value = args.next() orelse return error.MissingValue;
             opts.max_err = try std.fmt.parseInt(usize, value, 10);
+        } else if (std.mem.eql(u8, arg, "--features")) {
+            const value = args.next() orelse return error.MissingValue;
+            opts.features = try gpa.dupe(u8, value);
         } else {
             std.debug.print("未知参数: {s}\n{s}", .{ arg, usage });
             return error.UnknownArgument;
@@ -164,8 +170,24 @@ pub fn main(init: std.process.Init) !u8 {
     _ = args.next();
     const opts = try parseArgs(run, io, &args);
 
+    var feature_set: ?common.features.FeatureSet = null;
+    if (opts.features) |list| {
+        const outcome = common.features.resolveList(list);
+        feature_set = switch (outcome) {
+            .ok => |set| set,
+            .invalid_ref, .failure => {
+                var message: Io.Writer.Allocating = .init(gpa);
+                defer message.deinit();
+                try common.features.writeOutcomeMessage(outcome, &message.writer);
+                std.debug.print("error: {s}\n", .{message.written()});
+                return 1;
+            },
+        };
+    }
+
     var macro_native: ?*native.Native = null;
     var db_config: analysis.DatabaseConfig = .{};
+    db_config.features = feature_set;
     if (opts.macro_libs.items.len > 0) {
         const runtime_lib = opts.runtime_lib orelse return error.MissingRuntimeLib;
         const worker = opts.worker orelse return error.MissingWorker;
@@ -173,6 +195,7 @@ pub fn main(init: std.process.Init) !u8 {
             .runtime_lib = runtime_lib,
             .worker_exe = worker,
             .macro_libs = opts.macro_libs.items,
+            .features = feature_set,
         });
         db_config.macro = macro_native.?.asProvider();
     }

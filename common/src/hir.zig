@@ -22,6 +22,7 @@ const std = @import("std");
 const source_mod = @import("source.zig");
 const syntax_mod = @import("syntax.zig");
 const tree_mod = @import("tree.zig");
+const annotation_mod = @import("annotation.zig");
 
 const FileId = source_mod.FileId;
 const TextRange = source_mod.TextRange;
@@ -119,6 +120,10 @@ pub const Annotation = struct {
     args: []const HirCallArg = &.{},
     /// 节点在源文件中的左闭右开字节区间。
     range: TextRange,
+    /// 按 lowering 所用 feature 总表判定的内置注解种类；不是生效的内置注解时为 `null`。
+    builtin: ?annotation_mod.BuiltinAnnotation = null,
+    /// 是否以 `@!` 形式书写，即以编译期可见形式出现。
+    is_compile_time_visible: bool = false,
 };
 
 /// 二元运算符标签。赋值运算符见 `AssignOp`，区间运算符见 `HirExpr.range`。
