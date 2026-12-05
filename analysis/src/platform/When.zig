@@ -10,6 +10,7 @@
 const std = @import("std");
 const common = @import("common");
 const db_mod = @import("../db/Database.zig");
+const expansion_mod = @import("../macro/Expansion.zig");
 const file_state_mod = @import("../db/FileState.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const when_config = @import("WhenConfig.zig");
@@ -83,21 +84,34 @@ inline fn stringLiteralText(lit: common.StringLit) []const u8 {
 
 /// 返回该文件显式配置的逐文件取值；未配置时返回 `null`。
 ///
-/// 合成源没有路径，按 `expansionOrigin` 改取调用点文件的路径。
+/// 合成源没有路径，沿 `expansionOrigin` 逐级上溯到带磁盘路径的调用点文件。
 ///
 /// 指针内存约定：返回指针借用自 `Database.config.when.files`，调用者不得释放。
 fn fileValues(ctx: Context) ?*const Values {
-    const source_file = ctx.db.source.get(ctx.file) orelse return null;
-    const path = source_file.path orelse blk: {
-        const origin = ctx.db.source.expansionOrigin(ctx.file) orelse return null;
-        const caller = ctx.db.source.get(origin.file) orelse return null;
-        break :blk caller.path orelse return null;
-    };
+    const path = callerPath(ctx) orelse return null;
     for (ctx.db.config.when.files) |*entry| {
         if (std.mem.eql(u8, entry.path, path)) return &entry.values;
     }
     return null;
 }
+
+/// 沿 `expansionOrigin` 逐级上溯，返回第一个带磁盘路径的文件路径。
+///
+/// 指针内存约定：返回值借用自 `Database.source` 的文件记录，调用者不得释放。
+fn callerPath(ctx: Context) ?[]const u8 {
+    var current = ctx.file;
+    var depth: usize = 0;
+    while (depth <= max_origin_depth) : (depth += 1) {
+        const file = ctx.db.source.get(current) orelse return null;
+        if (file.path) |path| return path;
+        const origin = file.origin orelse return null;
+        current = origin.file;
+    }
+    return null;
+}
+
+/// 合成源链上溯的深度上限，与展开位置映射的深度上限同义。
+const max_origin_depth: usize = 8;
 
 /// 判定当前求值文件是否为宏展开产物。
 ///
@@ -105,6 +119,17 @@ fn fileValues(ctx: Context) ?*const Values {
 /// `conditional_compilation_unexpected_after_macro`。
 inline fn inExpansion(ctx: Context) bool {
     return ctx.db.source.expansionOrigin(ctx.file) != null;
+}
+
+/// 当前合成源的替换表；非合成源、记录缺失或替换表为空时返回 `null`。
+///
+/// 替换表为空时无法区分产物与调用点原文，此时保持“整份合成源按产物处理”的既有判定。
+/// 指针内存约定：返回值借用自 `Database.expansion_index` 的记录，调用者不得释放。
+fn productSubstitutions(ctx: Context) ?[]const expansion_mod.Substitution {
+    if (!inExpansion(ctx)) return null;
+    const record = ctx.db.expansion_index.get(ctx.file) orelse return null;
+    if (record.substitutions.len == 0) return null;
+    return record.substitutions;
 }
 
 /// 返回全局默认取值。
@@ -280,21 +305,32 @@ fn validateCustomKeys(ctx: Context, custom: []const CustomKey) PlatformError!voi
 
 /// 判定全部注解是否活跃：多个 `@When` 之间按逻辑与组合，重复出现时发射 error 诊断。
 ///
-/// 宏展开产物里的 `@When` 已在宏展开之后：编译器只报
-/// `conditional_compilation_unexpected_after_macro`，且不删除声明
-/// （`src/Macro/MacroExpansion.cpp:116-128`）。这里同样只对每个 `@When` 发一条 warning，
-/// 然后按活跃返回，既不参与条件过滤也不报重复注解。
+/// 宏展开产物里的 `@When` 已在宏展开之后：编译器只对宏体产出的新节点报
+/// `conditional_compilation_unexpected_after_macro`（`src/Macro/MacroExpansion.cpp:116-128`）。
+/// 合成源里从调用点原文复制来的区间仍按普通条件求值，判定结果与调用点一致。
 ///
 /// 指针内存约定：`ctx` 与 `annotations` 仅作只读借用，不转移所有权。
 pub fn isAnnotationsActive(ctx: Context, annotations: []const common.Annotation) PlatformError!bool {
     // 宏调用输入子树的 `@When` 与编译器一样不求值，也不产生诊断。
     if (ctx.skip_when) return true;
     if (inExpansion(ctx)) {
+        const substitutions = productSubstitutions(ctx);
+        var active = true;
         for (annotations) |annotation| {
             if (!isWhenAnnotation(annotation)) continue;
-            try emit(ctx, annotation.range, .warning, "宏展开产物中的 @When 不会被求值", .{});
+            if (substitutions) |subs| {
+                if (!expansion_mod.insideExpandedProduct(subs, annotation.range)) {
+                    // 复制自调用点的区间：按普通条件求值。诊断由调用点一侧发射，这里保持静默，
+                    // 避免同一条件在同一区间上重复报错并被标记为“产物”。
+                    var quiet = ctx;
+                    quiet.diags = null;
+                    if (!try isWhenAnnotationActive(quiet, annotation)) active = false;
+                    continue;
+                }
+            }
+            try emit(ctx, annotation.range, .err, "宏展开产物中的 @When 不会被求值", .{});
         }
-        return true;
+        return active;
     }
 
     var active = true;

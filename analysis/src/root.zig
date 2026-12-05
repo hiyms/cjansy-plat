@@ -2889,7 +2889,7 @@ test "When 宏调用输入中的 @When 不求值且保留声明" {
     try std.testing.expectEqual(@as(usize, 2), diags.len);
 }
 
-test "When 宏展开产物中的 @When 只发 warning 且保留声明" {
+test "When 宏展开产物中的 @When 报告 error 且保留声明" {
     const gpa = std.testing.allocator;
     var product_provider = FixedProductProvider{
         .product_text =
@@ -2919,16 +2919,79 @@ test "When 宏展开产物中的 @When 只发 warning 且保留声明" {
 
     const diags = try db.allDiagnostics(gpa, caller);
     defer gpa.free(diags);
-    var when_warnings: usize = 0;
+    var when_errors: usize = 0;
     var errors: usize = 0;
     for (diags) |d| {
         if (d.severity == .err) errors += 1;
         if (std.mem.indexOf(u8, d.message, "宏展开产物中的 @When 不会被求值") == null) continue;
-        try std.testing.expectEqual(common.Severity.warning, d.severity);
-        when_warnings += 1;
+        try std.testing.expectEqual(common.Severity.err, d.severity);
+        when_errors += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), when_warnings);
-    try std.testing.expectEqual(@as(usize, 0), errors);
+    try std.testing.expectEqual(@as(usize, 1), when_errors);
+    try std.testing.expectEqual(@as(usize, 1), errors);
+}
+
+test "When 复制到合成源后仍按调用点条件过滤" {
+    const gpa = std.testing.allocator;
+    var product_provider = FixedProductProvider{
+        .product_text = "public func g(): Int64 { 2 }",
+    };
+    var db = try Database.init(gpa, .{ .macro = product_provider.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/when_copied/macros.cj",
+        "macro package demo.when\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    const caller = try db.addWorkspaceFile(
+        "/when_copied/caller.cj",
+        "package whencopied\n\nimport demo.when.*\n\n" ++
+            "public class C {\n" ++
+            "    @When[os == \"Windows\"]\n" ++
+            "    public func f(): Int64 { 1 }\n\n" ++
+            "    @Derive\n" ++
+            "    public func g(): Int64 { 2 }\n" ++
+            "}\n",
+        .{},
+    );
+
+    const ps = try db.packageState(try db.packageOfFile(caller));
+    const class_def = ps.lookupTop(try db.strings.intern("C"))[0].def;
+    const class_entry = try db.getDef(class_def);
+    // 合成源里从调用点复制来的 `f` 仍按调用点条件过滤，产物成员 `g` 正常登记。
+    try std.testing.expectEqual(@as(usize, 1), class_entry.members.len);
+    const member = try db.getDef(class_entry.members[0]);
+    try std.testing.expectEqualStrings("g", db.strings.get(member.name));
+
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 0), countDiagnosticsWithMessage(diags, "宏展开产物中的 @When 不会被求值"));
+}
+
+test "点分路径 @core.When 按宏调用处理，不参与条件编译" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package whenqualified
+        \\
+        \\@core.When[false]
+        \\public class C {}
+        \\
+    ;
+    const f = try db.addWorkspaceFile("/when_qualified/c.cj", src, .{});
+    const ps = try db.packageState(try db.packageOfFile(f));
+    // `@core.When` 是宏调用：声明不被条件编译过滤。
+    try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("C")).len);
+
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 1), countDiagnosticsWithMessage(diags, "找不到宏定义"));
+    for (diags) |d| {
+        try std.testing.expect(std.mem.indexOf(u8, d.message, "条件编译") == null);
+    }
 }
 
 test "When 位于宏调用之前的条件正常求值" {

@@ -2278,7 +2278,7 @@ test "宏体诊断位置无法换算时返回内部错误" {
     ));
 }
 
-test "合成源中的 @When 只发 warning 且保留声明" {
+test "合成源中的 @When 报告 error 且保留声明" {
     const gpa = std.testing.allocator;
     var db = try Database.init(gpa, .{});
     defer db.deinit();
@@ -2332,13 +2332,13 @@ test "合成源中的 @When 只发 warning 且保留声明" {
     try std.testing.expectEqual(@as(usize, 1), ps.lookupTop(try db.strings.intern("Dropped")).len);
 
     const rd = try db.resolve(synthetic);
-    var when_warnings: usize = 0;
+    var when_errors: usize = 0;
     for (rd.diagnostics) |d| {
         if (!std.mem.eql(u8, d.message, "宏展开产物中的 @When 不会被求值")) continue;
-        try std.testing.expectEqual(common.Severity.warning, d.severity);
-        when_warnings += 1;
+        try std.testing.expectEqual(common.Severity.err, d.severity);
+        when_errors += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), when_warnings);
+    try std.testing.expectEqual(@as(usize, 1), when_errors);
 }
 
 test "展开记录诊断并入文件诊断，合成源不提供符号定位" {

@@ -15,7 +15,6 @@ const db_mod = @import("../db/Database.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const when_mod = @import("../platform/When.zig");
 const access_mod = @import("access.zig");
-const expansion_mod = @import("../macro/Expansion.zig");
 const builtin_ann = @import("../builtin/Annotations.zig");
 const subtype_mod = @import("../typeck/subtype.zig");
 const builtin_type_mod = @import("../typeck/builtin_type.zig");
@@ -941,22 +940,17 @@ fn checkPackageMacros(
         }
 
         if (names.count() == 0) continue;
-        const groups = expansion_mod.collectRootCalls(a, lowered) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-        };
-        for (groups) |group| {
-            for (group.calls) |call| {
-                if (call.call.path.len != 1) continue;
-                const seg = call.call.path[0];
-                if (!names.contains(seg.text)) continue;
-                try diags.append(a, .{
-                    .file = fid,
-                    .range = seg.range,
-                    .severity = .err,
-                    .source = .name_res,
-                    .message = "宏定义与宏调用不能位于同一包",
-                });
-            }
+        // 只消费展开阶段已按 @When 过滤并解析过的调用表，避免对非活跃子树里的同包宏调用误报。
+        const fs = db.file_states.get(fid) orelse continue;
+        for (fs.macro_calls) |call| {
+            if (call.result != .same_package) continue;
+            try diags.append(a, .{
+                .file = fid,
+                .range = call.name_range,
+                .severity = .err,
+                .source = .name_res,
+                .message = "宏定义与宏调用不能位于同一包",
+            });
         }
     }
 }
@@ -3960,6 +3954,52 @@ test "@C 目标与泛型约束、@Intrinsic 包集合的端到端诊断" {
         if (std.mem.indexOf(u8, d.message, "@Intrinsic 只能声明在允许的标准库包中") != null) denied_errors += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), denied_errors);
+}
+
+test "@When 非活跃的同包宏调用不报宏定义与宏调用同包" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const macro_src =
+        \\macro package demo.same
+        \\
+        \\macro Lazy(input: Tokens): Tokens {
+        \\    input
+        \\}
+    ;
+    _ = try db.addWorkspaceFile("/demo/same/m.cj", macro_src, .{});
+
+    const inactive_src =
+        \\macro package demo.same
+        \\
+        \\@When[os == "Windows"]
+        \\@Lazy
+        \\class InactiveC {}
+    ;
+    const inactive_file = try db.addWorkspaceFile("/demo/same/inactive.cj", inactive_src, .{});
+    const inactive_diags = try db.allDiagnostics(gpa, inactive_file);
+    defer gpa.free(inactive_diags);
+    var same_pkg_errors: usize = 0;
+    for (inactive_diags) |d| {
+        if (std.mem.indexOf(u8, d.message, "宏定义与宏调用不能位于同一包") != null) same_pkg_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 0), same_pkg_errors);
+
+    const active_src =
+        \\macro package demo.same
+        \\
+        \\@Lazy
+        \\class ActiveC {}
+    ;
+    const active_file = try db.addWorkspaceFile("/demo/same/active2.cj", active_src, .{});
+    const active_diags = try db.allDiagnostics(gpa, active_file);
+    defer gpa.free(active_diags);
+    same_pkg_errors = 0;
+    for (active_diags) |d| {
+        if (std.mem.indexOf(u8, d.message, "宏定义与宏调用不能位于同一包") != null) same_pkg_errors += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), same_pkg_errors);
 }
 
 /// 测试辅助：用外部启用表文本解析总表；列表非法时终止测试。

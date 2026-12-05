@@ -16,6 +16,7 @@ const package_mod = @import("../resolve/package.zig");
 const file_resolve_mod = @import("../resolve/file.zig");
 const macro_mod = @import("../macro/Provider.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
+const when_mod = @import("../platform/When.zig");
 const db_mod = @import("Database.zig");
 
 const Database = db_mod.Database;
@@ -86,18 +87,6 @@ fn findResolution(resolutions: []const file_state_mod.MacroCallResolution, key: 
 fn hasSamePackageCall(resolutions: []const file_state_mod.MacroCallResolution) bool {
     for (resolutions) |res| {
         if (res.result == .same_package) return true;
-    }
-    return false;
-}
-
-/// 判定区间是否完全落在某个已完成替换的产物区间内。
-///
-/// 编译器只对宏体产出的新节点做 `HasMacroCallInNode` 检查；调用点输入里因兄弟根失败而保留的
-/// 调用不属于产物，它已经由该根自己的失败诊断覆盖。
-fn insideExpandedProduct(substitutions: []const expansion_mod.Substitution, range: common.TextRange) bool {
-    for (substitutions) |sub| {
-        if (sub.status != .expanded) continue;
-        if (range.start >= sub.product_range.start and range.end <= sub.product_range.end) return true;
     }
     return false;
 }
@@ -227,7 +216,9 @@ pub fn ensureExpansions(db: *Database, file: common.FileId) PlatformError!void {
     var line_index: common.LineIndex = .{};
     defer line_index.deinit(db.gpa);
 
-    const groups = try expansion_mod.collectRootCalls(tmp, lowered);
+    var groups = try expansion_mod.collectRootCalls(tmp, lowered);
+    // 条件编译先于宏展开：非活跃 @When 声明及其子树不参与宏调用解析与提交。
+    groups = try filterInactiveGroups(db, tmp, file, lowered, groups);
     // 宏调用名在这里解析并落盘，是本文件唯一一次解析：展开与 `resolveFile` 都消费这份结果。
     // 没有宏调用的文件不扫描同包宏名，也不构造解析器。
     const resolutions: []const file_state_mod.MacroCallResolution = if (groups.len == 0)
@@ -259,6 +250,149 @@ pub fn ensureExpansions(db: *Database, file: common.FileId) PlatformError!void {
         return;
     }
     try rebuildExpansions(db, file, fs, src_version, item_count, pending.items, resolutions);
+}
+
+/// 过滤非活跃 `@When` 子树中的宏根调用，就地压缩 `groups` 并返回保留部分。
+///
+/// 条件编译先于宏展开：非活跃的顶层声明、嵌套声明、绑定语句、形参与枚举构造器整棵子树
+/// 被编译器删除，其内部宏调用不能进入名字解析或 worker。宏展开项自身的注解按
+/// `When.isItemActive` 求值，但它包裹的子树按编译器 `SKIP_CHILDREN` 规则不求值，
+/// 因此先收集全部宏展开项区间并在求值时排除。
+///
+/// 展开期求值静默（`Context.diags` 为 `null`），不发射诊断；包级消解与类型检查会再求值一次。
+///
+/// 指针内存约定：`groups` 与其中每个分组的 `calls`/`roots` 切片由 `alloc` 所属的临时内存池分配；
+/// 本函数就地压缩分组顺序，存在非活跃调用时为该分组新分配 `roots`/`calls`（同样由 `alloc` 分配），
+/// 旧切片随临时内存池统一释放，调用者不得单独释放。
+fn filterInactiveGroups(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    lowered: *const frontend.LoweredFile,
+    groups: []expansion_mod.RootGroup,
+) PlatformError![]expansion_mod.RootGroup {
+    const when_ctx: when_mod.Context = .{ .db = db, .file = file, .arena = alloc };
+    var inactive: std.ArrayListUnmanaged(common.TextRange) = .empty;
+    defer inactive.deinit(db.gpa);
+    var skip: std.ArrayListUnmanaged(common.TextRange) = .empty;
+    defer skip.deinit(db.gpa);
+
+    var kept: usize = 0;
+    for (groups) |*group| {
+        const li = lowered.lowered_items[group.caller_item.index()];
+        inactive.clearRetainingCapacity();
+        skip.clearRetainingCapacity();
+
+        if (!try when_mod.isItemActive(when_ctx, li.item)) continue;
+
+        // 第一遍：宏展开项包裹的子树不求值 @When（编译器对 MACRO_EXPAND_* 一律 SKIP_CHILDREN）。
+        for (li.nodes) |node| {
+            switch (node) {
+                .item => |it| if (it.* == .macro_expand) try skip.append(db.gpa, it.range()),
+                else => {},
+            }
+        }
+        if (li.item.* == .macro_expand) try appendRangeOnce(db.gpa, &skip, li.item.range());
+
+        // 第二遍：收集非活跃节点的区间。宏展开项自身先于包裹子树求值。
+        for (li.nodes) |node| {
+            // 已落在非活跃子树内的节点不再求值（编译器在条件编译阶段已删除整棵子树）。
+            if (rangeInsideAny(node.range(), inactive.items)) continue;
+            if (node == .item and node.item.* == .macro_expand) {
+                // 处于外层宏输入子树中的嵌套宏展开项不求值（编译器 SKIP_CHILDREN）。
+                if (rangeInsideOuter(node.item.range(), skip.items)) continue;
+                if (!try when_mod.isItemActive(when_ctx, node.item)) {
+                    try appendRangeOnce(db.gpa, &inactive, node.item.range());
+                }
+                continue;
+            }
+            if (rangeInsideAny(node.range(), skip.items)) continue;
+            switch (node) {
+                .item => |it| {
+                    if (!try when_mod.isItemActive(when_ctx, it)) try inactive.append(db.gpa, it.range());
+                },
+                .stmt => |st| switch (st.*) {
+                    .binding => |*b| {
+                        if (!try when_mod.isBindingActive(when_ctx, b)) try inactive.append(db.gpa, b.range);
+                    },
+                    else => {},
+                },
+                .param => |p| {
+                    if (!try when_mod.isParamActive(when_ctx, p)) try inactive.append(db.gpa, p.range());
+                },
+                .variant => |v| {
+                    if (!try when_mod.isVariantActive(when_ctx, v)) try inactive.append(db.gpa, v.range());
+                },
+                else => {},
+            }
+        }
+
+        if (inactive.items.len > 0) {
+            const roots = try alloc.alloc(expansion_mod.RootCall, group.roots.len);
+            var n: usize = 0;
+            for (group.roots) |root| {
+                if (rangeInsideAny(root.range, inactive.items)) continue;
+                roots[n] = root;
+                n += 1;
+            }
+            group.roots = roots[0..n];
+            const calls = try alloc.alloc(expansion_mod.RootCall, group.calls.len);
+            n = 0;
+            for (group.calls) |call| {
+                if (rangeInsideAny(call.range, inactive.items)) continue;
+                calls[n] = call;
+                n += 1;
+            }
+            group.calls = calls[0..n];
+        }
+        if (group.roots.len == 0) continue;
+        groups[kept] = group.*;
+        kept += 1;
+    }
+    return groups[0..kept];
+}
+
+/// 判定 `inner` 是否完整落在 `outer` 内（半开区间）。
+///
+/// 指针内存约定：入参均为值结构，不涉及所有权。
+inline fn rangeCovers(outer: common.TextRange, inner: common.TextRange) bool {
+    return outer.start <= inner.start and inner.end <= outer.end;
+}
+
+/// 判定 `range` 是否完整落在任一区间内。
+///
+/// 指针内存约定：`ranges` 仅作只读借用，不转移所有权。
+fn rangeInsideAny(range: common.TextRange, ranges: []const common.TextRange) bool {
+    for (ranges) |outer| {
+        if (rangeCovers(outer, range)) return true;
+    }
+    return false;
+}
+
+/// 判定 `range` 是否完整落在另一个严格更大的区间内；相同区间视为自身。
+///
+/// 指针内存约定：`outers` 仅作只读借用，不转移所有权。
+fn rangeInsideOuter(range: common.TextRange, outers: []const common.TextRange) bool {
+    for (outers) |outer| {
+        if (!rangeCovers(outer, range)) continue;
+        if (outer.start == range.start and outer.end == range.end) continue;
+        return true;
+    }
+    return false;
+}
+
+/// 追加区间；已存在时不重复追加，供多路径重复收集的宏展开项去重。
+///
+/// 指针内存约定：`out` 由调用方提供并负责释放，`range` 为值结构。
+fn appendRangeOnce(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(common.TextRange),
+    range: common.TextRange,
+) std.mem.Allocator.Error!void {
+    for (out.items) |existing| {
+        if (existing.start == range.start and existing.end == range.end) return;
+    }
+    try out.append(gpa, range);
 }
 
 /// 解析本文件全部宏调用名，产出本次展开使用的唯一一份解析结果表。
@@ -905,7 +1039,7 @@ fn collectProductDiagnostics(
     var residual: usize = 0;
     for (groups) |group| {
         for (group.calls) |call| {
-            if (insideExpandedProduct(substitutions, call.range)) residual += 1;
+            if (expansion_mod.insideExpandedProduct(substitutions, call.range)) residual += 1;
         }
     }
     residual_found.* = residual != 0;
@@ -915,7 +1049,7 @@ fn collectProductDiagnostics(
     var at: usize = base.len;
     for (groups) |group| {
         for (group.calls) |call| {
-            if (!insideExpandedProduct(substitutions, call.range)) continue;
+            if (!expansion_mod.insideExpandedProduct(substitutions, call.range)) continue;
             const mapped = expansion_mod.mapToOrigin(call.range, substitutions, file) orelse
                 expansion_mod.OriginLocation{ .file = file, .range = fallback };
             out[at] = .{
@@ -963,4 +1097,86 @@ test "内置宏字符串字面量转义反斜杠、引号与控制字符" {
     const literal = try cangjieStringLiteral(gpa, "a\\b\"c\nd\re\tf\x01g");
     defer gpa.free(literal);
     try std.testing.expectEqualStrings("\"a\\\\b\\\"c\\nd\\re\\tf\\u{1}g\"", literal);
+}
+
+test "非活跃 @When 声明里的宏调用不参与展开解析" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const inactive_src =
+        \\package demo.inactive
+        \\
+        \\@When[os == "Windows"]
+        \\class InactiveC {
+        \\    @UnknownDeclMacro()
+        \\    func f() {}
+        \\}
+    ;
+    const inactive_file = try db.addWorkspaceFile("/demo/inactive.cj", inactive_src, .{});
+    const inactive_diags = try db.allDiagnostics(gpa, inactive_file);
+    defer gpa.free(inactive_diags);
+    try std.testing.expectEqual(@as(usize, 0), inactive_diags.len);
+    const inactive_fs = db.file_states.get(inactive_file) orelse return error.MissingFileState;
+    try std.testing.expectEqual(@as(usize, 0), inactive_fs.macro_calls.len);
+
+    const active_src =
+        \\package demo.active
+        \\
+        \\class ActiveC {
+        \\    @UnknownDeclMacro()
+        \\    func f() {}
+        \\}
+    ;
+    const active_file = try db.addWorkspaceFile("/demo/active.cj", active_src, .{});
+    const active_diags = try db.allDiagnostics(gpa, active_file);
+    defer gpa.free(active_diags);
+    var not_found: usize = 0;
+    for (active_diags) |d| {
+        if (std.mem.indexOf(u8, d.message, "找不到宏定义") != null) not_found += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), not_found);
+    const active_fs = db.file_states.get(active_file) orelse return error.MissingFileState;
+    try std.testing.expectEqual(@as(usize, 1), active_fs.macro_calls.len);
+}
+
+test "活跃声明内被 @When 过滤的成员宏调用不参与展开解析" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const inactive_member_src =
+        \\package demo.member.inactive
+        \\
+        \\class HostC {
+        \\    @When[os == "Windows"]
+        \\    @UnknownMemberMacro()
+        \\    func f() {}
+        \\}
+    ;
+    const inactive_file = try db.addWorkspaceFile("/demo/member_inactive.cj", inactive_member_src, .{});
+    const inactive_diags = try db.allDiagnostics(gpa, inactive_file);
+    defer gpa.free(inactive_diags);
+    try std.testing.expectEqual(@as(usize, 0), inactive_diags.len);
+    const inactive_fs = db.file_states.get(inactive_file) orelse return error.MissingFileState;
+    try std.testing.expectEqual(@as(usize, 0), inactive_fs.macro_calls.len);
+
+    const active_member_src =
+        \\package demo.member.active
+        \\
+        \\class HostC {
+        \\    @UnknownMemberMacro()
+        \\    func f() {}
+        \\}
+    ;
+    const active_file = try db.addWorkspaceFile("/demo/member_active.cj", active_member_src, .{});
+    const active_diags = try db.allDiagnostics(gpa, active_file);
+    defer gpa.free(active_diags);
+    var not_found: usize = 0;
+    for (active_diags) |d| {
+        if (std.mem.indexOf(u8, d.message, "找不到宏定义") != null) not_found += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), not_found);
+    const active_fs = db.file_states.get(active_file) orelse return error.MissingFileState;
+    try std.testing.expectEqual(@as(usize, 1), active_fs.macro_calls.len);
 }

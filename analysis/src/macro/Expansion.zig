@@ -498,6 +498,20 @@ pub fn assembleSynthetic(
     };
 }
 
+/// 判定区间是否完整落在某个已完成替换的产物区间内。
+///
+/// 替换表的 `product_range` 使用合成源（缓冲区）坐标，`range` 必须是对应合成源文件的坐标；
+/// `call_range` 是调用点绝对坐标，不能与 `range` 直接比较。
+///
+/// 指针内存约定：`substitutions` 仅作只读借用。
+pub fn insideExpandedProduct(substitutions: []const Substitution, range: common.TextRange) bool {
+    for (substitutions) |sub| {
+        if (sub.status != .expanded) continue;
+        if (range.start >= sub.product_range.start and range.end <= sub.product_range.end) return true;
+    }
+    return false;
+}
+
 /// 把合成源缓冲区中的区间映射回调用点文件。
 ///
 /// 命中某个产物的区间时返回该根的 `call_range`；其余区间按它前面各次替换造成的长度差平移
