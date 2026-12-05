@@ -13,6 +13,7 @@ const db_mod = @import("../db/Database.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const queries_mod = @import("Queries.zig");
 
+const BuiltinType = pkg_state_mod.BuiltinType;
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
 const Database = db_mod.Database;
 const DefId = ids.DefId;
@@ -35,7 +36,8 @@ pub const TypeView = struct {
     alias_def: ?DefId = null,
     /// 该类型对应的文档注释正文（已去除注释定界符，借用自 `StringInterner`，调用者不得释放）：
     /// 优先读取 `alias_def` 对应 `TypeAliasHeader.doc`（为 `null` 时回退底层展开类型），
-    /// 名义类型与 `ClassThisTy` 读取 `NominalHeader.doc`，内建基础类型、`VArray`、`CPointer` 与 `RawArray` 读取 `TypeInterner.builtinDocOf`。
+    /// 名义类型与 `ClassThisTy` 读取 `NominalHeader.doc`，内建基础类型、`VArray`、`CPointer` 与 `RawArray` 读取 `TypeInterner.builtinDocOf`，
+    /// 内置目录类型声明（`SymbolKind.builtin_type`）读取 `DefEntry.doc`。
     doc: ?[]const u8 = null,
 };
 
@@ -202,6 +204,77 @@ fn lookupTypeParamName(db: *Database, tp: ids.TypeParamRef) ?[]const u8 {
         },
         .local => return null,
     }
+}
+
+/// 构造内置目录类型声明的 `TypeView`。
+///
+/// 泛型内置类型（`RawArray`、`VArray`、`CPointer`、`CFunc`）展示声明的构造形式（如 `CPointer<T>`），
+/// 泛型形参名称取自 `DefEntry.type_param_names`；`VArray` 的长度实参 `$N` 是值参数，不在这里的形参表中。
+/// `CString` 不是泛型，直接复用基础类型 `prim.cstring`。文档注释统一取自 `DefEntry.doc`。
+fn buildBuiltinTypeView(
+    db: *Database,
+    query_file: common.FileId,
+    def_id: DefId,
+    name: []const u8,
+    entry: *const pkg_state_mod.DefEntry,
+    kind: BuiltinType,
+) PlatformError!TypeView {
+    const fs = db.file_states.get(query_file) orelse return error.InvalidFileId;
+    const doc: ?[]const u8 = if (entry.doc) |d_id| db.strings.get(d_id) else null;
+
+    if (kind == .cstring) {
+        return .{
+            .id = TypeInterner.prim(.cstring),
+            .display = name,
+            .doc = doc,
+        };
+    }
+
+    const display = try formatBuiltinConstructor(fs.view_arena.allocator(), db, name, entry.type_param_names);
+    return .{
+        .id = try parametrizedBuiltinType(db, def_id, entry.type_param_names.len),
+        .display = display,
+        .nominal_def = def_id,
+        .doc = doc,
+    };
+}
+
+/// 按声明的类型形参名称格式化内置类型构造形式（如 `CPointer<T>`）；无形参时只返回 `name`。
+/// 结果分配于 `alloc`（通常为调用方文件的 `view_arena`）。
+fn formatBuiltinConstructor(
+    alloc: std.mem.Allocator,
+    db: *Database,
+    name: []const u8,
+    type_param_names: []const ids.InternedId,
+) PlatformError![]const u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(alloc);
+    try buf.appendSlice(alloc, name);
+    if (type_param_names.len > 0) {
+        try buf.append(alloc, '<');
+        for (type_param_names, 0..) |tp_name, i| {
+            if (i > 0) try buf.appendSlice(alloc, ", ");
+            try buf.appendSlice(alloc, db.strings.get(tp_name));
+        }
+        try buf.append(alloc, '>');
+    }
+    return buf.toOwnedSlice(alloc);
+}
+
+/// 驻留内置泛型类型以自身声明形参为实参的名义类型（如 `CPointer<T>`）。
+///
+/// 内置类型声明本身没有具体类型实参，这里不合成 `CPointer<Int64>` 之类具体类型。
+fn parametrizedBuiltinType(db: *Database, def_id: DefId, type_param_count: usize) PlatformError!TypeId {
+    const targs = try db.gpa.alloc(TypeId, type_param_count);
+    defer db.gpa.free(targs);
+    for (targs, 0..) |*targ, i| {
+        targ.* = try db.types.intern(.{ .type_param = .{
+            .owner = .{ .def = def_id },
+            .index = @intCast(i),
+        } });
+    }
+    const list = try db.types.internList(targs);
+    return try db.types.intern(.{ .nominal = .{ .def = def_id, .args = list } });
 }
 
 /// 构造可调用声明的 `FnSigView`（文本与切片分配于 `file` 的 `view_arena`）。
@@ -384,7 +457,13 @@ pub fn buildSymbolView(db: *Database, query_file: common.FileId, target: SymbolR
         .def => |def_id| {
             const entry = try db.getDef(def_id);
             const name = db.strings.get(entry.name);
-            const pkg_path = try formatPackagePath(db, va, def_id.pkg);
+            // 内置类型归类以 `DefEntry.builtin` 为唯一来源（由 `$builtin` 目录安装时写入）。
+            const builtin_kind = entry.builtin;
+            // 内置目录声明的包路径按 `std.core` 预导入展示（`$builtin` 含 `$`，无法被写入源码）。
+            const pkg_path = if (builtin_kind != null)
+                try formatPackagePath(db, va, db.types.known.std_core_pkg orelse def_id.pkg)
+            else
+                try formatPackagePath(db, va, def_id.pkg);
             const qn = if (entry.owner) |ow| blk: {
                 const ow_name = if (db.getDef(ow)) |oe| db.strings.get(oe.name) else |_| "";
                 break :blk try std.fmt.allocPrint(va, "{s}.{s}.{s}", .{ pkg_path, ow_name, name });
@@ -395,50 +474,55 @@ pub fn buildSymbolView(db: *Database, query_file: common.FileId, target: SymbolR
 
             var fn_sig_view: ?FnSigView = null;
             var alias_ref: ?DefId = null;
-            const sym_ty: TypeId = switch (entry.kind) {
-                .class_, .struct_, .enum_, .interface_ => blk: {
-                    const nh = db.nominalHeaderOf(def_id) catch break :blk TypeInterner.err_ty;
-                    const targs = try db.gpa.alloc(TypeId, nh.type_params.len);
-                    defer db.gpa.free(targs);
-                    for (nh.type_params, 0..) |tp, i| {
-                        targs[i] = try db.types.intern(.{ .type_param = tp });
-                    }
-                    const list = try db.types.internList(targs);
-                    break :blk try db.types.intern(.{ .nominal = .{ .def = def_id, .args = list } });
-                },
-                .type_alias => blk: {
-                    alias_ref = def_id;
-                    break :blk try db.typeAliasTargetOf(def_id);
-                },
-                .func_, .method, .constructor, .primary_ctor => blk: {
-                    const sig = db.callableHeaderSig(.{ .def = def_id }) catch break :blk TypeInterner.err_ty;
-                    const ret = try db.returnTypeOf(def_id);
-                    fn_sig_view = try buildFnSigView(db, query_file, entry.declared_vis, name, sig, ret);
-                    const p_tys = try db.gpa.alloc(TypeId, sig.params.len);
-                    defer db.gpa.free(p_tys);
-                    for (sig.params, 0..) |p, i| p_tys[i] = p.ty;
-                    const p_list = try db.types.internList(p_tys);
-                    break :blk try db.types.intern(.{ .func = .{ .params = p_list, .ret = ret, .is_cfunc = false } });
-                },
-                .enum_variant => blk: {
-                    if (db.callableHeaderSig(.{ .def = def_id })) |sig| {
-                        const ret = sig.explicit_ret orelse TypeInterner.err_ty;
+            const tv: TypeView = if (builtin_kind) |kind|
+                try buildBuiltinTypeView(db, query_file, def_id, name, entry, kind)
+            else not_builtin: {
+                const sym_ty: TypeId = switch (entry.kind) {
+                    .class_, .struct_, .enum_, .interface_ => blk: {
+                        const nh = db.nominalHeaderOf(def_id) catch break :blk TypeInterner.err_ty;
+                        const targs = try db.gpa.alloc(TypeId, nh.type_params.len);
+                        defer db.gpa.free(targs);
+                        for (nh.type_params, 0..) |tp, i| {
+                            targs[i] = try db.types.intern(.{ .type_param = tp });
+                        }
+                        const list = try db.types.internList(targs);
+                        break :blk try db.types.intern(.{ .nominal = .{ .def = def_id, .args = list } });
+                    },
+                    .type_alias => blk: {
+                        alias_ref = def_id;
+                        break :blk try db.typeAliasTargetOf(def_id);
+                    },
+                    .func_, .method, .constructor, .primary_ctor => blk: {
+                        const sig = db.callableHeaderSig(.{ .def = def_id }) catch break :blk TypeInterner.err_ty;
+                        const ret = try db.returnTypeOf(def_id);
                         fn_sig_view = try buildFnSigView(db, query_file, entry.declared_vis, name, sig, ret);
                         const p_tys = try db.gpa.alloc(TypeId, sig.params.len);
                         defer db.gpa.free(p_tys);
                         for (sig.params, 0..) |p, i| p_tys[i] = p.ty;
                         const p_list = try db.types.internList(p_tys);
                         break :blk try db.types.intern(.{ .func = .{ .params = p_list, .ret = ret, .is_cfunc = false } });
-                    } else |_| {
-                        break :blk db.varTypeOf(def_id) catch TypeInterner.err_ty;
-                    }
-                },
-                .prop => try db.propTypeOf(def_id),
-                .field, .variable, .constant => try db.varTypeOf(def_id),
-                else => TypeInterner.unit_ty,
+                    },
+                    .enum_variant => blk: {
+                        if (db.callableHeaderSig(.{ .def = def_id })) |sig| {
+                            const ret = sig.explicit_ret orelse TypeInterner.err_ty;
+                            fn_sig_view = try buildFnSigView(db, query_file, entry.declared_vis, name, sig, ret);
+                            const p_tys = try db.gpa.alloc(TypeId, sig.params.len);
+                            defer db.gpa.free(p_tys);
+                            for (sig.params, 0..) |p, i| p_tys[i] = p.ty;
+                            const p_list = try db.types.internList(p_tys);
+                            break :blk try db.types.intern(.{ .func = .{ .params = p_list, .ret = ret, .is_cfunc = false } });
+                        } else |_| {
+                            break :blk db.varTypeOf(def_id) catch TypeInterner.err_ty;
+                        }
+                    },
+                    .prop => try db.propTypeOf(def_id),
+                    .field, .variable, .constant => try db.varTypeOf(def_id),
+                    else => TypeInterner.unit_ty,
+                };
+
+                break :not_builtin try buildTypeView(db, query_file, sym_ty, alias_ref);
             };
 
-            const tv = try buildTypeView(db, query_file, sym_ty, alias_ref);
             return .{
                 .target = target,
                 .kind = entry.kind,
@@ -471,4 +555,49 @@ pub fn resolveDefLocation(db: *Database, def_id: DefId, entry: *const pkg_state_
         return prov.vtable.materializeHeaderSource(prov.ptr, db, def_id);
     }
     return null;
+}
+
+test "内置目录类型声明的符号视图：std.core 限定名、构造形式与 DefEntry 文档" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const fid = try db.addWorkspaceFile("/builtin/view/symbol.cj", "func f(): Unit {}\n", .{});
+    const known = db.types.known;
+
+    const cpointer = try buildSymbolView(&db, fid, .{ .def = known.cpointer_type.? });
+    try std.testing.expectEqual(SymbolKind.builtin_type, cpointer.kind);
+    try std.testing.expectEqualStrings("CPointer", cpointer.name);
+    try std.testing.expectEqualStrings("std.core.CPointer", cpointer.qualified_name);
+    try std.testing.expectEqualStrings("CPointer<T>", cpointer.type_view.display);
+    try std.testing.expectEqual(@as(?Location, null), cpointer.def_location);
+    try std.testing.expectEqualStrings(
+        db.strings.get((try db.getDef(known.cpointer_type.?)).doc.?),
+        cpointer.doc.?,
+    );
+    try std.testing.expectEqualStrings(cpointer.doc.?, cpointer.type_view.doc.?);
+    try std.testing.expectEqual(@as(?DefId, known.cpointer_type), cpointer.type_view.nominal_def);
+
+    const raw_array = try buildSymbolView(&db, fid, .{ .def = known.raw_array_type.? });
+    try std.testing.expectEqualStrings("std.core.RawArray", raw_array.qualified_name);
+    try std.testing.expectEqualStrings("RawArray<T>", raw_array.type_view.display);
+
+    const varray = try buildSymbolView(&db, fid, .{ .def = known.varray_type.? });
+    try std.testing.expectEqualStrings("std.core.VArray", varray.qualified_name);
+    try std.testing.expectEqualStrings("VArray<T>", varray.type_view.display);
+
+    const cfunc = try buildSymbolView(&db, fid, .{ .def = known.cfunc_type.? });
+    try std.testing.expectEqualStrings("std.core.CFunc", cfunc.qualified_name);
+    try std.testing.expectEqualStrings("CFunc<T>", cfunc.type_view.display);
+
+    // `CString` 不是泛型：直接落在基础类型 `prim.cstring` 上，展示名保持声明名
+    const cstring = try buildSymbolView(&db, fid, .{ .def = known.cstring_type.? });
+    try std.testing.expectEqualStrings("std.core.CString", cstring.qualified_name);
+    try std.testing.expectEqualStrings("CString", cstring.type_view.display);
+    try std.testing.expectEqual(TypeInterner.prim(.cstring), cstring.type_view.id);
+    try std.testing.expectEqual(@as(?DefId, null), cstring.type_view.nominal_def);
+    try std.testing.expectEqualStrings(
+        db.strings.get((try db.getDef(known.cstring_type.?)).doc.?),
+        cstring.doc.?,
+    );
 }

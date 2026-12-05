@@ -81,7 +81,14 @@ fn isCTypeDepth(db: *Database, ty: TypeId, depth: u32) PlatformError!bool {
                 if (DefId.eql(n.def, ct)) break :blk true;
             }
             // `@C` 修饰的 `struct` 与 `CFunc` 同为 `CType` 约束的复杂类型成员
-            const nh = db.nominalHeaderOf(n.def) catch break :blk false;
+            const nh = db.nominalHeaderOf(n.def) catch {
+                // 包的声明头按登记顺序逐个消解：引用同包后置声明的 `CPointer<@C struct>`
+                // 会早于该 struct 的 `NominalHeader` 构建，此时回退读同源的 `DefFlags.is_c`
+                // （`NominalHeader.is_c_type` 即由 `entry.flags.is_c` 赋值）；只对 struct 生效，
+                // 不放宽非 `@C` 普通 class 的拒绝。
+                const de = db.getDef(n.def) catch break :blk false;
+                break :blk de.kind == .struct_ and de.flags.is_c;
+            };
             break :blk nh.is_c_type;
         },
         else => false,

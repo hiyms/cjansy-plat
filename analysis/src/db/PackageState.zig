@@ -95,6 +95,84 @@ pub const DefFlags = packed struct(u16) {
     }
 };
 
+/// 编译器直接创建的内置类型种类（由不可变内置目录声明，`DefId` 固定）。
+pub const BuiltinType = enum(u8) {
+    raw_array,
+    varray,
+    cpointer,
+    cstring,
+    cfunc,
+};
+
+/// 编译标记产生的调用约定。
+pub const CallingConvention = enum(u8) {
+    /// 未指定调用约定。
+    none,
+    /// C 调用约定（`@CallingConv[CDECL]`）。
+    cdecl,
+};
+
+/// 编译标记产生的数值溢出策略；`default` 表示声明未附加 `@Overflow*`。
+pub const OverflowStrategy = enum(u8) {
+    default,
+    throwing,
+    wrapping,
+    saturating,
+};
+
+/// `@Deprecated` 记录的消息、生效版本与是否按错误处理。
+pub const DeprecatedInfo = struct {
+    /// 废弃提示消息；`@Deprecated` 未给出字符串实参时为 `null`。
+    message: ?InternedId = null,
+    /// 生效版本号文本（`x.y.z`）；未给出 `since` 实参时为 `null`。
+    since: ?InternedId = null,
+    /// `strict: true` 时引用该声明按错误处理。
+    strict: bool = false,
+};
+
+/// `std.core.AnnotationKind` 成员在 `AnnotationMeta.annotation_targets` 位掩码中的位序。
+pub const AnnotationTarget = enum(u4) {
+    type,
+    parameter,
+    init,
+    member_property,
+    member_function,
+    member_variable,
+    enum_constructor,
+    global_function,
+    global_variable,
+    extension,
+};
+
+/// 自定义注解允许全部使用位置的位掩码，即 `@Annotation` 省略 `target` 实参时的取值。
+pub const annotation_targets_all: u16 = 0xFFFF;
+
+/// 返回 `target` 在 `AnnotationMeta.annotation_targets` 中对应的单比特掩码。
+pub inline fn annotationTargetMask(target: AnnotationTarget) u16 {
+    return @as(u16, 1) << @backingInt(target);
+}
+
+/// 声明上编译标记产生的元数据。
+///
+/// 由 `resolve/package.zig` 在登记 `DefEntry` 时按 `common.Annotation.builtin` 填充；未附加注解的声明保持默认值。
+/// `is_intrinsic` 与 `is_annotation_class` 有生产读者；其余字段是登记阶段捕获的预留数据，
+/// 当前不参与诊断或常量求值。
+pub const AnnotationMeta = struct {
+    is_intrinsic: bool = false,
+    is_fast_native: bool = false,
+    is_frozen: bool = false,
+    is_const_safe: bool = false,
+    /// 是否由 `@Annotation` 修饰的自定义注解类。
+    is_annotation_class: bool = false,
+    calling_conv: CallingConvention = .none,
+    overflow: OverflowStrategy = .default,
+    deprecated: ?DeprecatedInfo = null,
+    /// 自定义注解类允许的使用位置位掩码；仅 `is_annotation_class` 为真时有意义。
+    annotation_targets: u16 = 0,
+    /// `@Attribute` 登记的属性名；切片由 `PackageState.arena` 分配。
+    attrs: []const InternedId = &.{},
+};
+
 /// 包级声明对象记录（顶层声明、类型成员、构造器、枚举构造器、`extend` 块）。
 pub const DefEntry = struct {
     id: DefId,
@@ -123,6 +201,10 @@ pub const DefEntry = struct {
     /// 宏定义的形参个数；其他符号为 `0`。同名宏重载按它区分：带属性时取 2 个形参的版本，
     /// 否则取 1 个形参的版本（`cangjie_compiler` 的 `MACRO_ATTR_ARGS` / `MACRO_COMMON_ARGS`）。
     macro_params: u8 = 0,
+    /// 内置目录声明的内置类型归类；非内置类型声明为 `null`。
+    builtin: ?BuiltinType = null,
+    /// 声明上编译标记产生的元数据；未附加注解的声明保持 `.{}`。
+    annotation: AnnotationMeta = .{},
 };
 
 /// 泛型 `where` 约束上界签名（不含绝对字节区间，定位源码位置时通过 `DefOrigin` 从当前版本 `LoweredFile` 按约束下标读取）。

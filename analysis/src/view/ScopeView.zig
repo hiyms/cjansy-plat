@@ -175,6 +175,73 @@ pub const ScopeView = struct {
             }
         }
 
+        // 5. `std.core` 预导入中的内置目录顶层类型：目录包 `$builtin` 不可导入，
+        //    其类型按逻辑包 `std.core` 暴露；已在源码 `std.core` 声明中的同名符号优先。
+        if (db.types.known.std_core_pkg) |core_pkg| {
+            var in_core_prelude = core_pkg == rd.pkg_id;
+            for (rd.glob_import_pkgs) |gp| {
+                if (gp == core_pkg) {
+                    in_core_prelude = true;
+                    break;
+                }
+            }
+            if (in_core_prelude) {
+                try queries_mod.appendBuiltinCatalogTypeCompletions(db, alloc, &out, rd.pkg_id, "");
+            }
+        }
+
         return out.toOwnedSlice(alloc);
     }
 };
+
+test "std.core 预导入可见符号包含内置目录类型名且源码同名声明优先" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\public struct CPointer {
+        \\    public func mark(): Unit {}
+        \\}
+        \\
+        \\func f(): Unit {
+        \\    let value = 1
+        \\    let _ = value
+        \\}
+    ;
+    const fid = try db.addWorkspaceFile("/builtin/view/scope.cj", src, .{});
+    const offset: u32 = @intCast(std.mem.indexOf(u8, src, "let value").? + "let ".len);
+    const scope = (try db.scopeAt(fid, offset)) orelse return error.TestUnexpectedResult;
+    const candidates = try scope.collectVisibleSymbols(gpa, offset);
+    defer gpa.free(candidates);
+
+    var cpointer_count: usize = 0;
+    var cpointer_kind: ?ids.SymbolKind = null;
+    var has_cstring = false;
+    var has_cfunc = false;
+    var has_varray = false;
+    var has_raw_array = false;
+    for (candidates) |cand| {
+        if (std.mem.eql(u8, cand.label, "CPointer")) {
+            cpointer_count += 1;
+            cpointer_kind = cand.kind;
+        } else if (std.mem.eql(u8, cand.label, "CString")) {
+            has_cstring = true;
+        } else if (std.mem.eql(u8, cand.label, "CFunc")) {
+            has_cfunc = true;
+        } else if (std.mem.eql(u8, cand.label, "VArray")) {
+            has_varray = true;
+        } else if (std.mem.eql(u8, cand.label, "RawArray")) {
+            has_raw_array = true;
+        }
+    }
+
+    // 源码 `CPointer` 声明优先，内置目录同名类型不重复出现
+    try std.testing.expectEqual(@as(usize, 1), cpointer_count);
+    try std.testing.expectEqual(ids.SymbolKind.struct_, cpointer_kind.?);
+    try std.testing.expect(has_cstring);
+    try std.testing.expect(has_cfunc);
+    // `VArray` 是类型关键字；`RawArray` 默认只在 `std.core` 包内可见
+    try std.testing.expect(!has_varray);
+    try std.testing.expect(!has_raw_array);
+}

@@ -18,6 +18,7 @@ const access_mod = @import("access.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const when_mod = @import("../platform/When.zig");
 const literal_mod = @import("../typeck/literal.zig");
+const builtin_type_mod = @import("../typeck/builtin_type.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
 
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
@@ -206,7 +207,16 @@ const FileResolver = struct {
             .varray => |v| {
                 const elem = try self.resolveTypeNode(item_id, v.elem);
                 if (literal_mod.parseIntegerMagnitude(v.size)) |mag| {
-                    if (mag <= @as(u128, @intCast(std.math.maxInt(i64)))) {
+                    if (builtin_type_mod.isValidVArrayLength(mag)) {
+                        if (!try builtin_type_mod.isValidVArrayElement(self.db, elem)) {
+                            try self.diagnostics.append(self.arena, .{
+                                .file = self.file,
+                                .range = v.range,
+                                .severity = .err,
+                                .source = .typeck,
+                                .message = "VArray 元素类型不能包含引用类型、枚举、普通 Lambda 或未实例化泛型",
+                            });
+                        }
                         ty = try self.db.types.intern(.{ .varray = .{ .elem = elem, .len = @intCast(mag) } });
                     } else {
                         try self.diagnostics.append(self.arena, .{

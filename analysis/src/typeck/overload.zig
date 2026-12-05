@@ -13,6 +13,7 @@ const file_state_mod = @import("../db/FileState.zig");
 const pkg_state_mod = @import("../db/PackageState.zig");
 const scope_mod = @import("../resolve/scope.zig");
 const access_mod = @import("../resolve/access.zig");
+const builtin_catalog_mod = @import("../builtin/Catalog.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const subtype_mod = @import("subtype.zig");
 const solver_mod = @import("solver.zig");
@@ -151,11 +152,14 @@ pub fn resolveCallOverload(
     // 构造完整实参列表（未标注形参的 Lambda、空数组字面量与需上下文窄化的数组字面量延迟到形参匹配或重检阶段）
     const total_args = req.args.len + @as(usize, if (req.trailing_lambda != null) 1 else 0);
     const arg_tys = try scratch.alloc(TypeId, total_args);
+    // 各实参的基类型（`inout` 包装前），供胜出后校验 `inout` 操作数使用。
+    const arg_base_tys = try scratch.alloc(TypeId, total_args);
     // 初始综合时抑制诊断的上下文相关实参下标；调用无匹配时再以诊断启用状态重检。
     var deferred_args: std.ArrayListUnmanaged(usize) = .empty;
     if (req.precomputed_arg_tys) |pre| {
         for (0..total_args) |i| {
             arg_tys[i] = if (i < pre.len) pre[i] else TypeInterner.err_ty;
+            arg_base_tys[i] = arg_tys[i];
         }
     } else {
         for (req.args, 0..) |arg, i| {
@@ -174,6 +178,7 @@ pub fn resolveCallOverload(
                 try deferred_args.append(scratch, i);
                 break :blk try probeSuppressedType(checker, arg.value);
             } else try checker.synthExpr(arg.value, .expr_arg);
+            arg_base_tys[i] = base_ty;
             arg_tys[i] = if (arg.is_inout) try inoutArgType(db, base_ty) else base_ty;
         }
         if (req.trailing_lambda) |tl| {
@@ -183,6 +188,7 @@ pub fn resolveCallOverload(
                 try deferred_args.append(scratch, req.args.len);
                 break :blk try probeSuppressedType(checker, tl);
             } else try checker.synthExpr(tl, .expr_arg);
+            arg_base_tys[req.args.len] = arg_tys[req.args.len];
         }
     }
 
@@ -252,7 +258,7 @@ pub fn resolveCallOverload(
         if (legals.items.len == 1) {
             const best = legals.items[0];
             const final_ret = try finalizeCandidateReturn(checker, best);
-            try recheckCallArguments(checker, req, best, arg_tys);
+            try recheckCallArguments(checker, req, best, arg_tys, arg_base_tys);
             return .{ .resolved = .{
                 .target = best.cand.ref,
                 .type_args = best.type_args,
@@ -276,7 +282,7 @@ pub fn resolveCallOverload(
         const best_opt = try selectMostSpecific(db, req.file, req.receiver_ty, legals.items);
         if (best_opt) |best| {
             const final_ret = try finalizeCandidateReturn(checker, best);
-            try recheckCallArguments(checker, req, best, arg_tys);
+            try recheckCallArguments(checker, req, best, arg_tys, arg_base_tys);
             return .{ .resolved = .{
                 .target = best.cand.ref,
                 .type_args = best.type_args,
@@ -1284,13 +1290,20 @@ fn finalizeCandidateReturn(checker: *checker_mod.ItemChecker, best: MatchedCandi
     return out;
 }
 
-/// 唯一胜出后仅对需要上下文窄化或参数注入的实参执行重检，避免对已定型的嵌套调用产生重复诊断与指数级重算。
+/// 唯一胜出后校验 `inout` 实参的操作数，并仅对需要上下文窄化或参数注入的实参执行重检，
+/// 避免对已定型的嵌套调用产生重复诊断与指数级重算。
 fn recheckCallArguments(
     checker: *checker_mod.ItemChecker,
     req: CallResolveRequest,
     best: MatchedCandidate,
     arg_tys: []const TypeId,
+    arg_base_tys: []const TypeId,
 ) PlatformError!void {
+    // `inout` 操作数的约束与候选无关，每个 `is_inout` 实参只检查一次（`arg_tys` 已被包装为指针类型）。
+    for (req.args, 0..) |arg, i| {
+        if (!arg.is_inout or i >= arg_base_tys.len) continue;
+        try checker.checkInoutOperand(arg.value, arg_base_tys[i]);
+    }
     for (req.args, 0..) |arg, i| {
         if (arg.value.* == .tuple_lit) {
             const p_unboxed = checker.db.types.unboxOption(best.inst_param_tys[i]);
@@ -1330,7 +1343,7 @@ fn needsContextualRecheck(checker: *checker_mod.ItemChecker, expr: *const common
 fn isContextualArgExpr(checker: *checker_mod.ItemChecker, expr: *const common.HirExpr) bool {
     return switch (expr.*) {
         .lambda, .array_lit, .tuple_lit, .if_expr, .match_expr => true,
-        .call => isGenericCtorCall(checker, expr) or isBuiltinCPointerConversionCall(checker, expr),
+        .call => isGenericCtorCall(checker, expr) or isBuiltinContextualCtorCall(checker, expr),
         else => false,
     };
 }
@@ -1362,9 +1375,11 @@ fn isGenericCtorCall(checker: *checker_mod.ItemChecker, expr: *const common.HirE
     return false;
 }
 
-/// 判定表达式是否为无显式类型实参的内建 `CPointer(expr)` 转换调用；
-/// 其元素类型由外层形参（`CPointer<T>`）提供。
-fn isBuiltinCPointerConversionCall(checker: *checker_mod.ItemChecker, expr: *const common.HirExpr) bool {
+/// 判定表达式是否为无显式类型实参、且元素类型实参可由外层形参补全的内建类型构造调用
+/// （`CPointer(x)` 与 `RawArray(...)`）：其元素类型由外层形参（`CPointer<T>` / `RawArray<T>`）提供。
+///
+/// 种类按 `$builtin` 目录的 `type_specs` 判定，不依赖逐个名称的比较。
+fn isBuiltinContextualCtorCall(checker: *checker_mod.ItemChecker, expr: *const common.HirExpr) bool {
     const c = switch (expr.*) {
         .call => |call| call,
         else => return false,
@@ -1375,9 +1390,15 @@ fn isBuiltinCPointerConversionCall(checker: *checker_mod.ItemChecker, expr: *con
     };
     if (p.segments.len != 1) return false;
     const seg = p.segments[0];
-    if (seg.name.is_raw or !std.mem.eql(u8, seg.name.text, "CPointer") or seg.type_args.len != 0) return false;
+    if (seg.name.is_raw or seg.type_args.len != 0) return false;
     const key: common.HirKey = .{ .item = checker.global_item.item, .hir = p.id };
-    return checker.resolve_data.early_bindings.get(key) == null and checker.resolve_data.early_overloads.get(key) == null;
+    if (checker.resolve_data.early_bindings.get(key) != null) return false;
+    if (checker.resolve_data.early_overloads.get(key) != null) return false;
+    const kind = builtin_catalog_mod.typeKindByName(seg.name.text) orelse return false;
+    return switch (kind) {
+        .cpointer, .raw_array => true,
+        .varray, .cstring, .cfunc => false,
+    };
 }
 
 /// 判定声明是否为泛型类/结构/枚举的构造器（含枚举变体）；返回其所属类型是否声明了类型形参。

@@ -427,6 +427,8 @@ pub const SymbolKind = enum(u8) {
     type_param,
     macro_,
     extend_,
+    /// 内置目录声明的编译器内置类型（`RawArray`、`VArray`、`CPointer`、`CString`、`CFunc`）。
+    builtin_type,
 };
 
 /// 标识符引用性质（区分读写、调用与类型引用）。

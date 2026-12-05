@@ -17,6 +17,7 @@ const when_mod = @import("../platform/When.zig");
 const access_mod = @import("access.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
 const subtype_mod = @import("../typeck/subtype.zig");
+const builtin_type_mod = @import("../typeck/builtin_type.zig");
 const literal_mod = @import("../typeck/literal.zig");
 
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
@@ -2307,9 +2308,14 @@ pub const TypeResolveResult = union(enum) {
     err_silent,
     this_outside_type,
     invalid_varray_size,
+    invalid_varray_element,
     invalid_raw_array_args,
     invalid_cpointer_args,
+    invalid_cpointer_element,
     invalid_cfunc_args,
+    invalid_cfunc_param,
+    invalid_cfunc_ret_varray,
+    invalid_cfunc_ctype,
     unexpected_type_args,
     wrong_type_arg_count,
     not_a_type,
@@ -2330,9 +2336,14 @@ pub const TypeResolveResult = union(enum) {
             .ok, .err_silent => null,
             .this_outside_type => "This 类型只能出现在类型或 extend 声明内部",
             .invalid_varray_size => "VArray 长度必须为合法非负整数",
+            .invalid_varray_element => "VArray 元素类型不能包含引用类型、枚举、普通 Lambda 或未实例化泛型",
             .invalid_raw_array_args => "RawArray 必须恰好包含 1 个类型实参",
             .invalid_cpointer_args => "CPointer 必须恰好包含 1 个类型实参",
+            .invalid_cpointer_element => "CPointer 的元素类型必须满足 CType 约束且不能为 Float16",
             .invalid_cfunc_args => "CFunc 必须恰好包含 1 个函数类型实参",
+            .invalid_cfunc_param => "CFunc 的形参类型不能为 Unit 或局部类型且必须满足 CType 约束",
+            .invalid_cfunc_ret_varray => "CFunc 的返回类型不能为 VArray",
+            .invalid_cfunc_ctype => "CFunc 的形参与返回类型必须满足 CType 约束",
             .unexpected_type_args => "非泛型类型不允许提供类型实参",
             .wrong_type_arg_count => "泛型类型实参个数与声明不匹配",
             .not_a_type => "该标识符不是类型声明",
@@ -2473,7 +2484,7 @@ pub fn resolveHirTypeInEnv(env: *const TypeResolveEnv, ht: *const common.HirType
         .varray => |va| blk: {
             const elem = try resolveHirTypeInEnv(env, va.elem);
             const mag = literal_mod.parseIntegerMagnitude(va.size) orelse break :blk TypeInterner.err_ty;
-            if (mag > @as(u128, @intCast(std.math.maxInt(i64)))) break :blk TypeInterner.err_ty;
+            if (!builtin_type_mod.isValidVArrayLength(mag)) break :blk TypeInterner.err_ty;
             break :blk try env.db.types.intern(.{ .varray = .{ .elem = elem, .len = @intCast(mag) } });
         },
         .path => |p| blk: {
@@ -2511,29 +2522,13 @@ pub fn resolvePathTypeSingleLayer(
 ) PlatformError!TypeResolveResult {
     if (p.segments.len == 0) return .err_silent;
     const first = p.segments[0];
+    const first_id = try env.db.strings.intern(first.name.text);
 
     // 1. 单段内建关键字与特殊互操作泛型
     if (p.segments.len == 1 and !first.name.is_raw) {
         if (PrimKind.fromKeyword(first.name.text)) |pk| {
             if (resolved_args.len > 0) return .unexpected_type_args;
             return .{ .ok = TypeInterner.prim(pk) };
-        }
-        if (std.mem.eql(u8, first.name.text, "CPointer")) {
-            if (resolved_args.len != 1) return .invalid_cpointer_args;
-            if (resolved_args[0] == TypeInterner.err_ty) return .err_silent;
-            return .{ .ok = try env.db.types.intern(.{ .cpointer = resolved_args[0] }) };
-        }
-        if (std.mem.eql(u8, first.name.text, "RawArray")) {
-            if (resolved_args.len != 1) return .invalid_raw_array_args;
-            if (resolved_args[0] == TypeInterner.err_ty) return .err_silent;
-            return .{ .ok = try env.db.types.internRawArray(resolved_args[0]) };
-        }
-        if (std.mem.eql(u8, first.name.text, "CFunc")) {
-            if (resolved_args.len != 1) return .invalid_cfunc_args;
-            if (resolved_args[0] == TypeInterner.err_ty) return .err_silent;
-            if (env.db.types.get(resolved_args[0]) != .func) return .invalid_cfunc_args;
-            const fd = env.db.types.get(resolved_args[0]).func;
-            return .{ .ok = try env.db.types.intern(.{ .func = .{ .params = fd.params, .ret = fd.ret, .is_cfunc = true } }) };
         }
         if (std.mem.eql(u8, first.name.text, "This")) {
             if (resolved_args.len > 0) return .unexpected_type_args;
@@ -2542,9 +2537,44 @@ pub fn resolvePathTypeSingleLayer(
             else
                 .this_outside_type;
         }
+        // 用户声明与导入优先于内置名称，避免内置目录遮蔽同名的用户符号。
+        const shadow = try lookupTypeDefDetailedInEnv(env, first_id);
+        if (shadow.def == null and !shadow.non_type and !shadow.inaccessible) {
+            if (env.db.builtinTypeDefByName(first.name.text)) |builtin_def| {
+                if (try env.db.builtinTypeVisible(builtin_def, env.pkg_state.pkg_id)) {
+                    const builtin_entry = try env.db.getDef(builtin_def);
+                    switch (builtin_entry.builtin.?) {
+                        .raw_array => {
+                            if (resolved_args.len != 1) return .invalid_raw_array_args;
+                            if (resolved_args[0] == TypeInterner.err_ty) return .err_silent;
+                            return .{ .ok = try env.db.types.internRawArray(resolved_args[0]) };
+                        },
+                        .cpointer => {
+                            if (resolved_args.len != 1) return .invalid_cpointer_args;
+                            if (resolved_args[0] == TypeInterner.err_ty) return .err_silent;
+                            if (!try builtin_type_mod.isValidCPointerElement(env.db, resolved_args[0])) return .invalid_cpointer_element;
+                            return .{ .ok = try env.db.types.intern(.{ .cpointer = resolved_args[0] }) };
+                        },
+                        .cfunc => {
+                            if (resolved_args.len != 1) return .invalid_cfunc_args;
+                            if (resolved_args[0] == TypeInterner.err_ty) return .err_silent;
+                            if (env.db.types.get(resolved_args[0]) != .func) return .invalid_cfunc_args;
+                            if (try builtin_type_mod.cfuncViolation(env.db, resolved_args[0])) |violation| {
+                                return switch (violation) {
+                                    .param_unit, .param_local => .invalid_cfunc_param,
+                                    .ret_varray => .invalid_cfunc_ret_varray,
+                                    .param_not_ctype, .ret_not_ctype => .invalid_cfunc_ctype,
+                                };
+                            }
+                            const fd = env.db.types.get(resolved_args[0]).func;
+                            return .{ .ok = try env.db.types.intern(.{ .func = .{ .params = fd.params, .ret = fd.ret, .is_cfunc = true } }) };
+                        },
+                        .varray, .cstring => {},
+                    }
+                }
+            }
+        }
     }
-
-    const first_id = try env.db.strings.intern(first.name.text);
 
     // 2. 单段：优先查找泛型形参
     if (p.segments.len == 1) {

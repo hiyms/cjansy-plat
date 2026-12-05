@@ -22,6 +22,7 @@ const literal_mod = @import("literal.zig");
 const overload_mod = @import("overload.zig");
 const lambda_mod = @import("lambda.zig");
 const builtin_expr_mod = @import("builtin_expr.zig");
+const builtin_type_mod = @import("builtin_type.zig");
 
 const AccessContext = ids.AccessContext;
 const Database = db_mod.Database;
@@ -933,10 +934,10 @@ pub const ItemChecker = struct {
                     if (va.args.len == 1 and va.trailing_lambda == null) {
                         const arg = va.args[0];
                         if (arg.name) |an| {
-                            if (std.mem.eql(u8, an.text, "repeat") or std.mem.eql(u8, an.text, "item")) {
+                            if (std.mem.eql(u8, an.text, "repeat")) {
                                 _ = try self.checkExpr(arg.value, elem_ty);
                             } else {
-                                try self.emitDiag(an.range, .err, "VArray 构造器不识别该命名实参");
+                                try self.emitDiag(an.range, .err, "VArray 构造器只接受命名实参 repeat");
                                 _ = try self.synthExpr(arg.value, .expr_arg);
                             }
                         } else {
@@ -945,7 +946,7 @@ pub const ItemChecker = struct {
                     } else if (va.args.len == 0 and va.trailing_lambda != null) {
                         _ = try self.checkExpr(va.trailing_lambda.?, init_fn_ty);
                     } else {
-                        try self.emitDiag(va.range, .err, "VArray 构造器实参个数不合法");
+                        try self.emitDiag(va.range, .err, "VArray 构造器只接受一个实参");
                         for (va.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
                         if (va.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
                     }
@@ -2641,6 +2642,28 @@ pub const ItemChecker = struct {
                 }
                 return inst_target;
             },
+            .func => |f| {
+                // `type F = CFunc<(A) -> B>` 的别名调用等价于 `CFunc` 构造器：恰好 1 个 CPointer 位置实参；
+                // 普通函数类型别名的调用仍不受支持。
+                if (!f.is_cfunc) {
+                    try self.emitDiag(c.callee.range(), .err, "目标类型别名不支持直接调用");
+                    for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
+                    if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
+                    return TypeInterner.err_ty;
+                }
+                if (c.args.len != 1 or c.args[0].name != null or c.trailing_lambda != null) {
+                    try self.emitDiag(c.range, .err, "CFunc 构造器必须恰好提供 1 个 CPointer 实参");
+                    try self.synthArgsOfFailedCall(c);
+                    return TypeInterner.err_ty;
+                }
+                const arg_ty = try db.types.replaceIdeal(try self.synthExpr(c.args[0].value, .expr_arg));
+                if (arg_ty != TypeInterner.err_ty and db.types.get(arg_ty) != .cpointer) {
+                    try self.emitDiag(c.args[0].range, .err, "CFunc 构造器实参必须是 CPointer");
+                }
+                try self.recordLateRef(c.id, c.callee.range(), .{ .def = alias_def }, .call);
+                if (expected) |exp| try self.checkAssignable(c.range, inst_target, exp);
+                return inst_target;
+            },
             .nominal => |nom| {
                 const de = db.getDef(nom.def) catch return TypeInterner.err_ty;
                 if (de.kind == .class_ or de.kind == .struct_) {
@@ -2673,6 +2696,269 @@ pub const ItemChecker = struct {
             .prim => |pk| if (pk == .cstring) TypeInterner.uint8_ty else null,
             else => null,
         };
+    }
+
+    /// 从期望类型（剥离 `Option`）中推导 `RawArray` 的元素类型。
+    fn rawArrayElemOfExpected(self: *ItemChecker, expected: ?TypeId) ?TypeId {
+        const exp = expected orelse return null;
+        const unboxed = self.db.types.unboxOption(exp);
+        return switch (self.db.types.get(unboxed)) {
+            .raw_array => |elem| elem,
+            else => null,
+        };
+    }
+
+    /// 校验 `inout` 实参的操作数与类型：必须为可写变量，类型满足 `CType` 约束且不能为 `CString`。
+    ///
+    /// 对应编译器 `ChkInoutFuncArg` / `ChkInoutRefExpr` 的基本约束；成员访问的容器可变性由既有
+    /// 赋值可写性检查覆盖，本函数只拒绝明显非变量的操作数与不满足约束的类型。
+    ///
+    /// 指针内存约定：`expr` 与 `ty` 仅作只读借用，不转移所有权。
+    pub fn checkInoutOperand(self: *ItemChecker, expr: *const common.HirExpr, ty: TypeId) PlatformError!void {
+        const db = self.db;
+        if (ty == TypeInterner.err_ty) return;
+        switch (expr.*) {
+            .path => |p| if (p.segments.len == 1) {
+                const key: common.HirKey = .{ .item = self.global_item.item, .hir = p.id };
+                var mutable = false;
+                if (self.resolve_data.early_bindings.get(key)) |sym| switch (sym) {
+                    .local => |id| {
+                        if (self.resolve_data.getLocal(id.idx)) |loc| mutable = loc.is_mut;
+                    },
+                    .def => |d| {
+                        if (db.getDef(d)) |de| mutable = de.flags.is_mut else |_| {}
+                    },
+                    else => {},
+                };
+                if (!mutable) {
+                    try self.emitDiag(expr.range(), .err, "'inout' 只能修饰用 'var' 定义的变量");
+                    return;
+                }
+            },
+            .int_lit, .float_lit, .string_lit, .rune_lit, .bool_lit, .unit_lit, .lambda, .call, .binary, .unary, .if_expr, .match_expr, .array_lit, .tuple_lit, .spawn, .try_expr, .synchronized, .range_expr, .block, .quote, .str_interp => {
+                try self.emitDiag(expr.range(), .err, "'inout' 只能修饰变量");
+                return;
+            },
+            else => {},
+        }
+        if (!try subtype_mod.isCType(db, ty)) {
+            try self.emitDiag(expr.range(), .err, "'inout' 操作数的类型必须满足 CType 约束");
+            return;
+        }
+        if (db.types.get(ty) == .prim and db.types.get(ty).prim == .cstring) {
+            try self.emitDiag(expr.range(), .err, "'inout' 操作数不能为 CString");
+        }
+    }
+
+    /// 构造 `(Int64) -> ret` 的初始化函数类型。
+    fn initFnTy(self: *ItemChecker, ret: TypeId) PlatformError!TypeId {
+        return self.db.types.intern(.{ .func = .{
+            .params = try self.db.types.internList(&.{TypeInterner.int64_ty}),
+            .ret = ret,
+            .is_cfunc = false,
+        } });
+    }
+
+    /// 判定函数类型是否为单 `Int64` 形参的初始化函数。
+    fn isInitFnType(self: *ItemChecker, ty: TypeId) bool {
+        const data = self.db.types.get(ty);
+        if (data != .func) return false;
+        const params = self.db.types.getList(data.func.params);
+        return params.len == 1 and params[0] == TypeInterner.int64_ty;
+    }
+
+    /// 从 `Array<T>` 或实现 `Collection<T>` 的实参类型提取元素类型。
+    fn collectionElemOfType(self: *ItemChecker, ty: TypeId) PlatformError!?TypeId {
+        const db = self.db;
+        if (db.types.get(ty) == .nominal) {
+            const nom = db.types.get(ty).nominal;
+            if (db.types.known.array_struct) |arr_def| {
+                if (DefId.eql(nom.def, arr_def)) {
+                    const args = db.types.getList(nom.args);
+                    if (args.len == 1) return args[0];
+                }
+            }
+        }
+        const coll_def = db.types.known.collection_iface orelse return null;
+        const promoted = try subtype_mod.promote(db, db.gpa, self.global_item.file, ty, coll_def);
+        defer db.gpa.free(promoted);
+        for (promoted) |p| {
+            if (db.types.get(p) != .nominal) continue;
+            const nom = db.types.get(p).nominal;
+            if (!DefId.eql(nom.def, coll_def)) continue;
+            const args = db.types.getList(nom.args);
+            if (args.len == 1) return args[0];
+        }
+        return null;
+    }
+
+    /// 检查 `RawArray<T>(...)` 构造调用：空构造、`size + repeat/位置实参` 与集合构造。
+    fn checkRawArrayCtor(
+        self: *ItemChecker,
+        c: *const common.CallExpr,
+        explicit_targs: []const TypeId,
+        expected: ?TypeId,
+    ) PlatformError!TypeId {
+        const db = self.db;
+        if (explicit_targs.len > 1) {
+            try self.emitDiag(c.range, .err, "RawArray 构造调用最多提供 1 个类型实参");
+            try self.synthArgsOfFailedCall(c);
+            return TypeInterner.err_ty;
+        }
+        var elem_ty: ?TypeId = if (explicit_targs.len == 1) explicit_targs[0] else self.rawArrayElemOfExpected(expected);
+        if (elem_ty == TypeInterner.err_ty) return TypeInterner.err_ty;
+
+        const total_args = c.args.len + @as(usize, if (c.trailing_lambda != null) 1 else 0);
+        switch (total_args) {
+            0 => {
+                const elem = elem_ty orelse {
+                    try self.emitDiag(c.range, .err, "无法从上下文推导 RawArray 的元素类型");
+                    return TypeInterner.err_ty;
+                };
+                return self.finishRawArrayCtor(c.range, elem, expected);
+            },
+            1 => {
+                if (c.trailing_lambda != null) {
+                    try self.emitDiag(c.range, .err, "RawArray 构造器不接受尾随闭包作为集合实参");
+                    try self.synthArgsOfFailedCall(c);
+                    return TypeInterner.err_ty;
+                }
+                const arg = c.args[0];
+                if (arg.name) |arg_name| {
+                    if (!std.mem.eql(u8, arg_name.text, "elements")) {
+                        try self.emitDiag(arg_name.range, .err, "RawArray 构造器不识别该命名实参");
+                        _ = try self.synthExpr(arg.value, .expr_arg);
+                        return TypeInterner.err_ty;
+                    }
+                }
+                // 元素类型已确定且实参为数组字面量时按 `Array<elem>` 重检：无目标类型综合会把
+                // `[1, 2, 3]` 默认化为 `Array<Int64>`，随后只比较集合元素类型会误判为与 `UInt8` 不兼容。
+                if (elem_ty) |elem| {
+                    const arr_ty = try db.types.internArray(elem);
+                    if (arg.value.* == .array_lit and arr_ty != TypeInterner.err_ty) {
+                        _ = try self.checkExpr(arg.value, arr_ty);
+                        return self.finishRawArrayCtor(c.range, elem, expected);
+                    }
+                }
+                const arg_ty = try db.types.replaceIdeal(try self.synthExpr(arg.value, .expr_arg));
+                if (arg_ty == TypeInterner.err_ty) return TypeInterner.err_ty;
+                const collection_elem = try self.collectionElemOfType(arg_ty);
+                const elem = elem_ty orelse collection_elem orelse {
+                    try self.emitDiag(arg.range, .err, "无法从 RawArray 的集合实参推导元素类型");
+                    return TypeInterner.err_ty;
+                };
+                if (collection_elem) |ce| {
+                    if (db.types.get(arg_ty) == .nominal and db.types.known.array_struct != null and
+                        DefId.eql(db.types.get(arg_ty).nominal.def, db.types.known.array_struct.?))
+                    {
+                        try self.checkAssignable(arg.value.range(), ce, elem);
+                    } else {
+                        try self.checkCollectionAssignable(arg.range, arg_ty, elem);
+                    }
+                } else {
+                    try self.emitDiag(arg.range, .err, "RawArray 构造器的集合实参必须为 Array 或实现 Collection<T>");
+                    return TypeInterner.err_ty;
+                }
+                return self.finishRawArrayCtor(c.range, elem, expected);
+            },
+            2 => {
+                const size_arg = c.args[0];
+                if (size_arg.name != null) {
+                    try self.emitDiag(size_arg.name.?.range, .err, "RawArray 构造器的长度实参必须为位置实参");
+                }
+                _ = try self.checkExpr(size_arg.value, TypeInterner.int64_ty);
+                const second_name: ?common.Name = if (c.args.len == 2) c.args[1].name else null;
+                const second_expr: *const common.HirExpr = if (c.args.len == 2) c.args[1].value else c.trailing_lambda.?;
+                if (second_name) |arg_name| {
+                    if (!std.mem.eql(u8, arg_name.text, "repeat")) {
+                        try self.emitDiag(arg_name.range, .err, "RawArray 构造器的第二个实参必须使用命名参数 repeat 或作为第二个位置实参");
+                        _ = try self.synthExpr(second_expr, .expr_arg);
+                        return TypeInterner.err_ty;
+                    }
+                }
+                // `repeat:` 是按值重复的命名形参，不能把 Lambda 当作 `(Int64) -> T` 初始化函数；
+                // 初始化函数只能作为第二个位置实参传入（对应编译器 `array's second argument cannot be
+                // named argument when type is (Int64)->T`）。
+                const named_repeat = second_name != null;
+                if (named_repeat and second_expr.* == .lambda) {
+                    const unboxed_elem = db.types.unboxOption(elem_ty orelse TypeInterner.quest_ty);
+                    if (elem_ty == null or db.types.get(unboxed_elem) != .func) {
+                        try self.emitDiag(second_expr.range(), .err, "RawArray 构造器的命名参数 repeat 不接受初始化函数；初始化函数必须作为第二个位置实参");
+                        return TypeInterner.err_ty;
+                    }
+                }
+                if (elem_ty == null) {
+                    if (second_expr.* == .lambda and !named_repeat) {
+                        const fn_ty = try self.checkExpr(second_expr, try self.initFnTy(TypeInterner.quest_ty));
+                        if (db.types.get(fn_ty) == .func) {
+                            const ret = db.types.get(fn_ty).func.ret;
+                            if (ret != TypeInterner.err_ty) elem_ty = ret;
+                        }
+                    } else {
+                        const arg_ty = try db.types.replaceIdeal(try self.synthExpr(second_expr, .expr_arg));
+                        if (arg_ty == TypeInterner.err_ty) return TypeInterner.err_ty;
+                        if (named_repeat) {
+                            elem_ty = arg_ty;
+                        } else if (self.isInitFnType(arg_ty)) {
+                            elem_ty = db.types.get(arg_ty).func.ret;
+                        } else {
+                            try self.emitDiag(second_expr.range(), .err, "RawArray 构造器的第二个位置实参必须为初始化函数 (Int64) -> T；按值重复请使用命名参数 repeat");
+                            return TypeInterner.err_ty;
+                        }
+                    }
+                } else {
+                    const elem = elem_ty.?;
+                    if (!named_repeat and second_expr.* == .lambda) {
+                        _ = try self.checkExpr(second_expr, try self.initFnTy(elem));
+                    } else {
+                        const raw_ty = try self.synthExpr(second_expr, .expr_arg);
+                        const arg_ty = try db.types.replaceIdeal(raw_ty);
+                        if (arg_ty == TypeInterner.err_ty) return TypeInterner.err_ty;
+                        if (!named_repeat) {
+                            if (db.types.get(arg_ty) != .func) {
+                                try self.emitDiag(second_expr.range(), .err, "RawArray 构造器的第二个位置实参必须为初始化函数 (Int64) -> T；按值重复请使用命名参数 repeat");
+                                return TypeInterner.err_ty;
+                            }
+                            try self.checkAssignable(second_expr.range(), arg_ty, try self.initFnTy(elem));
+                        } else if (db.types.hasIdeal(raw_ty)) {
+                            // `repeat: 0` 这类需要上下文的字面量：按形参类型重新检查以完成窄化（如 `UInt64`/`UInt8`）
+                            _ = try self.checkExpr(second_expr, elem);
+                        } else {
+                            try self.checkAssignable(second_expr.range(), arg_ty, elem);
+                        }
+                    }
+                }
+                const elem = elem_ty orelse {
+                    try self.emitDiag(c.range, .err, "无法从 RawArray 的初始化实参推导元素类型");
+                    return TypeInterner.err_ty;
+                };
+                return self.finishRawArrayCtor(c.range, elem, expected);
+            },
+            else => {
+                try self.emitDiag(c.range, .err, "RawArray 构造器实参个数不合法");
+                try self.synthArgsOfFailedCall(c);
+                return TypeInterner.err_ty;
+            },
+        }
+    }
+
+    /// 检查集合实参可赋值给 `Collection<elem>`；未绑定 `Collection` 锚点时报告错误。
+    fn checkCollectionAssignable(self: *ItemChecker, range: common.TextRange, arg_ty: TypeId, elem: TypeId) PlatformError!void {
+        const db = self.db;
+        const coll_def = db.types.known.collection_iface orelse {
+            try self.emitDiag(range, .err, "RawArray 构造器的集合实参必须为 Array 或实现 Collection<T>");
+            return;
+        };
+        const args = try db.types.internList(&.{elem});
+        const coll_ty = try db.types.intern(.{ .nominal = .{ .def = coll_def, .args = args } });
+        try self.checkAssignable(range, arg_ty, coll_ty);
+    }
+
+    /// 完成 `RawArray<T>` 构造结果并检查与期望类型兼容。
+    fn finishRawArrayCtor(self: *ItemChecker, range: common.TextRange, elem: TypeId, expected: ?TypeId) PlatformError!TypeId {
+        const raw_ty = try self.db.types.internRawArray(elem);
+        if (expected) |exp| try self.checkAssignable(range, raw_ty, exp);
+        return raw_ty;
     }
 
     /// 综合被调用者或接收者已为错误类型的调用的实参与尾随闭包类型：此时 Lambda 形参缺少类型标注属于派生噪音，
@@ -2743,18 +3029,24 @@ pub const ItemChecker = struct {
                         _ = try self.checkConstructorCall(c, nom.def, db.types.getList(nom.args), null, true);
                         return TypeInterner.unit_ty;
                     }
-                    // `CString(cpointer)` 内建转换调用；`CString` 在路径解析中命中基础类型关键字
+                    // `CString(cString)` 内建转换调用；`CString` 在路径解析中命中基础类型关键字
                     if (!seg0.name.is_raw and std.mem.eql(u8, seg0.name.text, "CString") and p.segments.len == 1) {
                         const is_builtin_cstring = if (self.resolve_data.early_bindings.get(key_callee)) |sym| blk: {
                             break :blk sym == .prim and sym.prim == .cstring and
                                 self.resolve_data.early_overloads.get(key_callee) == null;
                         } else self.resolve_data.early_overloads.get(key_callee) == null;
                         if (is_builtin_cstring and explicit_targs.items.len == 0) {
-                            if (c.args.len != 1 or c.args[0].name != null or c.trailing_lambda != null) {
-                                try self.emitDiag(c.range, .err, "CString 构造调用必须恰好提供 1 个位置实参");
-                                for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
-                                if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
+                            if (c.args.len != 1 or c.trailing_lambda != null) {
+                                try self.emitDiag(c.range, .err, "CString 构造调用必须恰好提供 1 个位置实参或命名参数 cString");
+                                try self.synthArgsOfFailedCall(c);
                                 return TypeInterner.err_ty;
+                            }
+                            if (c.args[0].name) |arg_name| {
+                                if (!std.mem.eql(u8, arg_name.text, "cString")) {
+                                    try self.emitDiag(arg_name.range, .err, "CString 构造器不识别该命名实参");
+                                    _ = try self.synthExpr(c.args[0].value, .expr_arg);
+                                    return TypeInterner.err_ty;
+                                }
                             }
                             const cptr_u8_ty = try db.types.intern(.{ .cpointer = TypeInterner.uint8_ty });
                             _ = try self.checkExpr(c.args[0].value, cptr_u8_ty);
@@ -2762,54 +3054,104 @@ pub const ItemChecker = struct {
                             return TypeInterner.cstring_ty;
                         }
                     }
-                    // 内建 `CPointer<T>(...)`、`RawArray<T>(...)` 与 `CFunc<Fn>(...)` 构造调用
+                    // 内建 `CPointer<T>(...)`、`RawArray<T>(...)` 与 `CFunc<Fn>(...)` 构造调用：
+                    // 按内置目录声明的种类分派，名称与声明只以 `$builtin` 目录为真源。
                     if (!seg0.name.is_raw and self.resolve_data.early_bindings.get(key_callee) == null and self.resolve_data.early_overloads.get(key_callee) == null) {
-                        if (std.mem.eql(u8, seg0.name.text, "CPointer")) {
-                            if (explicit_targs.items.len > 1) {
-                                try self.emitDiag(c.range, .err, "CPointer 构造调用最多提供 1 个类型实参");
-                                for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
-                                if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
-                                return TypeInterner.err_ty;
+                        if (db.builtinTypeDefByName(seg0.name.text)) |builtin_def| builtin_blk: {
+                            if (!try db.builtinTypeVisible(builtin_def, self.pkg_state.pkg_id)) break :builtin_blk;
+                            const builtin_entry = try db.getDef(builtin_def);
+                            switch (builtin_entry.builtin orelse break :builtin_blk) {
+                                .cpointer => {
+                                    if (explicit_targs.items.len > 1) {
+                                        try self.emitDiag(c.range, .err, "CPointer 构造调用最多提供 1 个类型实参");
+                                        try self.synthArgsOfFailedCall(c);
+                                        return TypeInterner.err_ty;
+                                    }
+                                    var arg_ty: ?TypeId = null;
+                                    for (c.args) |arg| {
+                                        if (arg.name) |arg_name| {
+                                            try self.emitDiag(arg_name.range, .err, "CPointer 构造器不支持命名实参");
+                                        }
+                                        const base_ty = try self.synthExpr(arg.value, .expr_arg);
+                                        // `inout x` 实参在构造器中按地址传递：先校验操作数与 CType 约束，
+                                        // 再包装为 `CPointer<T>`（`VArray` 取元素）。
+                                        if (arg.is_inout) {
+                                            try self.checkInoutOperand(arg.value, base_ty);
+                                            arg_ty = try overload_mod.inoutArgType(db, base_ty);
+                                        } else {
+                                            arg_ty = base_ty;
+                                        }
+                                    }
+                                    if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
+                                    if (c.args.len > 1 or c.trailing_lambda != null) {
+                                        try self.emitDiag(c.range, .err, "CPointer 构造器实参个数不合法");
+                                        return TypeInterner.err_ty;
+                                    }
+                                    const expected_elem = self.cpointerElemOfExpected(expected);
+                                    const elem_ty = if (explicit_targs.items.len == 1) explicit_targs.items[0] else expected_elem orelse blk: {
+                                        if (arg_ty) |at| {
+                                            const val_ty = try db.types.replaceIdeal(at);
+                                            if (db.types.get(val_ty) == .cpointer) break :blk db.types.get(val_ty).cpointer;
+                                        }
+                                        try self.emitDiag(c.range, .err, "无法从上下文推导 CPointer 的元素类型");
+                                        return TypeInterner.err_ty;
+                                    };
+                                    if (elem_ty == TypeInterner.err_ty) return TypeInterner.err_ty;
+                                    if (!try builtin_type_mod.isValidCPointerElement(db, elem_ty)) {
+                                        try self.emitDiag(c.range, .err, "CPointer 的元素类型必须满足 CType 约束且不能为 Float16");
+                                    }
+                                    if (arg_ty) |at| {
+                                        const val_ty = try db.types.replaceIdeal(at);
+                                        if (val_ty != TypeInterner.err_ty) switch (db.types.get(val_ty)) {
+                                            .cpointer => {},
+                                            .func => |f| if (!f.is_cfunc) {
+                                                try self.emitDiag(c.range, .err, "CPointer 构造器实参必须是 CPointer 或 CFunc");
+                                            },
+                                            else => try self.emitDiag(c.range, .err, "CPointer 构造器实参必须是 CPointer 或 CFunc"),
+                                        };
+                                    }
+                                    const cp_ty = try db.types.intern(.{ .cpointer = elem_ty });
+                                    if (expected) |exp| try self.checkAssignable(c.range, cp_ty, exp);
+                                    return cp_ty;
+                                },
+                                .cfunc => {
+                                    if (explicit_targs.items.len != 1 or db.types.get(explicit_targs.items[0]) != .func) {
+                                        try self.emitDiag(c.range, .err, "CFunc 构造调用必须提供 1 个函数类型实参");
+                                        try self.synthArgsOfFailedCall(c);
+                                        return TypeInterner.err_ty;
+                                    }
+                                    const func_targ = explicit_targs.items[0];
+                                    if (func_targ == TypeInterner.err_ty) return TypeInterner.err_ty;
+                                    if (try builtin_type_mod.cfuncViolation(db, func_targ)) |violation| {
+                                        const msg: []const u8 = switch (violation) {
+                                            .param_unit => "CFunc 的形参类型不能为 Unit",
+                                            .param_local => "CFunc 的形参类型不能为局部类型",
+                                            .ret_varray => "CFunc 的返回类型不能为 VArray",
+                                            .param_not_ctype, .ret_not_ctype => "CFunc 的形参与返回类型必须满足 CType 约束",
+                                        };
+                                        try self.emitDiag(c.range, .err, msg);
+                                    }
+                                    if (c.args.len != 1 or c.args[0].name != null or c.trailing_lambda != null) {
+                                        try self.emitDiag(c.range, .err, "CFunc 构造器必须恰好提供 1 个 CPointer 实参");
+                                        try self.synthArgsOfFailedCall(c);
+                                        return TypeInterner.err_ty;
+                                    }
+                                    const arg_ty = try db.types.replaceIdeal(try self.synthExpr(c.args[0].value, .expr_arg));
+                                    if (arg_ty != TypeInterner.err_ty and db.types.get(arg_ty) != .cpointer) {
+                                        try self.emitDiag(c.args[0].range, .err, "CFunc 构造器实参必须是 CPointer");
+                                    }
+                                    const f_info = db.types.get(func_targ).func;
+                                    const cf_ty = try db.types.intern(.{ .func = .{
+                                        .params = f_info.params,
+                                        .ret = f_info.ret,
+                                        .is_cfunc = true,
+                                    } });
+                                    if (expected) |exp| try self.checkAssignable(c.range, cf_ty, exp);
+                                    return cf_ty;
+                                },
+                                .raw_array => return self.checkRawArrayCtor(c, explicit_targs.items, expected),
+                                else => break :builtin_blk,
                             }
-                            if (c.args.len > 1 or c.trailing_lambda != null) {
-                                try self.emitDiag(c.range, .err, "CPointer 构造器实参个数不合法");
-                            }
-                            const expected_elem = self.cpointerElemOfExpected(expected);
-                            var arg_ty: ?TypeId = null;
-                            for (c.args) |arg| {
-                                if (arg.name != null) {
-                                    try self.emitDiag(arg.name.?.range, .err, "CPointer 构造器不支持命名实参");
-                                }
-                                arg_ty = try self.synthExpr(arg.value, .expr_arg);
-                            }
-                            if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
-                            const elem_ty = if (explicit_targs.items.len == 1) explicit_targs.items[0] else expected_elem orelse blk: {
-                                if (arg_ty) |at| {
-                                    const val_ty = try db.types.replaceIdeal(at);
-                                    if (db.types.get(val_ty) == .cpointer) break :blk db.types.get(val_ty).cpointer;
-                                }
-                                try self.emitDiag(c.range, .err, "无法从上下文推导 CPointer 的元素类型");
-                                return TypeInterner.err_ty;
-                            };
-                            const cp_ty = try db.types.intern(.{ .cpointer = elem_ty });
-                            if (expected) |exp| try self.checkAssignable(c.range, cp_ty, exp);
-                            return cp_ty;
-                        }
-                        if (std.mem.eql(u8, seg0.name.text, "CFunc")) {
-                            if (explicit_targs.items.len != 1 or db.types.get(explicit_targs.items[0]) != .func) {
-                                try self.emitDiag(c.range, .err, "CFunc 构造调用必须提供 1 个函数类型实参");
-                                for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
-                                return TypeInterner.err_ty;
-                            }
-                            for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
-                            const f_info = db.types.get(explicit_targs.items[0]).func;
-                            const cf_ty = try db.types.intern(.{ .func = .{
-                                .params = f_info.params,
-                                .ret = f_info.ret,
-                                .is_cfunc = true,
-                            } });
-                            if (expected) |exp| try self.checkAssignable(c.range, cf_ty, exp);
-                            return cf_ty;
                         }
                     }
                     // 检查是否为无限定类型名或类型别名调用构造器/基础类型转换（如 `Foo(1)` / `Byte(65)` / `IntEmpty()`）
@@ -3067,6 +3409,7 @@ pub const ItemChecker = struct {
                 if (i < p_tys.len) {
                     if (arg.is_inout) {
                         const actual = try self.synthExpr(arg.value, .expr_arg);
+                        try self.checkInoutOperand(arg.value, actual);
                         const wrapped = try overload_mod.inoutArgType(db, actual);
                         try self.checkAssignable(arg.range, wrapped, p_tys[i]);
                     } else {
@@ -4191,6 +4534,7 @@ pub const ItemChecker = struct {
     };
 
     /// 从重载候选组中根据上下文期望函数类型选取唯一匹配的函数值。
+    /// 多个候选都匹配时不立刻判二义性：先取最高 `scope_level`（同作用域同名分组），同级多个匹配才二义。
     fn pickFunctionValueCandidate(
         self: *ItemChecker,
         candidates: []const EarlyCandidate,
@@ -4201,15 +4545,24 @@ pub const ItemChecker = struct {
         if (expected) |exp| {
             const u = self.db.types.unboxOption(exp);
             if (self.db.types.get(u) == .func) {
-                var matched: ?SymbolRef = null;
+                var matched: ?EarlyCandidate = null;
+                var tie = false;
                 for (candidates) |c| {
                     const fty = try self.typeOfSymbolRef(c.ref, &.{}, null);
-                    if (try subtype_mod.isSubtype(self.db, self.global_item.file, fty, u, .{})) {
-                        if (matched != null) return .ambiguous;
-                        matched = c.ref;
+                    if (!try subtype_mod.isSubtype(self.db, self.global_item.file, fty, u, .{})) continue;
+                    if (matched) |best| {
+                        if (c.scope_level > best.scope_level) {
+                            matched = c;
+                            tie = false;
+                        } else if (c.scope_level == best.scope_level) {
+                            tie = true;
+                        }
+                    } else {
+                        matched = c;
                     }
                 }
-                if (matched) |m| return .{ .resolved = m };
+                if (tie) return .ambiguous;
+                if (matched) |m| return .{ .resolved = m.ref };
                 return .no_match;
             }
         }
@@ -4738,4 +5091,317 @@ fn extractPatternTypeRec(
 fn typeParamsOf(db: *Database, def: DefId) []const ids.TypeParamRef {
     const nh = db.nominalHeaderOf(def) catch return &.{};
     return nh.type_params;
+}
+
+/// 测试辅助：返回指定严重级别且消息包含 `needle` 的诊断条数。
+fn countErrDiagsContaining(diags: []const common.Diagnostic, needle: []const u8) usize {
+    var count: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err and std.mem.indexOf(u8, d.message, needle) != null) count += 1;
+    }
+    return count;
+}
+
+/// 测试辅助：断言消息包含 `needle` 的错误诊断恰有 `expected` 条，不一致时打印全部诊断。
+fn expectErrDiagsContaining(label: []const u8, diags: []const common.Diagnostic, needle: []const u8, expected: usize) !void {
+    if (countErrDiagsContaining(diags, needle) == expected) return;
+    dumpDiags(label, diags);
+    return error.TestUnexpectedDiagCount;
+}
+
+/// 测试辅助：断言单文件诊断总条数为 `expected`，不一致时打印全部诊断。
+fn expectTotalDiags(label: []const u8, diags: []const common.Diagnostic, expected: usize) !void {
+    if (diags.len == expected) return;
+    dumpDiags(label, diags);
+    return error.TestUnexpectedDiagCount;
+}
+
+/// 测试辅助：打印单文件全部诊断，供断言失败时定位。
+fn dumpDiags(label: []const u8, diags: []const common.Diagnostic) void {
+    std.debug.print("\n{s} ({d} 条诊断)\n", .{ label, diags.len });
+    for (diags) |d| std.debug.print("  - [{d}..{d}] {s}: {s}\n", .{ d.range.start, d.range.end, @tagName(d.severity), d.message });
+}
+
+test "RawArray repeat 字面量按元素类型窄化并拒绝越界值" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // `repeat: 0` / `repeat: -1` 这类需要上下文的字面量按元素类型重新检查
+    const ok_src =
+        \\package std.core
+        \\
+        \\func u64Repeat(size: Int64): RawArray<UInt64> {
+        \\    RawArray<UInt64>(size, repeat: 0)
+        \\}
+        \\
+        \\func u8Repeat(size: Int64): RawArray<UInt8> {
+        \\    RawArray<UInt8>(size, repeat: 0)
+        \\}
+        \\
+        \\func i32Negative(size: Int64): RawArray<Int32> {
+        \\    RawArray<Int32>(size, repeat: -1)
+        \\}
+        \\
+        \\func u8Suffix(): RawArray<UInt8> {
+        \\    RawArray<UInt8>(2, repeat: 0u8)
+        \\}
+        \\
+        \\func initFnRepeat(): RawArray<UInt64> {
+        \\    RawArray<UInt64>(2, { _ => 0 })
+        \\}
+    ;
+    const f_ok = try db.addWorkspaceFile("/rawarray_repeat/ok.cj", ok_src, .{});
+    const d_ok = try db.allDiagnostics(gpa, f_ok);
+    defer gpa.free(d_ok);
+    try expectTotalDiags("RawArray repeat 窄化", d_ok, 0);
+
+    // 越界字面量只报 1 条范围错误，不叠加“表达式类型与期望类型不兼容”
+    const overflow_src =
+        \\package std.core
+        \\
+        \\func u8Overflow(size: Int64): RawArray<UInt8> {
+        \\    RawArray<UInt8>(size, repeat: 300)
+        \\}
+    ;
+    const f_overflow = try db.addWorkspaceFile("/rawarray_repeat/overflow.cj", overflow_src, .{});
+    const d_overflow = try db.allDiagnostics(gpa, f_overflow);
+    defer gpa.free(d_overflow);
+    try expectErrDiagsContaining("RawArray repeat 越界", d_overflow, "整数字面量超出目标整数类型表示范围", 1);
+    try expectTotalDiags("RawArray repeat 越界", d_overflow, 1);
+
+    const negative_src =
+        \\package std.core
+        \\
+        \\func u8Negative(size: Int64): RawArray<UInt8> {
+        \\    RawArray<UInt8>(size, repeat: -1)
+        \\}
+    ;
+    const f_negative = try db.addWorkspaceFile("/rawarray_repeat/negative.cj", negative_src, .{});
+    const d_negative = try db.allDiagnostics(gpa, f_negative);
+    defer gpa.free(d_negative);
+    try expectErrDiagsContaining("RawArray repeat 负数", d_negative, "负整数字面量超出目标整数类型表示范围", 1);
+    try expectTotalDiags("RawArray repeat 负数", d_negative, 1);
+
+    // 命名 `repeat:` 是按值重复，不能把 Lambda 当初始化函数；初始化函数只能作为第二个位置实参
+    const named_fn_src =
+        \\package std.core
+        \\
+        \\func namedInit(size: Int64): RawArray<UInt64> {
+        \\    RawArray<UInt64>(size, repeat: { _ => 0 })
+        \\}
+    ;
+    const f_named = try db.addWorkspaceFile("/rawarray_repeat/named_fn.cj", named_fn_src, .{});
+    const d_named = try db.allDiagnostics(gpa, f_named);
+    defer gpa.free(d_named);
+    try expectErrDiagsContaining("RawArray 命名 repeat 不接受初始化函数", d_named, "命名参数 repeat 不接受初始化函数", 1);
+    try expectTotalDiags("RawArray 命名 repeat 不接受初始化函数", d_named, 1);
+}
+
+test "CPointer 构造器接受 inout 实参与不同元素类型的 CPointer" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // `CPointer<Float32>(inout _src)`：inout 实参按地址传递，官方只要求实参为 CPointer
+    const ok_src =
+        \\package demo.cp_inout
+        \\
+        \\func i32ToF32(num: Int32): Float32 {
+        \\    var _src: Int32 = num
+        \\    unsafe { CPointer<Float32>(inout _src).read() }
+        \\}
+        \\
+        \\func crossElem(p: CPointer<UInt8>): CPointer<Int64> {
+        \\    CPointer<Int64>(p)
+        \\}
+    ;
+    const f_ok = try db.addWorkspaceFile("/cp_inout/ok.cj", ok_src, .{});
+    const d_ok = try db.allDiagnostics(gpa, f_ok);
+    defer gpa.free(d_ok);
+    try expectTotalDiags("CPointer inout 实参", d_ok, 0);
+
+    // 非 inout 的 Int32 值实参仍要求 CPointer 或 CFunc
+    const bad_src =
+        \\package demo.cp_value
+        \\
+        \\func fromValue(src: Int32): CPointer<Int32> {
+        \\    CPointer<Int32>(src)
+        \\}
+    ;
+    const f_bad = try db.addWorkspaceFile("/cp_inout/bad.cj", bad_src, .{});
+    const d_bad = try db.allDiagnostics(gpa, f_bad);
+    defer gpa.free(d_bad);
+    try expectErrDiagsContaining("CPointer 值实参", d_bad, "CPointer 构造器实参必须是 CPointer 或 CFunc", 1);
+    try expectTotalDiags("CPointer 值实参", d_bad, 1);
+
+    // `inout` 操作数必须为 var：let 绑定应报错
+    const let_src =
+        \\package demo.cp_inout_let
+        \\
+        \\func fromLet(): CPointer<Int32> {
+        \\    let v: Int32 = 1
+        \\    CPointer<Int32>(inout v)
+        \\}
+    ;
+    const f_let = try db.addWorkspaceFile("/cp_inout/let.cj", let_src, .{});
+    const d_let = try db.allDiagnostics(gpa, f_let);
+    defer gpa.free(d_let);
+    try expectErrDiagsContaining("inout let 操作数", d_let, "'inout' 只能修饰用 'var' 定义的变量", 1);
+    try expectTotalDiags("inout let 操作数", d_let, 1);
+
+    // `inout` 操作数类型必须满足 CType 约束
+    const ctype_src =
+        \\package demo.cp_inout_ctype
+        \\
+        \\func fromString(): CPointer<Int64> {
+        \\    var s: String = ""
+        \\    CPointer<Int64>(inout s)
+        \\}
+    ;
+    const f_ctype = try db.addWorkspaceFile("/cp_inout/ctype.cj", ctype_src, .{});
+    const d_ctype = try db.allDiagnostics(gpa, f_ctype);
+    defer gpa.free(d_ctype);
+    try expectErrDiagsContaining("inout 非 CType 操作数", d_ctype, "'inout' 操作数的类型必须满足 CType 约束", 1);
+    try expectTotalDiags("inout 非 CType 操作数", d_ctype, 1);
+}
+
+test "CFunc 类型别名调用等价于 CFunc 构造器" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const ok_src =
+        \\package demo.cfunc_alias_ok
+        \\
+        \\type F = CFunc<(Int64) -> Int64>
+        \\
+        \\func make(p: CPointer<UInt8>): F {
+        \\    F(p)
+        \\}
+    ;
+    const f_ok = try db.addWorkspaceFile("/cfunc_alias/ok.cj", ok_src, .{});
+    const d_ok = try db.allDiagnostics(gpa, f_ok);
+    defer gpa.free(d_ok);
+    try expectTotalDiags("CFunc 别名调用", d_ok, 0);
+
+    const plain_src =
+        \\package demo.cfunc_alias_plain
+        \\
+        \\type G = (Int64) -> Int64
+        \\
+        \\func make(): G {
+        \\    G(1)
+        \\}
+    ;
+    const f_plain = try db.addWorkspaceFile("/cfunc_alias/plain.cj", plain_src, .{});
+    const d_plain = try db.allDiagnostics(gpa, f_plain);
+    defer gpa.free(d_plain);
+    try expectErrDiagsContaining("普通函数类型别名调用", d_plain, "目标类型别名不支持直接调用", 1);
+    try expectTotalDiags("普通函数类型别名调用", d_plain, 1);
+
+    const bad_arg_src =
+        \\package demo.cfunc_alias_bad_arg
+        \\
+        \\type F = CFunc<(Int64) -> Int64>
+        \\
+        \\func make(): F {
+        \\    F(1)
+        \\}
+    ;
+    const f_bad_arg = try db.addWorkspaceFile("/cfunc_alias/bad_arg.cj", bad_arg_src, .{});
+    const d_bad_arg = try db.allDiagnostics(gpa, f_bad_arg);
+    defer gpa.free(d_bad_arg);
+    try expectErrDiagsContaining("CFunc 别名非 CPointer 实参", d_bad_arg, "CFunc 构造器实参必须是 CPointer", 1);
+    try expectTotalDiags("CFunc 别名非 CPointer 实参", d_bad_arg, 1);
+
+    const arity_src =
+        \\package demo.cfunc_alias_arity
+        \\
+        \\type F = CFunc<(Int64) -> Int64>
+        \\
+        \\func make(): F {
+        \\    F()
+        \\}
+    ;
+    const f_arity = try db.addWorkspaceFile("/cfunc_alias/arity.cj", arity_src, .{});
+    const d_arity = try db.allDiagnostics(gpa, f_arity);
+    defer gpa.free(d_arity);
+    try expectErrDiagsContaining("CFunc 别名实参个数", d_arity, "CFunc 构造器必须恰好提供 1 个 CPointer 实参", 1);
+    try expectTotalDiags("CFunc 别名实参个数", d_arity, 1);
+}
+
+test "重载函数作为值：当前包优先于 glob 导入，同级多个匹配与无期望类型仍二义" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/fnval/one.cj",
+        \\package fnval.one
+        \\
+        \\public func pick(): Int64 {
+        \\    1
+        \\}
+    , .{});
+    _ = try db.addWorkspaceFile("/fnval/two.cj",
+        \\package fnval.two
+        \\
+        \\public func pick(): Int64 {
+        \\    2
+        \\}
+    , .{});
+
+    // 当前包函数与 glob 导入同签名时取当前包（scope_level 更高）
+    const own_src =
+        \\package fnval.own
+        \\
+        \\import fnval.one.*
+        \\
+        \\func pick(): Int64 {
+        \\    3
+        \\}
+        \\
+        \\func asValue(): () -> Int64 {
+        \\    pick
+        \\}
+    ;
+    const f_own = try db.addWorkspaceFile("/fnval/own.cj", own_src, .{});
+    const d_own = try db.allDiagnostics(gpa, f_own);
+    defer gpa.free(d_own);
+    try expectTotalDiags("当前包优先", d_own, 0);
+
+    // 同级（均为 glob 导入）多个匹配仍二义
+    const amb_src =
+        \\package fnval.amb
+        \\
+        \\import fnval.one.*
+        \\import fnval.two.*
+        \\
+        \\func asValue(): () -> Int64 {
+        \\    pick
+        \\}
+    ;
+    const f_amb = try db.addWorkspaceFile("/fnval/amb.cj", amb_src, .{});
+    const d_amb = try db.allDiagnostics(gpa, f_amb);
+    defer gpa.free(d_amb);
+    try expectErrDiagsContaining("同级重载函数值二义", d_amb, "重载函数作为值使用时存在二义性", 1);
+    try expectTotalDiags("同级重载函数值二义", d_amb, 1);
+
+    // 无期望类型时不挑选候选，保持二义
+    const none_src =
+        \\package fnval.none
+        \\
+        \\import fnval.one.*
+        \\import fnval.two.*
+        \\
+        \\func asValue(): Int64 {
+        \\    let f = pick
+        \\    f()
+        \\}
+    ;
+    const f_none = try db.addWorkspaceFile("/fnval/none.cj", none_src, .{});
+    const d_none = try db.allDiagnostics(gpa, f_none);
+    defer gpa.free(d_none);
+    try expectErrDiagsContaining("无期望类型重载函数值二义", d_none, "重载函数作为值使用时存在二义性", 1);
+    try expectTotalDiags("无期望类型重载函数值二义", d_none, 1);
 }

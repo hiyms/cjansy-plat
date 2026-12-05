@@ -160,12 +160,19 @@ pub const KnownDefs = struct {
     equatable_iface: ?DefId = null,
     comparable_iface: ?DefId = null,
     countable_iface: ?DefId = null,
+    collection_iface: ?DefId = null,
     resource_iface: ?DefId = null,
     exception_class: ?DefId = null,
     error_class: ?DefId = null,
     thread_context_iface: ?DefId = null,
     future_class: ?DefId = null,
     lock_iface: ?DefId = null,
+    /// 内置目录声明的五个内置类型句柄（由 `builtin/Catalog.zig` 安装时写入，`gcTypes` 重装后固定不变）。
+    raw_array_type: ?DefId = null,
+    varray_type: ?DefId = null,
+    cpointer_type: ?DefId = null,
+    cstring_type: ?DefId = null,
+    cfunc_type: ?DefId = null,
 };
 
 const TypeListContext = struct {

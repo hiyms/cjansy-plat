@@ -18,6 +18,7 @@ const preload_mod = @import("PreloadIndex.zig");
 const scope_mod = @import("../resolve/scope.zig");
 const package_mod = @import("../resolve/package.zig");
 const file_resolve_mod = @import("../resolve/file.zig");
+const builtin_catalog_mod = @import("../builtin/Catalog.zig");
 const checker_mod = @import("../typeck/checker.zig");
 const syntax_node_mod = @import("../view/SyntaxNode.zig");
 const symbol_view_mod = @import("../view/SymbolView.zig");
@@ -72,6 +73,7 @@ const KnownDefsField = enum {
     equatable_iface,
     comparable_iface,
     countable_iface,
+    collection_iface,
     resource_iface,
     exception_class,
     error_class,
@@ -94,6 +96,7 @@ const std_core_known_field_by_name = std.StaticStringMap(KnownDefsField).initCom
     .{ "Equatable", .equatable_iface },
     .{ "Comparable", .comparable_iface },
     .{ "Countable", .countable_iface },
+    .{ "Collection", .collection_iface },
     .{ "Resource", .resource_iface },
     .{ "Exception", .exception_class },
     .{ "Error", .error_class },
@@ -182,7 +185,8 @@ pub const Database = struct {
 
     // --- 生命周期管理 ---
 
-    /// 初始化分析数据库与三级内存基础设施；挂载预编译或内置最小 `std.core` 并绑定 `types.known`。
+    /// 初始化分析数据库与三级内存基础设施；挂载预编译或内置最小 `std.core`、绑定 `types.known`
+    /// 并安装不可变内置目录。
     pub fn init(gpa: std.mem.Allocator, config: DatabaseConfig) PlatformError!Database {
         const feature_set = config.features orelse common.features.default_set;
         var db: Database = .{
@@ -200,6 +204,7 @@ pub const Database = struct {
         errdefer db.deinit();
 
         try db.mountStdCore();
+        _ = try builtin_catalog_mod.install(&db);
         return db;
     }
 
@@ -311,6 +316,33 @@ pub const Database = struct {
         return true;
     }
 
+    /// 判定 `pkg` 是否为标准库核心包 `std.core`；内建嵌入 API 默认只在该包内可见。
+    pub fn isStdCorePackage(self: *const Database, pkg: PackageId) bool {
+        return self.packagePathIs(pkg, &.{ "std", "core" });
+    }
+
+    /// 判定 `pkg` 内是否可见内建 `RawArray`：启用 `opencj/global_embed_api` 后全局可见，否则仅 `std.core` 可见。
+    pub fn rawArrayVisible(self: *const Database, pkg: PackageId) bool {
+        return self.sema_features.contains(.opencj_global_embed_api) or self.isStdCorePackage(pkg);
+    }
+
+    /// 按内置类型源码名称查找内置目录声明的 `DefId`；非内置名称返回 `null`。
+    pub fn builtinTypeDefByName(self: *Database, name: []const u8) ?DefId {
+        return builtin_catalog_mod.typeDefByName(self, name);
+    }
+
+    /// 判定内置类型声明在 `pkg` 内是否可见；当前只有 `RawArray` 受 feature 门控。
+    ///
+    /// 句柄失效或包构建失败时返回错误，不把内部不一致降级为“不可见”。
+    pub fn builtinTypeVisible(self: *Database, def: DefId, pkg: PackageId) PlatformError!bool {
+        const entry = try self.getDef(def);
+        const kind = entry.builtin orelse return false;
+        return switch (kind) {
+            .raw_array => self.rawArrayVisible(pkg),
+            else => true,
+        };
+    }
+
     /// 按字段选择器写入 `KnownDefs` 中的标准库声明句柄（`null` 表示清空该句柄）。
     fn setKnownField(self: *Database, field: KnownDefsField, value: ?DefId) void {
         switch (field) {
@@ -333,7 +365,7 @@ pub const Database = struct {
     /// 1. 清空推导与别名缓存，销毁全部合成源并对全部活动文件失效语义层与视图层；
     /// 2. 销毁 `Database.packages` 中全部 `PackageState` 并对非预编译包递增 `pkg_generations`；
     /// 3. 调用 `types.resetKeepingBuiltins()` 并重置 `types.known`；
-    /// 4. 重新挂载 `std.core` 并重新绑定核心 `types.known` 句柄；
+    /// 4. 重新挂载 `std.core` 并重新绑定核心 `types.known` 句柄，并以相同 `PackageId`、世代号与 `DefId` 下标重装内置目录；
     /// 5. 对全部非合成源逐个重建展开。
     pub fn gcTypes(self: *Database) PlatformError!void {
         // 1. 清空推导缓存、销毁全部合成源并失效全部文件语义层与视图层
@@ -388,8 +420,9 @@ pub const Database = struct {
         try self.types.resetKeepingBuiltins();
         self.types.known = .{};
 
-        // 4. 重新挂载 std.core 并重新绑定核心 KnownDefs
+        // 4. 重新挂载 std.core、重新绑定核心 KnownDefs 并重装内置目录（内置目录随包销毁，按固定 DefId 重建）
         try self.mountStdCore();
+        _ = try builtin_catalog_mod.install(self);
 
         // 5. 基础类型已重建，逐个文件推展开（合成源已在第 1 步全部销毁）
         var prepare: std.ArrayListUnmanaged(common.FileId) = .empty;
@@ -989,6 +1022,8 @@ pub const Database = struct {
             self.gpa.destroy(ps);
         }
         self.bindKnownDefsFromPackage(ps);
+        // 内置目录头部缓存了旧包中 `CType` 的 `TypeId`，必须按新包句柄重建。
+        try builtin_catalog_mod.refreshSupertypes(self);
         try self.packages.put(self.gpa, pkg, ps);
         self.revision +%= 1;
         return ps;
@@ -2970,3 +3005,183 @@ test "cjmp/java:1.0 同时影响内置注解识别与 Annotation.builtin 填充"
     try std.testing.expectEqual(std.meta.Tag(common.HirItem).macro_expand, std.meta.activeTag(default_lowered.hir_file.items[0]));
 }
 
+test "RawArray 默认限于 std.core，启用 opencj/global_embed_api 后全局可见" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const core_pkg = db.types.known.std_core_pkg orelse return error.TestUnexpectedResult;
+    try std.testing.expect(db.isStdCorePackage(core_pkg));
+    try std.testing.expect(db.rawArrayVisible(core_pkg));
+
+    const src = "func f(): Unit {}\n";
+    const fid = try db.addWorkspaceFile("/rawarray/visibility.cj", src, .{});
+    const other_pkg = try db.packageOfFile(fid);
+    try std.testing.expect(!db.isStdCorePackage(other_pkg));
+    try std.testing.expect(!db.rawArrayVisible(other_pkg));
+
+    var embed_db = try Database.init(gpa, .{ .features = try expectFeatureSet("opencj/global_embed_api") });
+    defer embed_db.deinit();
+    const embed_fid = try embed_db.addWorkspaceFile("/rawarray/visibility.cj", src, .{});
+    const embed_pkg = try embed_db.packageOfFile(embed_fid);
+    try std.testing.expect(embed_db.rawArrayVisible(embed_pkg));
+}
+
+/// 返回内置目录保留包身份 `$builtin` 对应的 `PackageId`。
+fn builtinCatalogPackage(db: *Database) PlatformError!PackageId {
+    const s_builtin = try db.strings.intern(builtin_catalog_mod.package_segment);
+    return try db.pkg_interner.internPackage(null, &.{s_builtin});
+}
+
+test "Database.init 安装内置目录：固定 DefId、元数据与 KnownDefs 句柄" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const builtin_pkg = try builtinCatalogPackage(&db);
+    const state = db.packages.get(builtin_pkg) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(state.is_preloaded);
+    try std.testing.expect(!state.is_bootstrap);
+    try std.testing.expectEqual(@as(u32, 1), state.generation);
+    try std.testing.expectEqual(ids.Visibility.public, state.pkg_vis);
+    try std.testing.expectEqual(@as(usize, 0), state.files.len);
+    try std.testing.expectEqual(@as(usize, 5), state.defs.len);
+
+    const expectations = [_]struct {
+        name: []const u8,
+        kind: pkg_state_mod.BuiltinType,
+        handle: ?DefId,
+        type_params: usize,
+        has_ctype: bool,
+    }{
+        .{ .name = "RawArray", .kind = .raw_array, .handle = db.types.known.raw_array_type, .type_params = 1, .has_ctype = false },
+        .{ .name = "VArray", .kind = .varray, .handle = db.types.known.varray_type, .type_params = 1, .has_ctype = false },
+        .{ .name = "CPointer", .kind = .cpointer, .handle = db.types.known.cpointer_type, .type_params = 1, .has_ctype = true },
+        .{ .name = "CString", .kind = .cstring, .handle = db.types.known.cstring_type, .type_params = 0, .has_ctype = true },
+        .{ .name = "CFunc", .kind = .cfunc, .handle = db.types.known.cfunc_type, .type_params = 1, .has_ctype = true },
+    };
+    for (expectations, 0..) |exp, i| {
+        const def = exp.handle orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(builtin_pkg, def.pkg);
+        try std.testing.expectEqual(@as(u32, 1), def.pkg_gen);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), def.idx);
+
+        const entry = try db.getDef(def);
+        try std.testing.expectEqual(ids.SymbolKind.builtin_type, entry.kind);
+        try std.testing.expectEqual(exp.kind, entry.builtin.?);
+        try std.testing.expect(entry.origin == null);
+        try std.testing.expect(entry.source_file == null);
+        try std.testing.expect(entry.is_header_decl);
+        try std.testing.expectEqual(ids.Visibility.public, entry.declared_vis);
+        try std.testing.expectEqual(ids.Visibility.public, entry.effective_vis);
+        try std.testing.expectEqualStrings(exp.name, db.strings.get(entry.name));
+        try std.testing.expect(entry.doc != null);
+        try std.testing.expectEqual(exp.type_params, entry.type_param_names.len);
+        // 内置目录只登记类型声明；构造判定在 `typeck/checker.zig`。
+        try std.testing.expectEqual(@as(usize, 0), entry.members.len);
+
+        // 顶层导出条目与声明同名同可见性
+        const exports = state.lookupTop(entry.name);
+        try std.testing.expectEqual(@as(usize, 1), exports.len);
+        try std.testing.expect(DefId.eql(def, exports[0].def));
+        try std.testing.expectEqual(ids.Visibility.public, exports[0].vis);
+        try std.testing.expect(!exports[0].is_reexport);
+
+        // 名义类型头部：类型形参归属该声明，C 互操作类型额外声明 `CType` 父类型
+        const nh = try db.nominalHeaderOf(def);
+        try std.testing.expect(DefId.eql(def, nh.def));
+        try std.testing.expectEqual(exp.type_params, nh.type_params.len);
+        if (exp.type_params > 0) {
+            try std.testing.expectEqual(@as(u16, 0), nh.type_params[0].index);
+            const param_owner = switch (nh.type_params[0].owner) {
+                .def => |owner_def| owner_def,
+                .local => return error.TestUnexpectedResult,
+            };
+            try std.testing.expect(DefId.eql(def, param_owner));
+        }
+        if (db.types.known.ctype_iface) |ctype_def| {
+            try std.testing.expectEqual(if (exp.has_ctype) @as(usize, 1) else @as(usize, 0), nh.supertypes.len);
+            if (exp.has_ctype) {
+                try std.testing.expectEqual(ctype_def, db.types.get(nh.supertypes[0]).nominal.def);
+            }
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), nh.supertypes.len);
+        }
+    }
+}
+
+test "内置目录安装幂等且 gcTypes 后 DefId 与世代号保持不变" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const builtin_pkg = try builtinCatalogPackage(&db);
+    const installed = try builtin_catalog_mod.install(&db);
+    const installed_again = try builtin_catalog_mod.install(&db);
+    try std.testing.expectEqual(installed, installed_again);
+    try std.testing.expectEqual(installed, db.packages.get(builtin_pkg).?);
+
+    const before = [_]DefId{
+        db.types.known.raw_array_type.?,
+        db.types.known.varray_type.?,
+        db.types.known.cpointer_type.?,
+        db.types.known.cstring_type.?,
+        db.types.known.cfunc_type.?,
+    };
+
+    try db.gcTypes();
+
+    const rebuilt = db.packages.get(builtin_pkg) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 1), rebuilt.generation);
+    try std.testing.expectEqual(@as(usize, 5), rebuilt.defs.len);
+    const after = [_]DefId{
+        db.types.known.raw_array_type.?,
+        db.types.known.varray_type.?,
+        db.types.known.cpointer_type.?,
+        db.types.known.cstring_type.?,
+        db.types.known.cfunc_type.?,
+    };
+    for (before, after) |old, new| {
+        try std.testing.expect(DefId.eql(old, new));
+        const entry = try db.getDef(new);
+        try std.testing.expectEqual(ids.SymbolKind.builtin_type, entry.kind);
+    }
+    const after_reinstall: *const PackageState = try builtin_catalog_mod.install(&db);
+    try std.testing.expectEqual(@as(*const PackageState, rebuilt), after_reinstall);
+}
+
+test "源码 std.core 替换引导包后内置目录与句柄保持不变" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const builtin_pkg = try builtinCatalogPackage(&db);
+    const before_raw_array = db.types.known.raw_array_type.?;
+    const before_cpointer = db.types.known.cpointer_type.?;
+
+    const src =
+        \\package std.core
+        \\
+        \\public interface Any {}
+        \\
+        \\public open class Object <: Any {}
+    ;
+    const f = try db.addWorkspaceFile("/std/core/core.cj", src, .{});
+    const core_pkg = try db.packageOfFile(f);
+    const core_state = try db.packageState(core_pkg);
+    try std.testing.expect(!core_state.is_bootstrap);
+
+    const builtin_state = db.packages.get(builtin_pkg) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(builtin_state.is_preloaded);
+    try std.testing.expectEqual(@as(u32, 1), builtin_state.generation);
+    try std.testing.expectEqual(@as(usize, 5), builtin_state.defs.len);
+    try std.testing.expect(DefId.eql(before_raw_array, db.types.known.raw_array_type.?));
+    try std.testing.expect(DefId.eql(before_cpointer, db.types.known.cpointer_type.?));
+    try std.testing.expectEqual(@as(u32, 1), db.types.known.raw_array_type.?.pkg_gen);
+    // 源码 `std.core` 替换后，内置类型的 `CType` 父类型必须重新指向新包中的声明。
+    if (db.types.known.ctype_iface) |ctype_def| {
+        const nh = try db.nominalHeaderOf(before_cpointer);
+        try std.testing.expectEqual(@as(usize, 1), nh.supertypes.len);
+        try std.testing.expectEqual(ctype_def, db.types.get(nh.supertypes[0]).nominal.def);
+    }
+}

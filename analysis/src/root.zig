@@ -14,6 +14,7 @@ pub const file_state = @import("db/FileState.zig");
 pub const package_state = @import("db/PackageState.zig");
 pub const preload_index = @import("db/PreloadIndex.zig");
 pub const database = @import("db/Database.zig");
+pub const builtin_catalog = @import("builtin/Catalog.zig");
 pub const access = @import("resolve/access.zig");
 pub const scope = @import("resolve/scope.zig");
 pub const resolve_package = @import("resolve/package.zig");
@@ -25,6 +26,7 @@ pub const join_meet = @import("typeck/join_meet.zig");
 pub const solver = @import("typeck/solver.zig");
 pub const lambda = @import("typeck/lambda.zig");
 pub const builtin_expr = @import("typeck/builtin_expr.zig");
+pub const builtin_type = @import("typeck/builtin_type.zig");
 pub const overload = @import("typeck/overload.zig");
 pub const checker = @import("typeck/checker.zig");
 pub const syntax_node = @import("view/SyntaxNode.zig");
@@ -74,6 +76,7 @@ pub const FileDeclFingerprint = file_state.FileDeclFingerprint;
 pub const FileQueryState = file_state.FileQueryState;
 pub const DefOrigin = package_state.DefOrigin;
 pub const DefFlags = package_state.DefFlags;
+pub const BuiltinType = package_state.BuiltinType;
 pub const DefEntry = package_state.DefEntry;
 pub const GenericBoundSig = package_state.GenericBoundSig;
 pub const NominalHeader = package_state.NominalHeader;
@@ -120,6 +123,7 @@ test {
     _ = string_interner;
     _ = type_interner;
     _ = file_state;
+    _ = builtin_catalog;
     _ = scope;
     _ = platform;
     _ = literal;
@@ -891,7 +895,7 @@ test "审查回归：合法高级语义（解构顶层绑定、this/super委托�
         \\    let sum_box: Int64 = IntBox(1) + Box<Int64>(2)
         \\    let b_conv: UInt8 = Byte(65)
         \\
-        \\    let va1 = VArray<Int64, $0x4>(item: 0)
+        \\    let va1 = VArray<Int64, $0x4>(repeat: 0)
         \\    let va2 = VArray<Int64, $1_0>(repeat: 1)
         \\    let va_sz: Int64 = va1.size + va2.size
         \\
@@ -1283,7 +1287,7 @@ test "继承成员无限定查找" {
 
 test "RawArray 内建类型参数、下标与传递" {
     const gpa = std.testing.allocator;
-    var db = try Database.init(gpa, .{});
+    var db = try Database.init(gpa, .{ .features = try expectFeatureSet("opencj/global_embed_api") });
     defer db.deinit();
 
     const src =
@@ -1303,23 +1307,58 @@ test "RawArray 内建类型参数、下标与传递" {
     }
     try std.testing.expectEqual(@as(usize, 0), diags.len);
 
-    try expectDiagContains(
+    try expectDiagContainsWithFeatures(
         \\func badRawArgs(): Unit {
         \\    let a: RawArray<Int64, Int64> = RawArray<Int64>()
         \\    let _ = a
         \\}
-    , "RawArray 必须恰好包含 1 个类型实参");
-    try expectDiagContains(
+    , "RawArray 必须恰好包含 1 个类型实参", "opencj/global_embed_api");
+    try expectDiagContainsWithFeatures(
         \\func rawIndexType(ra: RawArray<UInt64>): UInt32 {
         \\    ra[0]
         \\}
-    , "表达式类型与期望类型不兼容");
-    try expectDiagContains(
+    , "表达式类型与期望类型不兼容", "opencj/global_embed_api");
+    try expectDiagContainsWithFeatures(
         \\func takeU64(ra: RawArray<UInt64>): Unit {}
         \\func passI64(ra: RawArray<Int64>): Unit {
         \\    takeU64(ra)
         \\}
-    , "未找到匹配实参列表的函数重载");
+    , "未找到匹配实参列表的函数重载", "opencj/global_embed_api");
+}
+
+test "RawArray 默认仅在 std.core 内可见，启用 opencj/global_embed_api 后全局可用" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\func f(x: RawArray<Int64>): Unit {}
+    ;
+    // 默认总表：普通包内的 `RawArray` 不是内建类型，按普通类型名查找失败。
+    try expectDiagContains(src, "未找到指定的类型名称");
+
+    // 启用 `opencj/global_embed_api` 后同一源码无诊断。
+    var enabled_db = try Database.init(gpa, .{ .features = try expectFeatureSet("opencj/global_embed_api") });
+    defer enabled_db.deinit();
+    const enabled_fid = try enabled_db.addWorkspaceFile("/rawarray/visible.cj", src, .{});
+    const enabled_diags = try enabled_db.allDiagnostics(gpa, enabled_fid);
+    defer gpa.free(enabled_diags);
+    try std.testing.expectEqual(@as(usize, 0), enabled_diags.len);
+
+    // 默认总表下同名用户声明通过普通查找解析，不被内建类型遮蔽。
+    const user_src =
+        \\class RawArray<T> {
+        \\    init() {}
+        \\}
+        \\
+        \\func f(x: RawArray<Int64>): Unit {}
+    ;
+    var user_db = try Database.init(gpa, .{});
+    defer user_db.deinit();
+    const user_fid = try user_db.addWorkspaceFile("/rawarray/user.cj", user_src, .{});
+    const user_diags = try user_db.allDiagnostics(gpa, user_fid);
+    defer gpa.free(user_diags);
+    for (user_diags) |d| {
+        std.debug.print("用户 RawArray 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), user_diags.len);
 }
 
 test "Java/ObjC 互操作注解按 feature 门控并在 lowering 中分类" {
@@ -2949,24 +2988,273 @@ test "尾随闭包在匹配期淘汰非函数类型形参候选" {
     try std.testing.expectEqual(@as(usize, 1), trailing_errors);
 }
 
-test "RawArray 构造调用没有构造器模型" {
-    const gpa = std.testing.allocator;
-    var db = try Database.init(gpa, .{});
-    defer db.deinit();
-
+test "RawArray 构造器在 opencj 全局嵌入 API 下支持空、repeat、位置与集合形式" {
     const src =
-        \\func makeRaw(): RawArray<Int64> {
+        \\package demo.rawarray
+        \\
+        \\func empty(): RawArray<Int64> {
+        \\    RawArray<Int64>()
+        \\}
+        \\
+        \\func repeatValue(): RawArray<Int64> {
+        \\    RawArray<Int64>(3, repeat: 0)
+        \\}
+        \\
+        \\func positionalLambda(): RawArray<Int64> {
+        \\    RawArray<Int64>(3, { i => i })
+        \\}
+        \\
+        \\func fromArray(): RawArray<Int64> {
+        \\    RawArray([1, 2, 3])
+        \\}
+        \\
+        \\func emptyFromExpected(): RawArray<Int64> {
+        \\    let a: RawArray<Int64> = RawArray()
+        \\    a
+        \\}
+        \\
+        \\func repeatFromExpected(): RawArray<Int64> {
+        \\    let a: RawArray<Int64> = RawArray(3, repeat: 0)
+        \\    a
+        \\}
+    ;
+    try expectNoDiagsWithFeatures(src, "opencj/global_embed_api");
+}
+
+test "内建构造调用在实参位置按形参补全元素类型并逐元素窄化" {
+    const src =
+        \\package demo.rawarray_arg
+        \\
+        \\func take(x: RawArray<Int64>): Unit {}
+        \\func takeU8(x: RawArray<UInt8>): Unit {}
+        \\
+        \\func callEmpty(): Unit {
+        \\    take(RawArray())
+        \\}
+        \\
+        \\func callRepeat(): Unit {
+        \\    take(RawArray(3, repeat: 0))
+        \\}
+        \\
+        \\func callCollection(): Unit {
+        \\    take(RawArray([1, 2, 3]))
+        \\}
+        \\
+        \\func callNarrow(): Unit {
+        \\    takeU8(RawArray<UInt8>([1, 2, 3]))
+        \\}
+    ;
+    try expectNoDiagsWithFeatures(src, "opencj/global_embed_api");
+}
+
+test "RawArray 构造器拒绝多余实参、未知命名实参与多余类型实参" {
+    try expectDiagContainsWithFeatures(
+        \\func f(): Unit {
+        \\    let _ = RawArray<Int64>(3, 0, 1)
+        \\}
+    , "实参个数不合法", "opencj/global_embed_api");
+    try expectDiagContainsWithFeatures(
+        \\func f(): Unit {
+        \\    let _ = RawArray<Int64>(3, initElement: { i => i })
+        \\}
+    , "第二个实参必须使用命名参数 repeat", "opencj/global_embed_api");
+    try expectDiagContainsWithFeatures(
+        \\func f(): Unit {
+        \\    let _ = RawArray<Int64>(3, 0)
+        \\}
+    , "第二个位置实参必须为初始化函数", "opencj/global_embed_api");
+    try expectDiagContainsWithFeatures(
+        \\func f(): Unit {
+        \\    let _ = RawArray<Int64, Int64>()
+        \\}
+    , "最多提供 1 个类型实参", "opencj/global_embed_api");
+}
+
+test "RawArray 默认仅在 std.core 可见" {
+    try expectDiagContains(
+        \\func f(): RawArray<Int64> {
+        \\    RawArray<Int64>()
+        \\}
+    , "未找到指定的类型名称");
+}
+
+test "VArray 构造器只接受一个位置初始化函数或命名 repeat" {
+    const src =
+        \\func initFn(): VArray<Int64, $3> {
+        \\    VArray<Int64, $3>({ i => i })
+        \\}
+        \\
+        \\func repeatValue(): VArray<Int64, $3> {
+        \\    VArray<Int64, $3>(repeat: 0)
+        \\}
+        \\
+        \\func fromLiteral(): VArray<Int64, $3> {
+        \\    let a: VArray<Int64, $3> = [1, 2, 3]
+        \\    a
+        \\}
+        \\
+        \\func ctypeElements(p: VArray<CPointer<Int64>, $3>, s: VArray<CString, $3>): Unit {
+        \\    let _ = (p, s)
+        \\}
+    ;
+    try expectNoDiagsWithFeatures(src, "");
+}
+
+test "VArray 构造器拒绝零实参、零值实参、item 命名实参与引用元素" {
+    try expectDiagContains(
+        \\func f(): VArray<Int64, $3> {
+        \\    VArray<Int64, $3>()
+        \\}
+    , "只接受一个实参");
+    try expectDiagContains(
+        \\func f(): Unit {
+        \\    let _ = VArray<Int64, $3>(0)
+        \\}
+    , "表达式类型与期望类型不兼容");
+    try expectDiagContains(
+        \\func f(): Unit {
+        \\    let _ = VArray<Int64, $3>(item: 0)
+        \\}
+    , "只接受命名实参 repeat");
+    try expectDiagContains(
+        \\func f(): Unit {
+        \\    let _ = VArray<Int64, $3>({ i => i }, { i => i })
+        \\}
+    , "只接受一个实参");
+    try expectDiagContains(
+        \\func f(): Unit {
+        \\    let _: VArray<String, $3> = VArray<String, $3>(repeat: "a")
+        \\}
+    , "VArray 元素类型不能包含引用类型");
+    try expectDiagContains(
+        \\struct Holder {
+        \\    Holder(let text: String) {}
+        \\}
+        \\func f(): Unit {
+        \\    let _: VArray<Holder, $3> = VArray<Holder, $3>(repeat: Holder("a"))
+        \\}
+    , "VArray 元素类型不能包含引用类型");
+}
+
+test "CPointer、CFunc 与 CString 构造与类型实参约束" {
+    const src =
+        \\func nullPtr(): CPointer<Int64> {
+        \\    CPointer<Int64>()
+        \\}
+        \\
+        \\func castPtr(p: CPointer<UInt8>): CPointer<Int64> {
+        \\    CPointer<Int64>(p)
+        \\}
+        \\
+        \\func fromCFunc(p: CPointer<UInt8>): CPointer<Int64> {
+        \\    CPointer<Int64>(CFunc<() -> Unit>(p))
+        \\}
+        \\
+        \\func floatPtr(): CPointer<Float32> {
+        \\    CPointer<Float32>()
+        \\}
+        \\
+        \\func cstring(p: CPointer<UInt8>): CString {
+        \\    CString(cString: p)
+        \\}
+    ;
+    try expectNoDiagsWithFeatures(src, "");
+}
+
+test "CPointer 拒绝非 CType 与 Float16 元素" {
+    try expectDiagContains(
+        \\func f(): Unit {
+        \\    let _ = CPointer<String>()
+        \\}
+    , "CPointer 的元素类型必须满足 CType");
+    try expectDiagContains(
+        \\func f(): Unit {
+        \\    let _ = CPointer<Float16>()
+        \\}
+    , "CPointer 的元素类型必须满足 CType");
+    try expectDiagContains(
+        \\func f(p: CPointer<Float16>): Unit {}
+    , "CPointer 的元素类型必须满足 CType");
+}
+
+test "CFunc 拒绝 Unit 形参、局部类型形参、VArray 返回与非 CType 形参" {
+    try expectDiagContains(
+        \\func f(p: CPointer<UInt8>): Unit {
+        \\    let _ = CFunc<(Unit) -> Unit>(p)
+        \\}
+    , "形参类型不能为 Unit");
+    try expectDiagContains(
+        \\class A {
+        \\    func f(p: CPointer<UInt8>): Unit {
+        \\        let _ = CFunc<(This) -> Unit>(p)
+        \\    }
+        \\}
+    , "形参类型不能为局部类型");
+    try expectDiagContains(
+        \\func f(p: CPointer<UInt8>): Unit {
+        \\    let _ = CFunc<() -> VArray<Int32, $3>>(p)
+        \\}
+    , "返回类型不能为 VArray");
+    try expectDiagContains(
+        \\func f(p: CPointer<UInt8>): Unit {
+        \\    let _ = CFunc<(String) -> Unit>(p)
+        \\}
+    , "必须满足 CType 约束");
+}
+
+test "CFunc 与 CString 构造拒绝缺失或类型不匹配的实参" {
+    try expectDiagContains(
+        \\func f(): Unit {
+        \\    let _ = CFunc<() -> Unit>()
+        \\}
+    , "必须恰好提供 1 个 CPointer 实参");
+    try expectDiagContains(
+        \\func f(): Unit {
+        \\    let _ = CString()
+        \\}
+    , "CString 构造调用必须恰好提供 1 个位置实参");
+    try expectDiagContains(
+        \\func f(): Unit {
+        \\    let _ = CString(CPointer<Int64>())
+        \\}
+    , "表达式类型与期望类型不兼容");
+    try expectDiagContains(
+        \\func f(): Unit {
+        \\    let _ = CString(p: CPointer<UInt8>())
+        \\}
+    , "CString 构造器不识别该命名实参");
+}
+
+test "CPointer 与 CFunc 类型注解在消解阶段校验 CType 与函数形参约束" {
+    try expectDiagContains(
+        \\func f(p: CFunc<(Unit) -> Unit>): Unit {}
+    , "CFunc 的形参类型不能为 Unit");
+    try expectDiagContains(
+        \\func f(p: CPointer<Float16>): Unit {}
+    , "CPointer 的元素类型必须满足 CType");
+}
+
+test "用户类型声明遮蔽内建 CPointer 与 RawArray 名称" {
+    const src =
+        \\package demo.shadow
+        \\
+        \\class CPointer<T> {
+        \\    CPointer() {}
+        \\}
+        \\
+        \\class RawArray<T> {
+        \\    RawArray() {}
+        \\}
+        \\
+        \\func ownPtr(): CPointer<Int64> {
+        \\    CPointer<Int64>()
+        \\}
+        \\
+        \\func ownRaw(): RawArray<Int64> {
         \\    RawArray<Int64>()
         \\}
     ;
-    const f = try db.addWorkspaceFile("/rawarray/ctor.cj", src, .{});
-    const diags = try db.allDiagnostics(gpa, f);
-    defer gpa.free(diags);
-    var errors: usize = 0;
-    for (diags) |d| {
-        if (d.severity == .err) errors += 1;
-    }
-    try std.testing.expect(errors >= 1);
+    try expectNoDiagsWithFeatures(src, "opencj/global_embed_api");
 }
 
 test "混合基础类型分支不存在唯一最小公共父类型" {
@@ -3218,6 +3506,34 @@ test "foreign 函数作为 CFunc 实参" {
         std.debug.print("CFunc 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
     }
     try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+/// 测试辅助：返回诊断列表中包含指定文本的错误条数。
+fn countDiagsContaining(diags: []const common.Diagnostic, needle: []const u8) usize {
+    var count: usize = 0;
+    for (diags) |d| {
+        if (d.severity == .err and std.mem.indexOf(u8, d.message, needle) != null) count += 1;
+    }
+    return count;
+}
+
+test "inout 操作数约束在普通函数调用与函数值调用位置生效" {
+    const src =
+        \\package demo.inout_arg
+        \\
+        \\func take(p: CPointer<Int64>): Unit {}
+        \\
+        \\func badLet(): Unit {
+        \\    let v: Int64 = 1
+        \\    take(inout v)
+        \\}
+        \\
+        \\func okVar(): Unit {
+        \\    var v: Int64 = 1
+        \\    take(inout v)
+        \\}
+    ;
+    try expectDiagContainsWithFeatures(src, "'inout' 只能修饰用 'var' 定义的变量", "opencj/global_embed_api");
 }
 
 test "嵌套空泛型构造器按外层形参类型实例化" {

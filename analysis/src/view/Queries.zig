@@ -244,6 +244,47 @@ pub fn completionsAt(
     return out.toOwnedSlice(alloc);
 }
 
+/// 将内置目录顶层类型符号追加到补全列表。
+///
+/// 目录包 `$builtin` 含 `$` 无法被导入，其类型按逻辑包 `std.core` 的预导入暴露；
+/// 可见性统一按 `db.builtinTypeVisible(def, file_pkg)` 判定（当前仅 `RawArray` 受
+/// `opencj/global_embed_api` 门控）；`VArray` 是类型关键字，不作为补全名称出现。
+/// `file_pkg` 是发起查询的文件所属包，`prefix` 为空时不过滤。
+/// 与 `out` 中已有的同名候选去重：已在源码 `std.core` 声明中的同名类型优先。
+pub fn appendBuiltinCatalogTypeCompletions(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(CompletionCandidate),
+    file_pkg: PackageId,
+    prefix: []const u8,
+) PlatformError!void {
+    var taken: std.StringHashMapUnmanaged(void) = .empty;
+    defer taken.deinit(db.gpa);
+    for (out.items) |cand| try taken.put(db.gpa, cand.label, {});
+
+    const catalog_types = [_]?DefId{
+        db.types.known.cpointer_type,
+        db.types.known.cstring_type,
+        db.types.known.cfunc_type,
+        db.types.known.raw_array_type,
+    };
+    for (catalog_types) |maybe_def| {
+        const def = maybe_def orelse continue;
+        if (!try db.builtinTypeVisible(def, file_pkg)) continue;
+        const entry = try db.getDef(def);
+        const label = db.strings.get(entry.name);
+        if (prefix.len > 0 and !std.mem.startsWith(u8, label, prefix)) continue;
+        if (taken.contains(label)) continue;
+        try taken.put(db.gpa, label, {});
+        try out.append(alloc, .{
+            .target = .{ .def = def },
+            .kind = entry.kind,
+            .label = label,
+            .doc = if (entry.doc) |d| db.strings.get(d) else null,
+        });
+    }
+}
+
 /// 收集包限定路径 `pkg.` 后的直接导出符号与预编译子包补全候选。
 fn collectPackageMemberCompletions(
     db: *Database,
@@ -275,6 +316,11 @@ fn collectPackageMemberCompletions(
             }
         }
     } else |_| {}
+
+    // 逻辑包 `std.core` 同时暴露内置目录类型；目录包 `$builtin` 不可导入，不作为真实包参与枚举。
+    if (db.isStdCorePackage(pkg_id)) {
+        try appendBuiltinCatalogTypeCompletions(db, alloc, &out, rd.pkg_id, prefix);
+    }
 
     if (db.config.preload_provider) |prov| {
         const subpkgs = try prov.vtable.listSubpackages(prov.ptr, db, pkg_id, db.gpa);
@@ -573,6 +619,88 @@ inline fn sourceOrder(src: common.DiagnosticSource) u8 {
         .typeck => 3,
         .linter => 4,
     };
+}
+
+/// 判定补全候选列表中是否存在指定标签（仅用于测试断言）。
+fn hasCompletionLabel(candidates: []const CompletionCandidate, label: []const u8) bool {
+    for (candidates) |cand| {
+        if (std.mem.eql(u8, cand.label, label)) return true;
+    }
+    return false;
+}
+
+/// 统计补全候选列表中指定标签的出现次数（仅用于测试断言）。
+fn countCompletionLabel(candidates: []const CompletionCandidate, label: []const u8) usize {
+    var count: usize = 0;
+    for (candidates) |cand| {
+        if (std.mem.eql(u8, cand.label, label)) count += 1;
+    }
+    return count;
+}
+
+/// 将特性列表文本解析为 `FeatureSet`（仅用于构造带特性的测试 `Database`）。
+fn testFeatureSet(text: []const u8) !common.features.FeatureSet {
+    return switch (common.features.resolveList(text)) {
+        .ok => |set| set,
+        .invalid_ref, .failure => error.UnexpectedFeatureOutcome,
+    };
+}
+
+test "无限定补全在 std.core 预导入中包含内置目录类型名并按特性控制 RawArray" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\func f(): Unit {
+        \\    
+        \\}
+    ;
+    const offset: u32 = @intCast(std.mem.indexOf(u8, src, "{\n").? + "{\n    ".len);
+
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const fid = try db.addWorkspaceFile("/builtin/view/completions.cj", src, .{});
+    const candidates = try completionsAt(&db, gpa, fid, offset);
+    defer gpa.free(candidates);
+    try std.testing.expect(hasCompletionLabel(candidates, "CPointer"));
+    try std.testing.expect(hasCompletionLabel(candidates, "CString"));
+    try std.testing.expect(hasCompletionLabel(candidates, "CFunc"));
+    // `VArray` 是类型关键字，不作为补全名称出现
+    try std.testing.expect(!hasCompletionLabel(candidates, "VArray"));
+    // 默认只在 `std.core` 包内可见 `RawArray`
+    try std.testing.expect(!hasCompletionLabel(candidates, "RawArray"));
+
+    var embedded_db = try Database.init(gpa, .{ .features = try testFeatureSet("opencj/global_embed_api") });
+    defer embedded_db.deinit();
+    const embedded_fid = try embedded_db.addWorkspaceFile("/builtin/view/completions.cj", src, .{});
+    const embedded = try completionsAt(&embedded_db, gpa, embedded_fid, offset);
+    defer gpa.free(embedded);
+    try std.testing.expect(hasCompletionLabel(embedded, "RawArray"));
+}
+
+test "std.core 逻辑包的成员补全包含内置目录类型名且不重复" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\import std.core
+        \\
+        \\func f(): Unit {
+        \\    let c: core.String
+        \\}
+    ;
+    const fid = try db.addWorkspaceFile("/builtin/view/core_member.cj", src, .{});
+    const offset: u32 = @intCast(std.mem.indexOf(u8, src, "core.String").? + "core.".len);
+    const candidates = try completionsAt(&db, gpa, fid, offset);
+    defer gpa.free(candidates);
+
+    // 源码 `std.core` 导出类型照常枚举
+    try std.testing.expect(hasCompletionLabel(candidates, "String"));
+    // 内置目录类型按逻辑包 `std.core` 暴露
+    try std.testing.expectEqual(@as(usize, 1), countCompletionLabel(candidates, "CPointer"));
+    try std.testing.expectEqual(@as(usize, 1), countCompletionLabel(candidates, "CString"));
+    try std.testing.expectEqual(@as(usize, 1), countCompletionLabel(candidates, "CFunc"));
+    try std.testing.expect(!hasCompletionLabel(candidates, "RawArray"));
+    try std.testing.expect(!hasCompletionLabel(candidates, "VArray"));
 }
 
 /// 判定字节是否属于 ASCII 标识符字符。
