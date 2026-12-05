@@ -1370,6 +1370,17 @@ fn registerTopItem(
                     const doc = try extractDocAtRange(db, st, f.range);
                     var flags = DefFlags.fromModifiers(f.modifiers, false, f.is_variadic);
                     flags.is_foreign = true;
+                    // 非块形式 `foreign func ...` 的注解书写在外层 `foreign` 项上；这些注解语义上修饰该函数，
+                    // 合并后再提取元数据，使 `@C`/`@CallingConv`/`@FastNative` 等标志落到成员 Def 上。
+                    var merged_annotations: []const common.Annotation = f.annotations;
+                    if (!fg.is_block and fg.members.len == 1 and fg.annotations.len > 0) {
+                        const buf = try a.alloc(common.Annotation, fg.annotations.len + f.annotations.len);
+                        @memcpy(buf[0..fg.annotations.len], fg.annotations);
+                        @memcpy(buf[fg.annotations.len..], f.annotations);
+                        merged_annotations = buf;
+                    }
+                    const annotation = try annotationMetaFromAnnotations(db, a, merged_annotations);
+                    flags.is_c = annotation.is_c;
                     const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                         .id = undefined,
                         .kind = .func_,
@@ -1381,6 +1392,7 @@ fn registerTopItem(
                         .doc = doc,
                         .flags = flags,
                         .is_header_decl = true,
+                        .annotation = annotation.meta,
                     });
                     try addTopExport(a, top_exports, name_id, def_id, .internal, fid);
                 }
@@ -3842,6 +3854,34 @@ test "isIntrinsicAllowedPackage 按编译器集合判定 @Intrinsic 包" {
     try std.testing.expect(!isIntrinsicAllowedPackage(&db, collection_pkg));
 }
 
+test "非块 foreign 项的外层注解合并到成员 Def 元数据" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\package demo.foreign_meta
+        \\
+        \\@C
+        \\@FastNative
+        \\foreign func strlen(s: CString): Int64
+    ;
+    const f = try db.addWorkspaceFile("/demo/foreign_meta/meta.cj", src, .{});
+    const pkg = try db.packageOfFile(f);
+    const ps = try db.packageState(pkg);
+    const name = try db.strings.intern("strlen");
+    const exports = ps.lookupTop(name);
+    try std.testing.expectEqual(@as(usize, 1), exports.len);
+    const de = try db.getDef(exports[0].def);
+    try std.testing.expect(de.flags.is_foreign);
+    try std.testing.expect(de.flags.is_c);
+    try std.testing.expect(de.annotation.is_fast_native);
+
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
 test "@C 目标与泛型约束、@Intrinsic 包集合的端到端诊断" {
     const gpa = std.testing.allocator;
     var db = try Database.init(gpa, .{});
@@ -3935,6 +3975,55 @@ fn countErrorMentions(diags: []const common.Diagnostic, needle: []const u8) usiz
         if (std.mem.indexOf(u8, d.message, needle) != null) count += 1;
     }
     return count;
+}
+
+test "@FastNative 允许修饰带 @NoHeapAlloc 的顶层函数" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\package demo.fastnative
+        \\
+        \\@FastNative
+        \\func plain(value: Int64): Int64 {
+        \\    return value
+        \\}
+        \\
+        \\@NoHeapAlloc
+        \\@FastNative
+        \\func managed(value: Int64): Int64 {
+        \\    return value
+        \\}
+        \\
+        \\class Holder {
+        \\    @NoHeapAlloc
+        \\    @FastNative
+        \\    func member(value: Int64): Int64 {
+        \\        return value
+        \\    }
+        \\}
+    ;
+
+    // 默认总表：`@NoHeapAlloc` 不是内置注解，`@FastNative` 修饰普通函数仍报目标错误。
+    var default_db = try Database.init(gpa, .{});
+    defer default_db.deinit();
+    const default_file = try default_db.addWorkspaceFile("/demo/fastnative/default.cj", src, .{});
+    const default_diags = try default_db.allDiagnostics(gpa, default_file);
+    defer gpa.free(default_diags);
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        countErrorMentions(default_diags, "注解 '@FastNative' 不能修饰该声明"),
+    );
+
+    // 启用 cjcj/cffi:1.0：带 `@NoHeapAlloc` 的顶层函数被放行，成员函数与无标记的普通函数仍报错。
+    var enabled_db = try Database.init(gpa, .{ .features = try expectFeatureSet("cjcj/cffi:1.0") });
+    defer enabled_db.deinit();
+    const enabled_file = try enabled_db.addWorkspaceFile("/demo/fastnative/enabled.cj", src, .{});
+    const enabled_diags = try enabled_db.allDiagnostics(gpa, enabled_file);
+    defer gpa.free(enabled_diags);
+    for (enabled_diags) |d| std.debug.print("@FastNative 探针意外诊断: {s}\n", .{d.message});
+    try std.testing.expectEqual(
+        @as(usize, 2),
+        countErrorMentions(enabled_diags, "注解 '@FastNative' 不能修饰该声明"),
+    );
 }
 
 test "@C 布局实参按 cjcj/cffi:1.0 门控并校验取值" {

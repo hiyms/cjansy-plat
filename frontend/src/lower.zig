@@ -6531,3 +6531,40 @@ test "Lowerer 按 feature 总表填充 Annotation.builtin" {
     );
 }
 
+test "foreign_decl 按是否出现 foreign_block 子节点填充 ForeignItem.is_block" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\@FastNative
+        \\foreign func c_add(a: Int64, b: Int64): Int64
+        \\
+        \\@C
+        \\foreign {
+        \\    func c_puts(s: CString): Int32
+        \\}
+        \\
+    ;
+
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFileWithFeatures(gpa, alloc, stree, &map, common.features.default_set);
+    try std.testing.expectEqual(@as(usize, 0), lowered.diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 2), lowered.hir_file.items.len);
+
+    // 单声明形式 `foreign func ...`：注解落在外层项上，成员是被修饰的函数声明。
+    const single = lowered.hir_file.items[0].foreign;
+    try std.testing.expect(!single.is_block);
+    try std.testing.expectEqual(@as(usize, 1), single.members.len);
+    try std.testing.expectEqual(std.meta.Tag(common.HirItem).func, std.meta.activeTag(single.members[0]));
+    try std.testing.expectEqual(@as(usize, 1), single.annotations.len);
+    try std.testing.expectEqual(common.annotation.BuiltinAnnotation.fast_native, single.annotations[0].builtin.?);
+
+    // 花括号块形式 `foreign { ... }`：is_block 为真，成员来自块体。
+    const block = lowered.hir_file.items[1].foreign;
+    try std.testing.expect(block.is_block);
+    try std.testing.expectEqual(@as(usize, 1), block.members.len);
+    try std.testing.expectEqual(std.meta.Tag(common.HirItem).func, std.meta.activeTag(block.members[0]));
+}

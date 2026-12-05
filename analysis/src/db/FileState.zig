@@ -586,6 +586,9 @@ fn hashItemHeader(h: *DualHasher, item: *const common.HirItem) void {
         },
         .foreign => |fg| {
             hashModifiers(h, fg.modifiers);
+            // 单声明 `foreign func` 与 `foreign { ... }` 的注解目标不同，块形式标志必须进入指纹，
+            // 否则增量更新可能沿用旧的注解诊断。
+            h.tag(@intFromBool(fg.is_block));
             h.int(@intCast(fg.members.len));
             for (fg.members) |*mem| hashItemHeader(h, mem);
         },
@@ -842,6 +845,16 @@ test "computeDeclFingerprint 忽略函数体内部修改但感知文档注释与
 
     try std.testing.expectEqual(fp1, fp2);
     try std.testing.expect(fp1 != fp3);
+}
+
+test "decl fingerprint 感知 foreign 块形式标志" {
+    const gpa = std.testing.allocator;
+    const single = "@FastNative\nforeign func f(): Int64\n";
+    const block = "@FastNative\nforeign {\n    func f(): Int64\n}\n";
+
+    const fp_single = try computeTestFp(gpa, single);
+    const fp_block = try computeTestFp(gpa, block);
+    try std.testing.expect(fp_single != fp_block);
 }
 
 /// 解析并计算单段源码声明头指纹的测试辅助函数。

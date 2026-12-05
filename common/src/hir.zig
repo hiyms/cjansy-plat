@@ -2627,7 +2627,7 @@ test "HirStmt 与 HirItem 全部变体覆盖及 HirFile 版本判定" {
         .{ .finalizer = .{ .params = empty_params, .body = &block, .range = rng(101, 104) } },
         .{ .primary_ctor = .{ .name = ident, .params = empty_params, .body = &block, .range = rng(105, 110) } },
         .{ .binding = .{ .kind = .let_, .pattern = &pat, .ty = &int_ty, .init = &int_expr, .range = rng(111, 118) } },
-        .{ .foreign = .{ .members = try alloc.dupe(HirItem, &.{alias_item}), .range = rng(119, 125) } },
+        .{ .foreign = .{ .members = try alloc.dupe(HirItem, &.{alias_item}), .is_block = true, .range = rng(119, 125) } },
         .{ .macro_ = .{ .name = ident, .params = empty_params, .body = &int_expr, .range = rng(126, 130) } },
         .{ .macro_expand = .{ .call = .{ .path = try alloc.dupe(Name, &.{ident}), .has_bang = true }, .wrapped = &alias_item, .range = rng(131, 135) } },
     };
@@ -2645,6 +2645,7 @@ test "HirStmt 与 HirItem 全部变体覆盖及 HirFile 版本判定" {
     try std.testing.expect(all_items[4].enum_.is_non_exhaustive);
     try std.testing.expectEqual(@as(usize, 1), all_items[4].enum_.variants.len);
     try std.testing.expectEqualStrings("f", all_items[11].primary_ctor.name.text);
+    try std.testing.expect(all_items[13].foreign.is_block);
 
     // 导入：分组、别名、通配符、组织名前缀与修饰符
     const imports = [_]ImportItem{
