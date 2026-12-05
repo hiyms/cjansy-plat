@@ -1274,51 +1274,69 @@ const FileResolver = struct {
 
     /// 判定名称是否为当前文件可见的无限定枚举构造器：当前包、显式导入条目与通配符导入包（含隐式 std.core）。
     fn isVisibleEnumConstructor(self: *FileResolver, name: common.Name) PlatformError!bool {
-        const name_id = try self.db.strings.intern(name.text);
-        if (self.pkg_state.enum_ctors.get(name_id)) |ctors| {
-            for (ctors) |ctor_def| {
-                const de = self.pkg_state.getDef(ctor_def.idx) orelse continue;
-                if (de.effective_vis == .private and (de.source_file == null or !common.FileId.eql(de.source_file.?, self.file))) continue;
-                return true;
-            }
-        }
-        // 包内任一文件导入的枚举类型，其构造器对整个包可见
-        for (self.pkg_state.lookupImportedEnumCtors(name_id)) |ctor_def| {
-            const de = self.db.getDef(ctor_def) catch continue;
-            if (de.effective_vis == .private and (de.source_file == null or !common.FileId.eql(de.source_file.?, self.file))) continue;
-            return true;
-        }
-        if (self.explicit_imports.get(name_id)) |entries| {
-            for (entries) |exp| {
-                const de = self.db.getDef(exp.def) catch continue;
-                if (de.kind == .enum_variant) return true;
-            }
-        }
-        // 显式导入的枚举类型（含别名导入与指向枚举的类型别名）展开其构造器为当前文件可见的无限定名称
-        var imported_enum_it = self.explicit_imports.valueIterator();
-        while (imported_enum_it.next()) |entries| {
-            for (entries.*) |exp| {
-                const enum_def = (try self.db.enumDeclOf(exp.def)) orelse continue;
-                const enum_entry = self.db.getDef(enum_def) catch continue;
-                for (enum_entry.members) |m_def| {
-                    const me = self.db.getDef(m_def) catch continue;
-                    if (me.kind == .enum_variant and me.name == name_id) return true;
-                }
-            }
-        }
-        for (self.glob_import_pkgs.items) |gp| {
-            const ps = self.db.packageState(gp) catch continue;
-            const rel = self.db.pkg_interner.relation(self.pkg_state.pkg_id, gp);
-            const ctors = ps.enum_ctors.get(name_id) orelse continue;
-            for (ctors) |ctor_def| {
-                const de = ps.getDef(ctor_def.idx) orelse continue;
-                if (!access_mod.isVisibleInRelation(de.effective_vis, rel)) continue;
-                return true;
-            }
-        }
-        return false;
+        return isVisibleEnumCtorName(self.db, self.file, self.pkg_state, &self.explicit_imports, self.glob_import_pkgs.items, name);
     }
 };
+
+/// 判定名称是否为当前文件可见的无限定枚举构造器：当前包、包内任一文件导入的枚举构造器、
+/// 当前文件显式导入条目（含指向枚举的类型别名）与通配符导入包（含隐式 std.core）。
+///
+/// 名字消解与类型检查共用此实现，避免两处枚举构造器可见性口径漂移。
+///
+/// 指针内存约定：`db`、`pkg_state`、`explicit_imports` 与 `glob_import_pkgs` 仅作只读借用，
+/// 不转移所有权。
+pub fn isVisibleEnumCtorName(
+    db: *Database,
+    file: common.FileId,
+    pkg_state: *const PackageState,
+    explicit_imports: *const std.AutoHashMapUnmanaged(InternedId, []const ExportEntry),
+    glob_import_pkgs: []const PackageId,
+    name: common.Name,
+) PlatformError!bool {
+    const name_id = try db.strings.intern(name.text);
+    if (pkg_state.enum_ctors.get(name_id)) |ctors| {
+        for (ctors) |ctor_def| {
+            const de = pkg_state.getDef(ctor_def.idx) orelse continue;
+            if (de.effective_vis == .private and (de.source_file == null or !common.FileId.eql(de.source_file.?, file))) continue;
+            return true;
+        }
+    }
+    // 包内任一文件导入的枚举类型，其构造器对整个包可见
+    for (pkg_state.lookupImportedEnumCtors(name_id)) |ctor_def| {
+        const de = db.getDef(ctor_def) catch continue;
+        if (de.effective_vis == .private and (de.source_file == null or !common.FileId.eql(de.source_file.?, file))) continue;
+        return true;
+    }
+    if (explicit_imports.get(name_id)) |entries| {
+        for (entries) |exp| {
+            const de = db.getDef(exp.def) catch continue;
+            if (de.kind == .enum_variant) return true;
+        }
+    }
+    // 显式导入的枚举类型（含别名导入与指向枚举的类型别名）展开其构造器为当前文件可见的无限定名称
+    var imported_enum_it = explicit_imports.valueIterator();
+    while (imported_enum_it.next()) |entries| {
+        for (entries.*) |exp| {
+            const enum_def = (try db.enumDeclOf(exp.def)) orelse continue;
+            const enum_entry = db.getDef(enum_def) catch continue;
+            for (enum_entry.members) |m_def| {
+                const me = db.getDef(m_def) catch continue;
+                if (me.kind == .enum_variant and me.name == name_id) return true;
+            }
+        }
+    }
+    for (glob_import_pkgs) |gp| {
+        const ps = db.packageState(gp) catch continue;
+        const rel = db.pkg_interner.relation(pkg_state.pkg_id, gp);
+        const ctors = ps.enum_ctors.get(name_id) orelse continue;
+        for (ctors) |ctor_def| {
+            const de = ps.getDef(ctor_def.idx) orelse continue;
+            if (!access_mod.isVisibleInRelation(de.effective_vis, rel)) continue;
+            return true;
+        }
+    }
+    return false;
+}
 
 /// 文件级词法早绑定入口：在 `FileQueryState.sema_arena` 中构建不可变 `FileResolveData`，返回指针借用自 `sema_arena`。
 ///

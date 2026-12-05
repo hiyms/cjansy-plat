@@ -12,6 +12,7 @@ const file_state_mod = @import("../db/FileState.zig");
 const pkg_state_mod = @import("../db/PackageState.zig");
 const db_mod = @import("../db/Database.zig");
 const scope_mod = @import("../resolve/scope.zig");
+const file_resolve_mod = @import("../resolve/file.zig");
 const access_mod = @import("../resolve/access.zig");
 const package_mod = @import("../resolve/package.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
@@ -4050,12 +4051,13 @@ pub const ItemChecker = struct {
         _ = try self.checkExpr(cond, TypeInterner.bool_ty);
     }
 
-    /// 检查由 `||` 连接的条件分支不能引入 `let` 模式变量（对应编译器 `sema_var_in_or_condition`）。
+    /// 检查由 `||` 连接的条件分支不能引入 `let` 模式绑定变量（对应编译器 `sema_var_in_or_condition`）。
+    /// 只在条件子树真正引入绑定变量时诊断，`let None <- x` 这类匹配枚举构造器的模式不引入变量。
     fn checkNoVarsInOrCondition(self: *ItemChecker, expr: *const common.HirExpr) PlatformError!void {
         if (expr.* != .binary) return;
         const b = expr.binary;
         if (b.op != .logical_and and b.op != .logical_or) return;
-        if (b.op == .logical_or and (exprContainsLetDestructor(b.lhs) or exprContainsLetDestructor(b.rhs))) {
+        if (b.op == .logical_or and try self.exprIntroducesPatternVars(expr)) {
             try self.emitDiag(b.range, .err, "由 '||' 连接的条件不能引入 let 模式变量");
             return;
         }
@@ -4063,14 +4065,57 @@ pub const ItemChecker = struct {
         try self.checkNoVarsInOrCondition(b.rhs);
     }
 
-    /// 判定条件表达式子树是否包含 `let` 模式解构。
-    fn exprContainsLetDestructor(expr: *const common.HirExpr) bool {
+    /// 判定条件表达式子树是否通过 `let` 模式解构引入绑定变量（对应编译器 `CollectVariables`）。
+    fn exprIntroducesPatternVars(self: *ItemChecker, expr: *const common.HirExpr) PlatformError!bool {
         return switch (expr.*) {
-            .let_destructor => true,
-            .binary => |b| b.op == .logical_and and
-                (exprContainsLetDestructor(b.lhs) or exprContainsLetDestructor(b.rhs)),
+            .let_destructor => |ld| blk: {
+                for (ld.patterns) |*pat| {
+                    if (try self.patternIntroducesVar(pat)) break :blk true;
+                }
+                break :blk false;
+            },
+            .binary => |b| blk: {
+                if (b.op != .logical_and and b.op != .logical_or) break :blk false;
+                if (try self.exprIntroducesPatternVars(b.lhs)) break :blk true;
+                break :blk try self.exprIntroducesPatternVars(b.rhs);
+            },
             else => false,
         };
+    }
+
+    /// 判定单个模式是否引入绑定变量：绑定模式（含 `let None <- x` 这类 HIR 中仍为绑定名、按可见枚举构造器
+    /// 解析为构造器模式的名字）与具名类型/异常模式引入变量，元组与枚举构造器模式按子模式递归判定。
+    fn patternIntroducesVar(self: *ItemChecker, pat: *const common.HirPattern) PlatformError!bool {
+        return switch (pat.*) {
+            .binding => |bp| !(try self.isVisibleEnumConstructor(bp.name)),
+            .tuple => |tp| blk: {
+                for (tp.elements) |*el| {
+                    if (try self.patternIntroducesVar(el)) break :blk true;
+                }
+                break :blk false;
+            },
+            .enum_ => |ep| blk: {
+                for (ep.args) |*arg| {
+                    if (try self.patternIntroducesVar(arg)) break :blk true;
+                }
+                break :blk false;
+            },
+            .typed => |tp| tp.name != null,
+            .except_type, .command_type => |cp| cp.name != null,
+            .wildcard, .const_ => false,
+        };
+    }
+
+    /// 判定名称是否为当前文件可见的无限定枚举构造器；实现与名字消解共用，避免两处口径漂移。
+    fn isVisibleEnumConstructor(self: *ItemChecker, name: common.Name) PlatformError!bool {
+        return file_resolve_mod.isVisibleEnumCtorName(
+            self.db,
+            self.global_item.file,
+            self.pkg_state,
+            &self.resolve_data.explicit_imports,
+            self.resolve_data.glob_import_pkgs,
+            name,
+        );
     }
 
     /// 将枚举模式选择器类型归一化为可匹配的枚举类型：解包 `class_this`、沿类型形参上界查找名义枚举，
@@ -5335,6 +5380,40 @@ test "CPointer 的 += 与 -= 在普通上下文报错，unsafe 块内通过" {
     const unsafe_diags = try db.allDiagnostics(gpa, unsafe_f);
     defer gpa.free(unsafe_diags);
     try expectTotalDiags("CPointer unsafe 块与数值复合赋值", unsafe_diags, 0);
+}
+
+test "|| 条件只在引入绑定变量时报错：构造器模式通过，绑定模式报错" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const src =
+        \\func bothNone(a: ?Int64, b: ?Int64): Bool {
+        \\    if ((let None <- a) || (let None <- b)) {
+        \\        return false
+        \\    }
+        \\    return true
+        \\}
+        \\
+        \\func someOrTrue(a: ?Int64): Bool {
+        \\    if ((let Some(v) <- a) || true) {
+        \\        return false
+        \\    }
+        \\    return true
+        \\}
+        \\
+        \\func varOrTrue(a: ?Int64): Bool {
+        \\    if ((let x <- a) || true) {
+        \\        return false
+        \\    }
+        \\    return true
+        \\}
+    ;
+    const f = try db.addWorkspaceFile("/condition/or_pattern.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    try expectErrDiagsContaining("|| 条件枚举构造器模式", diags, "由 '||' 连接的条件不能引入 let 模式变量", 2);
+    try expectTotalDiags("|| 条件绑定变量", diags, 2);
 }
 
 test "RawArray repeat 字面量按元素类型窄化并拒绝越界值" {

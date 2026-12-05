@@ -27,6 +27,7 @@ const DefId = ids.DefId;
 const EarlyCandidate = scope_mod.EarlyCandidate;
 const InternedId = ids.InternedId;
 const LocalSolver = solver_mod.LocalSolver;
+const SolverTyId = solver_mod.SolverTyId;
 const PlatformError = file_state_mod.PlatformError;
 const SubstPack = solver_mod.SubstPack;
 const SymbolRef = ids.SymbolRef;
@@ -87,6 +88,11 @@ const MatchedCandidate = struct {
     cand: EarlyCandidate,
     sig: *const CallableHeaderSig,
     inst_param_tys: []const TypeId,
+    /// 按实参顺序的声明形参模板：`sig.params` 的声明类型经接收者类型实参替换后的结果，
+    /// 但**不**用本次调用求解出的函数类型实参替换（最具体比较要求按声明形参而非实例化形参比较）。
+    param_tpls: []const TypeId,
+    /// 每个函数类型形参在本次调用前是否已由接收者或期望返回类型确定（最具体比较时不为其建变量）。
+    bound_targs: []const ?TypeId,
     type_args: TypeListId,
     ret_ty: TypeId,
     arg_to_param: []const u32,
@@ -279,7 +285,7 @@ pub fn resolveCallOverload(
         }
 
         // 最具体候选淘汰排序（尾随闭包候选已在匹配期按函数类型形参筛选）
-        const best_opt = try selectMostSpecific(db, req.file, req.receiver_ty, legals.items);
+        const best_opt = try selectMostSpecific(checker, req, legals.items);
         if (best_opt) |best| {
             const final_ret = try finalizeCandidateReturn(checker, best);
             try recheckCallArguments(checker, req, best, arg_tys, arg_base_tys);
@@ -345,7 +351,7 @@ fn refineContextualArgTys(
     arg_tys: []const TypeId,
     probe_params: []const TypeId,
 ) PlatformError![]const TypeId {
-    if (req.precomputed_arg_tys != null) return arg_tys;
+    const db = checker.db;
     var refined: ?[]TypeId = null;
     for (0..arg_tys.len) |i| {
         const param_ty = probe_params[i];
@@ -366,12 +372,61 @@ fn refineContextualArgTys(
         };
         if (!needs_probe and !tuple_probe) continue;
         const e = expr orelse continue;
+        // 已预计算的实参（二元运算符右侧等）仍对上下文相关表达式按形参重探，
+        // 否则 `Option<Decl> == Some(x)` 的右侧枚举构造器调用无法按运算符形参补全类型实参。
+        if (req.precomputed_arg_tys != null and !isContextualArgExpr(checker, e)) continue;
         const probed = try probeArgType(checker, e, param_ty);
         if (probed == TypeInterner.err_ty or probed == TypeInterner.quest_ty) continue;
+        const merged = try mergeTupleArgProbe(db, arg_tys[i], probed);
+        // 探测结果含占位符而探测前类型不含时保留探测前类型：按只部分解出的形参模板（如 `Iterable<quest>`）
+        // 重检会把原本完整的 `Array<Int64>` / `(Int64) -> Array<Int64>` 退化为 `Array<quest>`，
+        // 使类型实参无法从完整类型反推。
+        if (isPlaceholderTy(db, merged) and !isPlaceholderTy(db, arg_tys[i])) {
+            continue;
+        }
+        // 数组字面量按探测前类型复核：`[this]`（Rune）也会“匹配” `Array<UInt8>`，须以元素窄化能力确认。
+        if (e.* == .array_lit) {
+            const arr_def = db.types.known.array_struct orelse continue;
+            const merged_data = db.types.get(merged);
+            if (merged_data != .nominal or !DefId.eql(merged_data.nominal.def, arr_def)) continue;
+            const merged_args = db.types.getList(merged_data.nominal.args);
+            if (merged_args.len != 1) continue;
+            if (!try arrayLitMatchesElem(checker, req, e.array_lit, arg_tys[i], merged_args[0])) continue;
+        }
         if (refined == null) refined = try scratch.dupe(TypeId, arg_tys);
-        refined.?[i] = probed;
+        refined.?[i] = merged;
     }
     return refined orelse arg_tys;
+}
+
+/// 合并元组实参的重检结果与重检前类型：逐元素优先采用重检结果，但重检元素为未解占位符而原元素已确定时保留原元素。
+/// 泛型求解前按只部分解出的形参模板（元素为 `quest`）重检元组字面量会把已综合出的具体元素类型替换成占位符，
+/// 使类型实参无法由元组元素反推，因此按元素保留信息更完整的一侧。
+/// 返回的类型由 `Database` 类型池驻留，调用者不得释放。
+fn mergeTupleArgProbe(db: *db_mod.Database, prev: TypeId, probed: TypeId) PlatformError!TypeId {
+    const prev_data = db.types.get(prev);
+    const probed_data = db.types.get(probed);
+    if (prev_data != .tuple or probed_data != .tuple) return probed;
+    const prev_elems = db.types.getList(prev_data.tuple);
+    const probed_elems = db.types.getList(probed_data.tuple);
+    if (prev_elems.len != probed_elems.len) return probed;
+    const merged = try db.gpa.alloc(TypeId, prev_elems.len);
+    defer db.gpa.free(merged);
+    var changed = false;
+    for (prev_elems, probed_elems, 0..) |prev_elem, probed_elem, i| {
+        merged[i] = if (isPlaceholderTy(db, probed_elem) and !isPlaceholderTy(db, prev_elem))
+            prev_elem
+        else
+            try mergeTupleArgProbe(db, prev_elem, probed_elem);
+        if (merged[i] != probed_elem) changed = true;
+    }
+    if (!changed) return probed;
+    return db.types.intern(.{ .tuple = try db.types.internList(merged) });
+}
+
+/// 判定类型是否含未解占位符 `quest` 或错误类型 `err`（递归检查复合类型内部）。
+fn isPlaceholderTy(db: *db_mod.Database, ty: TypeId) bool {
+    return db.types.hasQuest(ty) or db.types.hasErr(ty);
 }
 
 /// 计算 `inout` 实参在调用处的类型：引用传值表达式的类型为 `CPointer<T>`（`VArray<T, $N>` 按 `CPointer<T>` 传递）。
@@ -675,6 +730,21 @@ fn matchSingleCandidate(
         ret_ty = try subtype_mod.substituteNominalParams(db, ret_ty, sig.type_params, tpl_args);
     }
 
+    // 按实参顺序提取声明形参模板（仅做接收者类型实参替换），供最具体候选比较使用：
+    // 比较必须基于声明形参而非本次调用实例化后的形参，否则 `Hash<T>(Option<T>)` 与 `Hash(Node)`
+    // 对同一实参会被误判为同等具体。
+    const arg_param_tpls = try scratch.alloc(TypeId, total_args);
+    for (0..total_args) |i| {
+        const p_idx = arg_to_param[i];
+        const raw_tpl = if (@as(usize, p_idx) >= params.len)
+            TypeInterner.quest_ty
+        else if (variadic_mode and p_idx == positional_count - 1)
+            variadic_elem_ty.?
+        else
+            param_tpls[p_idx];
+        arg_param_tpls[i] = try subtype_mod.substituteNominalParams(db, raw_tpl, receiver_tps, receiver_targs);
+    }
+
     if (sig.type_params.len == 0 and free_container_tps.items.len == 0) {
         for (0..total_args) |i| {
             const p_idx = arg_to_param[i];
@@ -852,6 +922,8 @@ fn matchSingleCandidate(
         .cand = cand,
         .sig = sig,
         .inst_param_tys = inst_param_tys,
+        .param_tpls = arg_param_tpls,
+        .bound_targs = bound_targs,
         .type_args = resolved_type_args,
         .ret_ty = ret_ty,
         .arg_to_param = arg_to_param,
@@ -885,9 +957,8 @@ fn promotedRetForUnify(
 
 /// 在多个同等优先级合法候选中按 `CompareFuncCandidates` 选择唯一最具体候选。
 fn selectMostSpecific(
-    db: *db_mod.Database,
-    file: common.FileId,
-    receiver_ty: ?TypeId,
+    checker: *checker_mod.ItemChecker,
+    req: CallResolveRequest,
     legals: []const MatchedCandidate,
 ) PlatformError!?MatchedCandidate {
     var best_idx: ?usize = null;
@@ -895,8 +966,8 @@ fn selectMostSpecific(
         var beats_all = true;
         for (legals, 0..) |cand_j, j| {
             if (i == j) continue;
-            const i_to_j = try isMoreSpecific(db, file, receiver_ty, cand_i, cand_j);
-            const j_to_i = try isMoreSpecific(db, file, receiver_ty, cand_j, cand_i);
+            const i_to_j = try isMoreSpecific(checker, req, cand_i, cand_j);
+            const j_to_i = try isMoreSpecific(checker, req, cand_j, cand_i);
             if (!i_to_j or j_to_i) {
                 beats_all = false;
                 break;
@@ -910,33 +981,32 @@ fn selectMostSpecific(
     return if (best_idx) |idx| legals[idx] else null;
 }
 
-/// 判定候选 `a` 是否比候选 `b` 更具体（对应 `CompareFuncCandidates` 与 `CompareParamTys`）。
+/// 判定候选 `a` 是否比候选 `b` 更具体（对应 `CompareFuncCandidates`）；
+/// 比较基于按实参顺序的**声明形参模板**，而非本次调用实例化后的形参类型。
 fn isMoreSpecific(
-    db: *db_mod.Database,
-    file: common.FileId,
-    receiver_ty: ?TypeId,
+    checker: *checker_mod.ItemChecker,
+    req: CallResolveRequest,
     a: MatchedCandidate,
     b: MatchedCandidate,
 ) PlatformError!bool {
-    if (a.inst_param_tys.len != b.inst_param_tys.len) return false;
-    var strictly_better = false;
-    for (a.inst_param_tys, b.inst_param_tys) |ta, tb| {
-        if (ta == tb) continue;
-        const da = db.types.get(ta);
-        const db_t = db.types.get(tb);
-        if (da == .prim and db_t == .prim and da.prim.isNumeric() and db_t.prim.isNumeric()) {
-            const ord = literal_mod.compareNumericPriority(da.prim, db_t.prim);
-            if (ord == .gt) return false;
-            if (ord == .lt) strictly_better = true;
-            continue;
-        }
-        if (!try subtype_mod.isSubtype(db, file, ta, tb, .{})) return false;
-        if (!try subtype_mod.isSubtype(db, file, tb, ta, .{})) strictly_better = true;
-    }
-    if (strictly_better) return true;
+    const db = checker.db;
+    if (a.param_tpls.len != b.param_tpls.len) return false;
+    const a_to_b = try candidateAccepts(checker, req, a, b);
+    const b_to_a = try candidateAccepts(checker, req, b, a);
+    if (a_to_b != b_to_a) return a_to_b;
+    // 双向均可传或双向均不可传：形参模板无法区分具体性，仅在形参完全等价时按声明性质取舍。
+    if (!a_to_b) return false;
 
-    // 形参替换后完全等价时：非泛型候选优于需要实例化的泛型候选
-    if (a.sig.type_params.len == 0 and b.sig.type_params.len > 0) return true;
+    var identical = true;
+    for (a.param_tpls, b.param_tpls) |ta, tb| {
+        if (ta != tb) {
+            identical = false;
+            break;
+        }
+    }
+
+    // 形参声明类型完全等价时：非泛型候选优于需要实例化的泛型候选
+    if (identical and a.sig.type_params.len == 0 and b.sig.type_params.len > 0) return true;
 
     // 签名完全一致时按声明性质取舍：有实现的成员优于接口或抽象声明，更派生的声明优于其父类型或接口声明
     if (a.cand.ref == .def and b.cand.ref == .def) {
@@ -951,7 +1021,7 @@ fn isMoreSpecific(
                 if (!DefId.eql(oa, ob)) {
                     if (nominalDerivesFrom(db, oa, ob)) return true;
                     // 接收者自身声明的成员优于其父类型或接口声明的同名成员
-                    if (receiver_ty) |rty| {
+                    if (req.receiver_ty) |rty| {
                         if (db.types.get(rty) == .nominal) {
                             const recv_def = db.types.get(rty).nominal.def;
                             if (DefId.eql(oa, recv_def)) return true;
@@ -968,6 +1038,109 @@ fn isMoreSpecific(
         }
     }
     return false;
+}
+
+/// 判定候选 `a` 的声明形参模板能否作为实参传入候选 `b`（对应 `CompareFuncCandidates` 的单向比较）：
+/// `b` 的形参含泛型类型形参时按局部类型实参推导判定，否则逐位按数值优先级与子类型判定。
+fn candidateAccepts(
+    checker: *checker_mod.ItemChecker,
+    req: CallResolveRequest,
+    a: MatchedCandidate,
+    b: MatchedCandidate,
+) PlatformError!bool {
+    const db = checker.db;
+    const scratch = checker.scratch.allocator();
+    const count = a.param_tpls.len;
+    if (count != b.param_tpls.len) return false;
+
+    var b_has_generic_param = false;
+    for (b.param_tpls) |tpl| {
+        if (templateHasTypeParam(db, tpl)) {
+            b_has_generic_param = true;
+            break;
+        }
+    }
+
+    if (!b_has_generic_param or b.sig.type_params.len == 0) {
+        for (0..count) |i| {
+            switch (compareNumericTemplates(db, a.param_tpls[i], b.param_tpls[i])) {
+                .rejects => return false,
+                .accepts => continue,
+                .not_numeric => {},
+            }
+            if (!try subtype_mod.isSubtype(db, req.file, a.param_tpls[i], b.param_tpls[i], .{})) return false;
+        }
+        return true;
+    }
+
+    // `b` 含未确定的泛型形参：以 `a` 的声明形参模板为实参，对 `b` 的形参模板做局部类型实参推导。
+    var solver = LocalSolver.init(db.gpa, db, req.file);
+    defer solver.deinit();
+    var pack: SubstPack = .{};
+    defer pack.deinit(db.gpa);
+    for (b.sig.type_params, 0..) |tp, i| {
+        if (b.bound_targs[i] != null) continue;
+        const tv = try solver.allocTyVar(tp);
+        try pack.u2i.put(db.gpa, tp, tv);
+    }
+    try solver.initUpperBounds(&pack, b.sig.where_bounds);
+
+    const s_args = try scratch.alloc(SolverTyId, count);
+    const s_params = try scratch.alloc(SolverTyId, count);
+    for (0..count) |i| {
+        switch (compareNumericTemplates(db, a.param_tpls[i], b.param_tpls[i])) {
+            .rejects => return false,
+            else => {},
+        }
+        s_args[i] = try solver.addSolverTy(.{ .concrete = a.param_tpls[i] });
+        s_params[i] = try solver.liftFromTypeId(b.param_tpls[i], &pack.u2i);
+    }
+    const s_ret_ph = try solver.addSolverTy(.{ .quest = {} });
+    if (!try solver.unifyCallArgs(s_args, s_params, s_ret_ph, null)) return false;
+    if (try solver.solve(&pack, false) != .solved) return false;
+    return solver.checkWhereConstraints(b.sig.where_bounds, &pack, null, null, req.call_range);
+}
+
+/// 声明形参模板的数值优先级比较结果（数值优先级已在逐位比较内处理，数值对不再做子类型判定）。
+const NumericTemplateCmp = enum { not_numeric, accepts, rejects };
+
+/// 比较两个声明形参模板的数值优先级：`a` 的优先级低于 `b` 时视为不可传。
+fn compareNumericTemplates(db: *db_mod.Database, a_ty: TypeId, b_ty: TypeId) NumericTemplateCmp {
+    const da = db.types.get(a_ty);
+    const db_ty = db.types.get(b_ty);
+    if (da != .prim or db_ty != .prim) return .not_numeric;
+    if (!da.prim.isNumeric() or !db_ty.prim.isNumeric()) return .not_numeric;
+    return if (literal_mod.compareNumericPriority(da.prim, db_ty.prim) == .gt) .rejects else .accepts;
+}
+
+/// 递归判定类型中是否含通用类型形参（对应 `Ty::HasGeneric`）。
+fn templateHasTypeParam(db: *db_mod.Database, ty: TypeId) bool {
+    return switch (db.types.get(ty)) {
+        .type_param => true,
+        .err, .quest, .ideal_int, .ideal_float, .prim, .class_this => false,
+        .nominal => |n| blk: {
+            for (db.types.getList(n.args)) |a| {
+                if (templateHasTypeParam(db, a)) break :blk true;
+            }
+            break :blk false;
+        },
+        .cpointer => |c| templateHasTypeParam(db, c),
+        .raw_array => |r| templateHasTypeParam(db, r),
+        .varray => |v| templateHasTypeParam(db, v.elem),
+        .tuple => |t| blk: {
+            for (db.types.getList(t)) |e| {
+                if (templateHasTypeParam(db, e)) break :blk true;
+            }
+            break :blk false;
+        },
+        .func => |f| blk: {
+            if (templateHasTypeParam(db, f.ret)) break :blk true;
+            for (db.types.getList(f.params)) |p| {
+                if (templateHasTypeParam(db, p)) break :blk true;
+            }
+            break :blk false;
+        },
+    };
 }
 
 /// 判定成员是否为待实现声明（`abstract` 方法或接口中无函数体的方法），实现方另提供的同名成员优先。
@@ -1090,7 +1263,10 @@ fn argMatchesParamImpl(
         else
             req.trailing_lambda;
         if (arg_expr) |ae| {
-            if (ae.* == .lambda) {
+            // 仅在存在未标注形参时按形参个数放行（形参类型由目标函数类型注入）；
+            // 全部形参已标注的 Lambda 必须走后续按函数逆变规则的子类型判定，
+            // 否则 `{ _: Block => ... }` 会同时匹配 `(Expression) -> VR` 与 `(Block) -> VR` 并按逆变错选前者。
+            if (ae.* == .lambda and lambdaHasUnannotatedParam(ae.lambda)) {
                 const unboxed_p = db.types.unboxOption(param_ty);
                 if (db.types.get(unboxed_p) == .func) {
                     const p_list = db.types.getList(db.types.get(unboxed_p).func.params);
@@ -1552,4 +1728,57 @@ fn matchEnumCtorArity(db: *db_mod.Database, cdef: DefId, arg_count: ?usize) Plat
         return if (arg_count) |n| sig.params.len == n else false;
     }
     return arg_count == null or arg_count.? == 0;
+}
+
+/// 测试辅助：断言诊断列表为空，否则打印全部诊断并返回失败。
+fn expectNoDiags(label: []const u8, diags: []const common.Diagnostic) !void {
+    if (diags.len == 0) return;
+    std.debug.print("\n{s}（{d} 条诊断）\n", .{ label, diags.len });
+    for (diags) |d| std.debug.print("  - [{d}..{d}] {s}: {s}\n", .{ d.range.start, d.range.end, @tagName(d.severity), d.message });
+    return error.TestUnexpectedDiags;
+}
+
+test "泛型构造器按元组字面量逐元素反推类型实参（无期望返回类型）" {
+    const gpa = std.testing.allocator;
+    var db = try db_mod.Database.init(gpa, .{});
+    defer db.deinit();
+
+    const lib_src =
+        \\package fix7.tuple
+        \\
+        \\public struct TupleWrapper2<T0, T1> {
+        \\    public TupleWrapper2(public let tuple: (T0, T1)) {}
+        \\}
+    ;
+    const use_src =
+        \\package fix7.tuple.use
+        \\
+        \\import fix7.tuple.*
+        \\
+        \\public func inferPair(t0: Int64, t1: String) {
+        \\    let w = TupleWrapper2((t0, t1))
+        \\    w
+        \\}
+    ;
+    const f_lib = try db.addWorkspaceFile("/fix7/tuple/lib.cj", lib_src, .{});
+    const f_use = try db.addWorkspaceFile("/fix7/tuple/use.cj", use_src, .{});
+    const diags = try db.allDiagnostics(gpa, f_use);
+    defer gpa.free(diags);
+    try expectNoDiags("跨包元组构造器推断", diags);
+
+    const lib_pkg = try db.packageOfFile(f_lib);
+    const lib_ps = try db.packageState(lib_pkg);
+    const s_wrapper = try db.strings.intern("TupleWrapper2");
+    const wrapper_def = lib_ps.lookupTop(s_wrapper)[0].def;
+
+    const use_pkg = try db.packageOfFile(f_use);
+    const use_ps = try db.packageState(use_pkg);
+    const s_infer = try db.strings.intern("inferPair");
+    const infer_def = use_ps.lookupTop(s_infer)[0].def;
+
+    const expected = try db.types.intern(.{ .nominal = .{
+        .def = wrapper_def,
+        .args = try db.types.internList(&.{ TypeInterner.int64_ty, try db.types.internString() }),
+    } });
+    try std.testing.expectEqual(expected, try db.returnTypeOf(infer_def));
 }
