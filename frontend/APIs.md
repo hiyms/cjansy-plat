@@ -1,6 +1,6 @@
 # `frontend` 外部 API
 
-入口模块为 `frontend`（对应 `frontend/src/root.zig`），对外导出词法分析器模块 `frontend.lexer`、语法解析器模块 `frontend.parser`、绿树构建模块 `frontend.tree` 与 CST→HIR 降低器模块 `frontend.lower`。顶层同时导出 `frontend.GreenBuilder`、`frontend.treeBuild`、`frontend.Lowerer`、`frontend.LoweredItem`、`frontend.LoweredFile`、`frontend.lowerItem` 与 `frontend.lowerFile`。
+入口模块为 `frontend`（对应 `frontend/src/root.zig`），对外导出词法分析器模块 `frontend.lexer`、语法解析器模块 `frontend.parser`、绿树构建模块 `frontend.tree` 与 CST→HIR 降低器模块 `frontend.lower`。顶层同时导出 `frontend.GreenBuilder`、`frontend.treeBuild`、`frontend.Lowerer`、`frontend.LoweredItem`、`frontend.LoweredFile`、`frontend.lowerItem`、`frontend.lowerFile` 与 `frontend.lowerFileWithFeatures`。
 
 ---
 
@@ -29,7 +29,10 @@ pub const Error = error{
 | :--- | :--- |
 | `raw: []const u8` | 借用的待扫描 UTF-8 源码切片。 |
 | `index: u32` | 当前扫描游标字节下标（范围 `0..=raw.len`）。 |
-| `pub inline fn new(source: []const u8) Error!Lexer` | 创建词法分析器，借用 `source` 切片；超长时返回 `error.SourceTooLarge`。 |
+| `feature_table: common.features.PartTable` | 本实例使用的 lexer 部分启用表，默认 `common.features.default_lexer_table`；决定 Rune 字面量与代数效应关键字的识别。 |
+| `pub inline fn new(source: []const u8) Error!Lexer` | 用默认启用表创建词法分析器，借用 `source` 切片；超长时返回 `error.SourceTooLarge`。 |
+| `pub inline fn newWithFeatures(source: []const u8, set: common.features.FeatureSet) Error!Lexer` | 用总表 `set` 派生出的 lexer 部分表创建词法分析器，借用 `source` 切片。 |
+| `pub inline fn newWithTable(source: []const u8, table: common.features.PartTable) Error!Lexer` | 用已经派生好的 lexer 部分表创建词法分析器，`table.part` 必须是 `.lexer`，调试构建下断言。 |
 | `pub fn gen(self: *Lexer) Error!common.Token` | 扫描并返回下一个词法单元，到达末尾返回 `.tag == .end`。 |
 
 ---
@@ -60,7 +63,10 @@ pub const Error = error{
 | :--- | :--- |
 | `events: std.ArrayList(Event)` | 解析后的事件流。`parse` 成功后 `parser.events.items` 为整份输入的完整事件流，可直接交给 `frontend.treeBuild` 或逐个写出；内存由 `deinit` 统一释放。 |
 | `errors: std.ArrayList(ParseError)` | 存放解析产出的全部 `ParseError`（已完成回溯清理并合并字符串插值子解析错误），`parse` 完成后可读取 `parser.errors.items`；内存由 `deinit` 统一释放。 |
-| `pub fn new(allocator: std.mem.Allocator, source: []const u8, tokens: []const common.Token) Parser` | 创建语法解析器，此时尚未解析。`source` 与 `tokens` 借用自调用方，使用期间须保持有效且不由此结构体释放；结束使用后须调用 `deinit` 释放内部事件与错误缓冲区。 |
+| `lexer_features: common.features.PartTable` | 由 `features` 在构造时派生的 lexer 部分表，默认 `common.features.default_lexer_table`；字符串插值的二次词法分析沿用该表。 |
+| `features: common.features.FeatureSet` | 生效的 feature 总表，默认 `common.features.default_set`；内置注解识别与字符串插值共用同一份总表，`@Java`、`@ObjC` 等组是否按内置注解解析由它决定。 |
+| `pub fn new(allocator: std.mem.Allocator, source: []const u8, tokens: []const common.Token) Parser` | 用默认 feature 总表创建语法解析器，此时尚未解析。`source` 与 `tokens` 借用自调用方，使用期间须保持有效且不由此结构体释放；结束使用后须调用 `deinit` 释放内部事件与错误缓冲区。 |
+| `pub fn newWithFeatures(allocator: std.mem.Allocator, source: []const u8, tokens: []const common.Token, set: common.features.FeatureSet) Parser` | 用 feature 总表 `set` 创建语法解析器：总表是唯一来源，lexer 部分表在构造时由它派生，内置注解识别与字符串插值共用这份总表。 |
 | `pub fn deinit(self: *Parser) void` | 释放解析器内部事件缓冲区与 `errors` 列表内存，不释放借用的 `source` 与 `tokens`。 |
 | `pub fn parse(self: *Parser) std.mem.Allocator.Error!void` | 一次性解析整份输入，把完整事件流写入 `events`、语法诊断写入 `errors`。按词法单元数量预先分配事件缓冲；若期间发生内存不足，自动清空半成品数据并复位解析状态，使同一个解析器可以重新调用 `parse`。 |
 
@@ -193,6 +199,8 @@ pub const LoweredFile = struct {
 
 ```zig
 pub const Lowerer = struct {
+    features: common.features.FeatureSet = common.features.default_set,
+
     pub fn init(
         gpa: std.mem.Allocator,
         arena: std.mem.Allocator,
@@ -229,8 +237,18 @@ pub fn lowerFile(
     syntax_tree: common.SyntaxTree,
     green_to_hir: ?*common.GreenToHirMap,
 ) std.mem.Allocator.Error!LoweredFile
+
+pub fn lowerFileWithFeatures(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    syntax_tree: common.SyntaxTree,
+    green_to_hir: ?*common.GreenToHirMap,
+    features: common.features.FeatureSet,
+) std.mem.Allocator.Error!LoweredFile
 ```
 
+- `Lowerer.features` 是 lowering 使用的 feature 总表，默认 `common.features.default_set`；内置注解的 `Annotation.builtin` 按这张表与 `common.annotation.isBuiltinAnnotationNameWithFeatures` 决定是否填充，未生效时保持 `null`（例如默认总表下的 `@Java`、`@ObjC`）。只有单段且非反引号标识符的名称参与内置注解判定，`@pkg.When` 这类点分写法按宏调用处理。
+- `lowerFile` 使用默认总表，行为与 `lowerFileWithFeatures(..., common.features.default_set)` 一致；`lowerFileWithFeatures` 把传入的总表写入 `Lowerer.features` 后再降低。
 - `gpa` 仅用于 lowering 期间的临时可变工作缓冲（由 `Lowerer.deinit` 释放）。
 - `arena` 用于分配所有产出的 HIR 节点指针、切片、诊断消息以及 `green_to_hir` 的哈希桶内存（通常传入 `File.allocator()`），随 `arena` 统一释放。
 

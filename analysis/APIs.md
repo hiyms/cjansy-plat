@@ -17,6 +17,9 @@
   - `Database.zig`：`Database` 增量编排、两级失效、三色推导缓存与聚合查询入口；展开编排的
     `ensureExpansions`/`destroyExpansions`/`mapToOrigin` 只转发到 `ExpansionStore.zig`
   - `ExpansionStore.zig`：宏展开编排（根调用解析与提交、合成源登记与销毁、`mapToOrigin` 位置回溯）
+- `analysis/src/builtin/`
+  - `Catalog.zig`：不可变内置目录包 `$builtin`，为五个内置类型登记声明、固定 `DefId` 与 `KnownDefs` 句柄，在 `Database.init` 与 `gcTypes` 中安装/重装；`std.core` 由源码替换后重建 `CType` 父类型
+  - `Annotations.zig`：内置注解描述表（位置、实参规则、重复策略、模块范围）与 `allows`/`acceptsArgCount`/`firstDuplicate` 查询
 - `analysis/src/resolve/`
   - `access.zig`：包/成员/扩展访问权限检查与公开签名低可见性暴露检查
   - `scope.zig`：九级词法作用域树、`VisibleExtendIndex` 与 `FileResolveData`
@@ -32,6 +35,7 @@
   - `solver.zig`：支持嵌套类型变量 `SolverTyId` 的局部约束求解器 `LocalSolver`
   - `lambda.zig`：Lambda 双向推导与 `unsolvedAsQuest`
   - `builtin_expr.zig`：数组字面量、`??`、`Range`、`for-in`、字符串插值、`try`、`spawn`、`synchronized`
+  - `builtin_type.zig`：`CPointer` 元素 `CType` 校验、`CFunc` 签名校验、`VArray` 元素与长度校验
   - `overload.zig`：分级重载决议与无限定枚举构造器过滤
   - `checker.zig`：`ItemChecker` 与 `typeCheckItem` 项级双向检查与晚绑定
 - `analysis/src/tools/project_check.zig`：包级检查命令行（解析、消解、类型检查、宏展开与诊断汇总）
@@ -61,6 +65,44 @@
 内置键配置取值不在支持集合内、`cjc_version` 不是 `x.y.z`、自定义键名不是合法标识符或与内置键同名时，文件解析阶段产生 error 诊断；条件中使用的自定义键取值不在 `possible_values` 内时产生 warn 诊断。
 
 `@When` 可修饰顶层声明、容器成员、枚举构造器、`import`、块内局部声明与函数/构造器形参；条件无法求值时被修饰内容按非活跃处理。
+
+### feature 启用表
+
+`DatabaseConfig.features`（`?common.features.FeatureSet`，默认 `null`）控制前端与语义分析对语言版本、实验性特性与语言方言的处理：
+
+- `null` 使用内置默认总表 `common.features.default_set`。
+- 非 `null` 时这份总表完全替代默认总表，默认的 `hw/rune_literal` 也不再生效。
+- `Database.init` 由总表派生 `Database.lexer_features`、`Database.parser_features` 与 `Database.sema_features` 三张部分表并保存完整总表 `Database.feature_set`，启用表在实例生命周期内固定，缓存不需要按 feature 失效。
+- 默认总表只启用 `hw/rune_literal`；`opencj/global_embed_api`、`cjmp/java:1.0`、`cjmp/objc:1.0` 与 `cjcj/cffi:1.0` 默认都不启用，需要调用方显式传入包含它们的总表。
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `Database.lexer_features: common.features.PartTable` | lexer 部分表，`Database.parse` 的词法分析使用它。 |
+| `Database.parser_features: common.features.PartTable` | parser 部分表，当前为声明性派生；内置注解识别读取完整总表 `Database.feature_set`。 |
+| `Database.sema_features: common.features.PartTable` | sema 部分表，`Database.rawArrayVisible` 等语义分析侧的 feature 判定读取它。 |
+| `Database.feature_set: common.features.FeatureSet` | 完整总表，`Database.parse` 交给 `Parser.newWithFeatures`，lowering 通过 `frontend.lowerFileWithFeatures` 使用。 |
+
+`Database.parse` 用 `frontend.lexer.Lexer.newWithTable(text, self.lexer_features)` 做词法分析，随后用同一份总表构造 `frontend.parser.Parser.newWithFeatures(..., self.feature_set)`；首轮词法、字符串插值的二次词法分析与内置注解识别因此共用同一份启用表。`Database.lower` 调用 `frontend.lowerFileWithFeatures(..., self.feature_set)`，`HIR Annotation.builtin` 按同一张总表填充。
+
+`@When` 自定义条件键的合法标识符判定使用 `Database.lexer_features`（`analysis.platform.WhenConfig.isPlainIdentifierWithTable`）。启用 `hw/effect:1.0` 后 `perform`、`handle`、`resume`、`throwing` 按关键字做词法分析，不能再作为自定义条件键。
+
+### 内建嵌入 API 与互操作注解的 feature 门控
+
+`Database` 提供两个包级判定入口：
+
+```zig
+pub fn isStdCorePackage(self: *const Database, pkg: PackageId) bool;
+pub fn rawArrayVisible(self: *const Database, pkg: PackageId) bool;
+```
+
+- `isStdCorePackage` 按包路径逐段比较 `std.core`。
+- `rawArrayVisible` 在 `sema_features.contains(.opencj_global_embed_api)` 为真时对任意包返回 `true`，否则只在 `std.core` 包内返回 `true`。
+
+`RawArray` 的可见性按 `rawArrayVisible` 判定：默认配置下普通包内写 `RawArray<Int64>` 不解析为内建类型，报告“未找到指定的类型名称”；`package std.core` 中的同名写法正常解析；启用 `opencj/global_embed_api` 后普通包同样可用。默认配置下同名用户声明（如 `class RawArray<T>`）按普通名称查找解析，不被内建类型遮蔽。
+
+Java 与 Objective-C 互操作注解由 `feature_set` 通过 parser 与 lowering 门控：默认配置下 `@Java`、`@ObjC` 等不属于生效的内置注解，parser 按声明位置宏调用处理，lowering 的 `Annotation.builtin` 保持 `null`，包级检查因宏未定义产生 `name_res` 错误；启用 `cjmp/java:1.0` 或 `cjmp/objc:1.0` 后，对应组按注解节点解析并填充 `Annotation.builtin`，分析阶段不再把注解当作宏调用。`@ForeignName`、`@ForeignGetterName`、`@ForeignSetterName` 不受 feature 影响。
+
+cjcj 方言的 `cjcj/cffi:1.0` 同样通过 `feature_set` 门控：启用后 `@C` 接受 `align` 与 `packed` 布局实参，`@NoHeapAlloc`、`@NoWriteBarrier`、`@NoWriteBarrierRec`、`@NoStackGrow`、`@SystemStack` 按内置注解解析；默认配置下这些名称不是内置注解，`@C` 不接收实参。
 
 ## 位置转换
 

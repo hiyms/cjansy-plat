@@ -9,12 +9,13 @@
 - `common.syntax`：Lossless CST 节点标签与转换函数。
 - `common.parse_error`：语法错误码、语法错误及其到诊断的转换。
 - `common.event`：语法解析事件流协议。
-- `common.annotation`：仓颉内置注解名称表。
+- `common.annotation`：仓颉内置注解名称表、内置注解种类与 feature 启用条件。
 - `common.source`：源文件管理、编辑与行列索引。
 - `common.diagnostic`：统一诊断数据结构。
 - `common.utf8`：UTF-8 解码与 Unicode 码点判定。
 - `common.tree`：不可变语法树结构。
 - `common.hir`：高层中间表示（HIR）数据结构与运算符映射。
+- `common.features`：feature 注册表与外部引用形式，启用总表与部分表，外部列表的解析与约束校验。
 
 ---
 
@@ -328,13 +329,67 @@ pub const Event = union(enum) {
 
 ## 内置注解（`common.annotation`）
 
+内置注解的文本名称、种类与启用条件由同一张 `name_specs` 表驱动。`names` 由 `name_specs` 在编译期展开，名称存在不等于当前配置下生效：Java/ObjC 互操作组与 cjcj 方言组受 feature 控制，解析与降低阶段必须使用 `isBuiltinAnnotationNameWithFeatures` 判定。顶层可通过 `common.isBuiltinAnnotationName`、`common.isBuiltinAnnotationNameWithFeatures` 与 `common.BuiltinAnnotation` 访问判定入口与种类枚举。
+
+### `BuiltinAnnotation`、`NameSpec` 与 `name_specs`
+
+```zig
+pub const BuiltinAnnotation = enum {
+    annotation, deprecated, when, frozen, intrinsic, attribute, const_safe,
+    overflow_throwing, overflow_wrapping, overflow_saturating,
+    c, calling_conv, fast_native,
+    java, java_mirror, java_impl, java_has_default,
+    objc, objc_mirror, objc_impl, objc_init, objc_optional,
+    foreign_name, foreign_getter_name, foreign_setter_name,
+    ensure_prepared_to_mock, non_product,
+    no_heap_alloc, no_write_barrier, no_write_barrier_rec, no_stack_grow, system_stack,
+};
+
+pub const NameSpec = struct {
+    name: []const u8,
+    kind: BuiltinAnnotation,
+    required_feature: ?features.Feature = null,
+};
+
+pub const names: [name_specs.len][]const u8 = ...;
+pub const name_specs = [_]NameSpec{ ... };
+```
+
+`names` 由 `name_specs` 在编译期展开，不再单独维护名称字面量；每个 `BuiltinAnnotation` 成员必须恰好有一个绑定项（编译期校验）。`required_feature` 为 `null` 表示无条件生效。
+
+| 名称 | `required_feature` |
+| :--- | :--- |
+| `Java`、`JavaMirror`、`JavaImpl`、`JavaHasDefault` | `cjmp_java_1_0` |
+| `ObjC`、`ObjCMirror`、`ObjCImpl`、`ObjCInit`、`ObjCOptional` | `cjmp_objc_1_0` |
+| `NoHeapAlloc`、`NoWriteBarrier`、`NoWriteBarrierRec`、`NoStackGrow`、`SystemStack` | `cjcj_cffi_1_0` |
+| 其余内置注解（含 `ForeignName`、`ForeignGetterName`、`ForeignSetterName`） | `null` |
+
+`ForeignName`、`ForeignGetterName`、`ForeignSetterName` 无条件生效；cjcj 方言组只在启用 `cjcj/cffi:1.0` 后才算生效的内置注解。
+
 ### `isBuiltinAnnotationName`
 
 ```zig
 pub inline fn isBuiltinAnnotationName(name: []const u8) bool
 ```
 
-判定给定标识符文本是否为仓颉内置注解名称（`When`、`Deprecated`、`C` 等，与参考编译器及 `cangjie_spec` 一致）。顶层可通过 `common.isBuiltinAnnotationName` 访问。
+只判定文本是否出现在 `names` 表中，不考虑 feature 启用状态。解析与降低阶段不得用它决定注解是否按内置注解处理，否则会把未启用 feature 的 Java/ObjC 注解误判为内置注解。
+
+### `isBuiltinAnnotationNameWithFeatures`
+
+```zig
+pub inline fn isBuiltinAnnotationNameWithFeatures(name: []const u8, set: features.FeatureSet) bool
+```
+
+判定名称在总表 `set` 下是否为生效的内置注解：`required_feature` 为 `null` 的名称恒返回 `true`，否则要求 `set.contains(required_feature)`。`frontend.parser` 据此决定 `@Java`、`@ObjC`、`@NoHeapAlloc` 等按注解节点还是声明位置宏调用解析，`frontend.lower` 据此填充 `Annotation.builtin`。
+
+### `kindOf` 与 `requiredFeature`
+
+```zig
+pub inline fn kindOf(name: []const u8) ?BuiltinAnnotation;
+pub inline fn requiredFeature(name: []const u8) ?features.Feature;
+```
+
+`kindOf` 只做名称到种类的映射，不检查 feature；不是内置注解名称时返回 `null`。`requiredFeature` 返回名称生效必须启用的 feature；非内置名称与无条件注解都返回 `null`。
 
 ---
 
@@ -579,6 +634,206 @@ pub const Codepoint = struct {
 
 ---
 
+## feature 注册表（`common.features`）
+
+统一描述语言版本、实验性特性与语言方言的启用状态。外部以字符串形式给出启用项，内部以 `FeatureSet` 总表与 `PartTable` 部分表消费；注册表与默认表都是编译期常量，解析过程不分配内存，所有文本只被借用。顶层可通过 `common.Feature`、`common.FeatureRef`、`common.FeatureSet`、`common.Part`、`common.PartTable` 访问，其余接口经 `common.features` 访问。
+
+### `Part` 与 `PartMask`
+
+```zig
+pub const Part = enum { lexer, parser, sema };
+
+pub const PartMask = struct {
+    lexer: bool = false,
+    parser: bool = false,
+    sema: bool = false,
+
+    pub inline fn contains(self: PartMask, part: Part) bool;
+};
+```
+
+`Part` 列出 feature 可以影响的流水线部分：`lexer` 为词法分析，`parser` 为语法分析，`sema` 为语义分析（含内置注解、内置类型与宏识别）。`PartMask` 是注册项中声明的影响部分集合，`contains` 判定集合是否包含指定部分。
+
+### `Feature`、`Kind` 与 `Spec`
+
+```zig
+pub const Feature = enum {
+    rune_literal,
+    effect_1_0,
+    release_1_2,
+    opencj_global_embed_api,
+    cjmp_java_1_0,
+    cjmp_objc_1_0,
+    cjcj_cffi_1_0,
+};
+
+pub const Kind = union(enum) {
+    normal,
+    meta: []const Feature,
+};
+
+pub const Spec = struct {
+    feature: Feature,
+    scope: []const u8,
+    name: []const u8,
+    version: ?[]const u8 = null,
+    parts: PartMask = .{},
+    kind: Kind = .normal,
+};
+```
+
+`Feature` 是内置注册表的 feature 标识；版本是身份的组成部分，因此写进枚举名。`Spec` 保存单个 feature 的对外文本、影响部分与类别：
+
+| 字段 | 说明 |
+| :--- | :--- |
+| `feature` | 注册项对应的枚举值。 |
+| `scope`、`name` | 外部文本中 `/` 两侧的 ASCII 标识符。 |
+| `version` | 外部文本必须写出的版本段；为 `null` 时外部不得写出版本。 |
+| `parts` | 该 feature 影响的部分集合。 |
+| `kind` | `normal` 为普通 feature，`meta` 携带由其启用的成员列表。 |
+
+内置 feature 的规范文本与影响部分：
+
+| `Feature` | 规范文本 | 类别 | 影响部分 |
+| :--- | :--- | :--- | :--- |
+| `rune_literal` | `hw/rune_literal` | 普通 | lexer |
+| `effect_1_0` | `hw/effect:1.0` | 普通 | lexer、parser |
+| `release_1_2` | `hw/release:1.2` | Meta（成员 `rune_literal`） | 无 |
+| `opencj_global_embed_api` | `opencj/global_embed_api` | 普通 | sema |
+| `cjmp_java_1_0` | `cjmp/java:1.0` | 普通 | parser、sema |
+| `cjmp_objc_1_0` | `cjmp/objc:1.0` | 普通 | parser、sema |
+| `cjcj_cffi_1_0` | `cjcj/cffi:1.0` | 普通 | sema |
+
+`hw/rune_literal` 默认启用，控制 `r'...'` 与 `r"..."` 是否扫描为 Rune 字面量。`hw/effect:1.0` 控制 `perform`、`handle`、`resume`、`throwing` 是否进入关键字表。`hw/release:1.2` 是 Meta feature，只启用 `hw/rune_literal`，自身不影响任何部分。`hw/effect` 与 `hw/release` 不带版本时按版本不匹配报告。
+
+`opencj/global_embed_api` 控制内建嵌入 API 的可见范围：默认只允许 `std.core` 包内按名称引用 `RawArray`，启用后任意包可见。`cjmp/java:1.0` 与 `cjmp/objc:1.0` 分别启用 Java 与 Objective-C 互操作内置注解组：两组名称同时影响 parser（注解节点与声明位置宏调用的区分）与 sema（`Annotation.builtin` 填充）。`cjcj/cffi:1.0` 只影响 sema，启用 cjcj 方言注解组（`@NoHeapAlloc` 等）与 `@C` 的 `align`/`packed` 布局实参。这四个 feature 默认都不启用，也没有额外的启用约束；`opencj/global_embed_api` 不带版本，外部文本写出 `opencj/global_embed_api:1.0` 按版本不匹配报告。
+
+### `Registry` 与 `registry`
+
+```zig
+pub const Registry = struct {
+    specs: []const Spec,
+
+    pub fn specOf(self: Registry, feature: Feature) *const Spec;
+    pub fn lookup(self: Registry, ref: FeatureRef) Lookup;
+};
+
+pub const registry: Registry;
+```
+
+`registry` 是内置注册表。`specs` 按 `Feature` 枚举值一一对应，保证每个枚举成员都取得完整描述；同一 `scope` 与 `name` 只允许出现在一个注册项中，版本不参与该唯一性判定。`specOf` 取得注册项，缺少注册项属于注册表构造错误，直接终止。`lookup` 按 `scope` 与 `name` 查找，并逐字节核对版本。
+
+### `FeatureSet`、`PartTable` 与默认表
+
+```zig
+pub const FeatureSet = struct {
+    enabled: std.EnumSet(Feature) = .empty,
+
+    pub inline fn contains(self: FeatureSet, feature: Feature) bool;
+    pub inline fn insert(self: *FeatureSet, feature: Feature) void;
+    pub inline fn count(self: FeatureSet) usize;
+    pub fn part(self: FeatureSet, target: Part) PartTable;
+};
+
+pub const PartTable = struct {
+    part: Part,
+    enabled: FeatureSet,
+
+    pub fn contains(self: PartTable, feature: Feature) bool;
+};
+
+pub const default_enables = [_]Feature{.rune_literal};
+pub const default_set: FeatureSet;
+pub const default_lexer_table: PartTable;
+```
+
+`FeatureSet` 是总表，包含全部已启用的 feature 与已启用的 Meta feature。`part(target)` 遍历内置注册项，只保留声明影响 `target` 的项，构成该部分的部分表：Meta feature 的部分集合为空，不进入任何部分表；不影响该部分的普通 feature 不进入该部分表。`PartTable.contains` 对未声明影响该部分的 feature 一律返回 `false`，即使它被写进了 `enabled`。
+
+`default_enables` 的内容为 `{rune_literal}`。`default_set` 由 `default_enables` 在编译期按同一套解析算法得到。`default_lexer_table` 为 `default_set.part(.lexer)`，内容同为 `{rune_literal}`；因此四个新增 feature 以及 `hw/effect:1.0` 在默认配置下都不生效。其余部分表由调用方按需写 `default_set.part(...)` 派生。
+
+### `FeatureRef` 与外部文本语法
+
+```zig
+pub const FeatureRef = struct {
+    scope: []const u8,
+    name: []const u8,
+    version: ?[]const u8 = null,
+
+    pub fn parse(text: []const u8) error{InvalidFeatureRef}!FeatureRef;
+    pub fn write(self: FeatureRef, writer: *std.Io.Writer) !void;
+};
+```
+
+外部文本形式为 `<scope>/<name>[:<ver>]`，例如 `hw/rune_literal`、`hw/effect:1.0`、`hw/release:1.2`：
+
+- `scope` 与 `name` 由 ASCII 字母、数字与下划线组成，首字符为字母或下划线；`/` 有且只出现一次。
+- 版本段出现时文法为 `digit+ ('.' digit+)*`，例如 `1`、`1.0`、`1.2.3`；空版本、`1.`、`1..0`、`.1` 都非法。
+- 大小写敏感。版本按文本精确比较：注册项带版本时外部文本必须写出相同版本，注册项不带版本时外部不得写出版本。
+- `parse` 只校验语法，是否存在由 `Registry.lookup` 判定；`write` 写出 `<scope>/<name>[:<version>]` 形式的规范文本。
+
+命令行与 worker 参数使用逗号分隔的列表。整个输入两端去掉空格与制表符后为空表示空总表，全部 feature 关闭；否则按逗号切分，每一项再去掉两端空白，任一项为空判定为无效列表。因此 `""` 与纯空白都表示空总表，`,`、`hw/rune_literal,`、`hw/rune_literal,,` 都是无效列表。外部列表完全替代默认总表，不进行合并；列表为空时默认的 `hw/rune_literal` 同样不生效。
+
+### 解析结果与入口
+
+```zig
+pub const SpecError = union(enum) {
+    unknown: FeatureRef,
+    version_mismatch: struct { ref: FeatureRef, expected: ?[]const u8 },
+};
+
+pub const Lookup = union(enum) {
+    found: Feature,
+    err: SpecError,
+};
+
+pub const Outcome = union(enum) {
+    ok: FeatureSet,
+    invalid_ref: []const u8,
+    failure: SpecError,
+};
+
+pub fn resolveList(text: []const u8) Outcome;
+pub fn resolveEnables(enables: []const Feature) Outcome;
+pub fn resolveWith(reg: Registry, seed: FeatureSet) Outcome;
+```
+
+`Lookup` 是 `Registry.lookup` 的结果：`found` 给出匹配的枚举值，`err` 携带 `SpecError`。`SpecError` 区分未知项与版本不匹配，`Outcome.failure` 直接复用它；`Outcome.invalid_ref` 的载荷是语法非法项的原文，`Outcome.ok` 的载荷是总表。
+
+| 入口 | 说明 |
+| :--- | :--- |
+| `resolveList` | 用内置注册表解析逗号分隔的外部列表。 |
+| `resolveEnables` | 用内置注册表校验并展开一组直接给出的 `Feature`。 |
+| `resolveWith` | 校验并展开调用方合并好的种子总表，是解析算法本体。 |
+
+解析步骤：
+
+1. 逐项把外部文本转成 `FeatureRef`，语法非法立即返回 `invalid_ref`，负载为该项去掉两端空白后的原文。
+2. 在注册表中按 `scope` 与 `name` 查找：查找失败时返回 `SpecError`（未知项或版本不匹配）。
+3. 把匹配到的枚举值写入种子总表，重复项直接合并。
+4. 反复遍历总表展开 Meta feature 的成员，直到不再增长；成员可以继续是 Meta feature，互为成员时因集合单调增长而终止。
+5. 返回总表。
+
+任何一步失败都不产生部分结果。Meta feature 只启用成员，自身保留在总表中，供需要判定某个版本或方言是否显式启用的消费方读取。
+
+### 文本输出
+
+```zig
+pub fn writeFeature(feature: Feature, writer: *std.Io.Writer) !void;
+pub fn writeFailure(failure: SpecError, writer: *std.Io.Writer) !void;
+pub fn writeOutcomeMessage(outcome: Outcome, writer: *std.Io.Writer) !void;
+```
+
+`writeFeature` 写出内置注册项的规范文本。`writeFailure` 把失败原因写成统一文本；`writeOutcomeMessage` 在成功时不写任何内容，失败时写出完整消息。文本形式：
+
+- `invalid feature reference '<原文>'`
+- `unknown feature '<scope>/<name>[:<ver>]'`
+- `feature '<scope>/<name>' does not take a version`
+- `feature '<scope>/<name>' requires version '<ver>'`
+
+各命令行的输出层决定前缀与 JSON 包装。
+
+---
+
 ## 高层中间表示（`common.hir`）
 
 由 `GreenTree` 经由 lower 阶段生成，去除源码中的空白、注释与纯语法标点，保留语义分析、名称解析、类型检查与静态检查所需的抽象语法结构。顶层可通过 `common.hir` 访问模块，各节点类型同时以 `common.` 前缀直接导出。
@@ -687,10 +942,12 @@ pub const Annotation = struct {
     path: []const Name,
     args: []const HirCallArg = &.{},
     range: TextRange,
+    builtin: ?annotation.BuiltinAnnotation = null,
+    is_compile_time_visible: bool = false,
 };
 ```
 
-`Modifier.const_` 表示 `const func` 与 `const init` 上的上下文关键字；绑定类别使用 `BindingKind`（`let_`、`var_`、`const_`）。`Name.text` 保留去掉反引号的文本，`Name.is_raw` 记录反引号包围的原始形式，因此关键字与同名原始标识符可以区分。
+`Modifier.const_` 表示 `const func` 与 `const init` 上的上下文关键字；绑定类别使用 `BindingKind`（`let_`、`var_`、`const_`）。`Name.text` 保留去掉反引号的文本，`Name.is_raw` 记录反引号包围的原始形式，因此关键字与同名原始标识符可以区分。`Annotation.builtin` 由 lowering 按所用 feature 总表填充：只有 `common.annotation.isBuiltinAnnotationNameWithFeatures` 通过时才有值，否则保持 `null`。`is_compile_time_visible` 由 CST 的 `at_excl` 填充；文件 lowering 的内置注解路径不产生 `@!` 形式，自定义注解的 `@!` 标志保存在 `MacroCall.has_bang`，该字段对内置注解恒为 `false`。
 
 ### 运算符
 
@@ -1292,12 +1549,16 @@ pub const PrimaryCtorItem = struct {
     range: TextRange,
 };
 pub const ForeignItem = struct {
+    id: HirId = .fromIndex(0),
     modifiers: []const Modifier = &.{},
     annotations: []const Annotation = &.{},
     members: []const HirItem = &.{},
+    is_block: bool = false,              // foreign { ... } 为 true；foreign func ... 为 false
     range: TextRange,
 };
 ```
+
+`ForeignItem.is_block` 区分花括号块形式与单声明的 `foreign func ...`：单声明形式的外层注解语义上修饰该函数，解析与指纹都将它归到成员声明上。
 
 `FinalizerItem` 与 `PrimaryCtorItem` 的字段分别对应类终结器 `~init() { ... }` 与主构造器 `Point(let x: Int64) { ... }`。
 

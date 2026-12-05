@@ -101,6 +101,7 @@ pub const Config = struct {
     session_timeout_ms: u32 = 60_000,
     shutdown_timeout_ms: u32 = 2_000,
     max_message_bytes: u32 = 64 * 1024 * 1024,
+    features: ?common.features.FeatureSet = null,
 };
 ```
 
@@ -117,6 +118,7 @@ pub const Config = struct {
 | `session_timeout_ms` | 会话请求帧写入与结果帧读取的超时 |
 | `shutdown_timeout_ms` | `Engine.deinit` 与崩溃回收时等待 worker 退出的超时 |
 | `max_message_bytes` | 单帧字节上限（含 4 字节长度字段） |
+| `features` | 启用的 feature 总表；`null` 表示 worker 使用内置默认总表，非 `null` 时该总表的规范文本通过 `--features` 下发给 worker，空总表下发空值 |
 
 `runtime_lib`、`worker_exe`、`macro_libs`、`expand_mode`、`toolchain_version` 为必填项。配置中的切片借用自调用方，`Engine.init` 不复制。
 
@@ -859,13 +861,14 @@ pub fn parse(
     kind: Kind,
     text: []const u8,
     tokens: []const wire.WireToken,
+    features: common.features.FeatureSet,
     file_id: u32,
     err_text: ?*[]const u8,
 ) Error!Result;
 pub fn rootKindOf(kind: Kind) ast.RootKind;
 ```
 
-`layoutText` 按 `needsSpace` 的判定在相邻 token 之间补空格，并记录每个 token 的输出区间。`parse` 要求 `text` 与 `layoutText(tokens)` 的输出完全一致，否则返回 `error.TextMismatch`；`arena` 持有语法树、事件流与位置映射，须比返回的 `Result` 活得更久。语法诊断非空时返回 `error.ParseFailed`，渲染后的文本写入 `err_text`。`processed_tokens` 对应参考实现的 `tokenCounter`，尾部换行与分号在计数前剥离。
+`layoutText` 按 `needsSpace` 的判定在相邻 token 之间补空格，并记录每个 token 的输出区间。`parse` 要求 `text` 与 `layoutText(tokens)` 的输出完全一致，否则返回 `error.TextMismatch`；`arena` 持有语法树、事件流与位置映射，须比返回的 `Result` 活得更久。`features` 是调用方选定的 feature 总表，片段内字符串插值的二次词法分析与内置注解识别共用这份总表。语法诊断非空时返回 `error.ParseFailed`，渲染后的文本写入 `err_text`。`processed_tokens` 对应参考实现的 `tokenCounter`，尾部换行与分号在计数前剥离。
 
 `Result.tokenRangeOf` 把片段字节区间换算成输入 token 的下标区间（左闭右开），端点位于 token 之间的空白里时向外取整到相邻 token。
 
@@ -936,6 +939,7 @@ pub const MacroContext = struct {
 pub fn invokeTask(args: ?*anyopaque) callconv(.c) ?*anyopaque;
 pub fn bound() Hooks;
 pub fn tokensByteLength(bytes: [*]const u8) ?usize;
+pub fn setFeatures(set: common.features.FeatureSet) void;
 
 pub const diag_report_ok: u8 = 0;
 pub const diag_report_range_error: u8 = 1;
@@ -943,6 +947,8 @@ pub const diag_report_file_id_error: u8 = 2;
 ```
 
 `invokeTask` 是 `RunCJTask` 的任务体：按 `MacroContext.invocation` 调用宏函数，把返回的缓冲区写进 `raw_product`。`bound()` 返回本模块 16 个入口的地址表，worker 在 `dlopen` 成功后把它写入宏包里的 `macro_shim_hooks`。`tokensByteLength` 计算纯 token 流 `[u32 count][token]*` 的总字节数，格式非法时返回 `null`。
+
+`setFeatures` 设置进程级的 feature 总表并由它派生 lexer 部分表。钩子入口没有携带启用表的参数，因此 worker 在启动时解析 `--features` 后调用一次；`CJ_AST_Lex` 与片段解析入口共用该总表，`CJ_AST_ParseAnnotationArguments` 没有调用点上下文，同样使用它。
 
 导出的 C 入口：
 
@@ -1060,10 +1066,11 @@ pub const Error = error{
 
 pub const Options = struct {
     call_timeout_ms: i64 = 10_000,
+    features: common.features.FeatureSet = common.features.default_set,
 };
 ```
 
-单次会话最多展开 `max_expansion_rounds` 轮，超过时返回 `error.NotConverging`，避免宏体不断产出新调用时无法结束。`call_timeout_ms <= 0` 表示无限等待。
+单次会话最多展开 `max_expansion_rounds` 轮，超过时返回 `error.NotConverging`，避免宏体不断产出新调用时无法结束。`call_timeout_ms <= 0` 表示无限等待。`features` 是片段解析入口采用的 feature 总表，与 worker 启动参数设定的总表一致。
 
 ```zig
 pub const Session = struct {
@@ -1205,8 +1212,9 @@ pub fn path(buffer: []u8, name: []const u8) error{NameTooLong}![]const u8;
 | `--call-timeout-ms N` | 单次宏体调用的等待超时 |
 | `--toolchain-version TEXT` | 随握手帧上报的工具链标识 |
 | `--max-message-bytes N` | 单帧字节上限 |
+| `--features LIST` | 逗号分隔的启用 feature 规范文本；缺省使用内置默认总表，空值表示全部关闭 |
 
-启动顺序：解析参数 → 加载并初始化 CJ Runtime → 校验钩子表版本与 `TokenKind` 表长度 → 发送 `hello` 帧 → 循环读取 `session` 与 `shutdown` 帧。握手帧携带 `shim_abi_version`、`common.TokenTag` 数量、`build_id`（`macro-rt-worker`）与工具链版本。
+启动顺序：解析参数 → 解析 `--features` 并设置进程级 lexer 部分表 → 加载并初始化 CJ Runtime → 校验钩子表版本与 `TokenKind` 表长度 → 发送 `hello` 帧 → 循环读取 `session` 与 `shutdown` 帧。握手帧携带 `shim_abi_version`、`common.TokenTag` 数量、`build_id`（`macro-rt-worker`）与工具链版本。
 
 会话处理：解码请求 → `Session.run` → 成功时回报 `session_done` 与完整结果，失败时回报 `session_done` 与失败原因。宏体调用超时向上返回 `error.Timeout`，进程以退出码 71 退出，由主进程按崩溃处理。
 
