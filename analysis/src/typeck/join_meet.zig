@@ -146,7 +146,7 @@ pub fn computeJoin(
         if (cand == any_ty) continue;
         // 过滤当前文件不可见的父类型
         if (db.types.get(cand) == .nominal) {
-            if (!try access_mod.checkAccess(db, db.types.get(cand).nominal.def, null, access_ctx)) continue;
+            if (!try access_mod.checkAccess(db, db.types.get(cand).nominal.def, access_ctx)) continue;
         }
         var ok_all = true;
         for (real_tys.items[1..]) |other| {

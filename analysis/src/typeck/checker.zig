@@ -1313,7 +1313,7 @@ pub const ItemChecker = struct {
                         var has_setter = false;
                         for (cands) |c| {
                             if (c.ref != .def) continue;
-                            if (!try access_mod.checkAccess(db, c.ref.def, base_ty, access_ctx)) continue;
+                            if (!try access_mod.checkAccess(db, c.ref.def, access_ctx)) continue;
                             const sig = db.callableHeaderSig(.{ .def = c.ref.def }) catch continue;
                             if (sig.params.len == idx.indices.len + 1) {
                                 has_setter = true;
@@ -1558,7 +1558,7 @@ pub const ItemChecker = struct {
         var matched: ?UnaryCallableSig = null;
         for (cands) |c| {
             if (c.ref != .def) continue;
-            if (!try access_mod.checkAccess(db, c.ref.def, ty, access_ctx)) continue;
+            if (!try access_mod.checkAccess(db, c.ref.def, access_ctx)) continue;
             saw_any_visible = true;
             const sig = db.callableHeaderSig(.{ .def = c.ref.def }) catch continue;
             if (sig.params.len != 1) continue;
@@ -2330,7 +2330,7 @@ pub const ItemChecker = struct {
 
         if (self.resolve_data.early_bindings.get(key)) |sym| {
             if (sym == .def) {
-                if (!try access_mod.checkAccess(db, sym.def, null, self.currentAccessContext())) {
+                if (!try access_mod.checkAccess(db, sym.def, self.currentAccessContext())) {
                     try self.emitDiag(seg0.name.range, .err, "目标标识符在当前作用域不可访问");
                     return TypeInterner.err_ty;
                 }
@@ -2535,7 +2535,7 @@ pub const ItemChecker = struct {
         const scratch = self.scratch.allocator();
         for (cands) |cand| {
             if (cand.ref != .def) continue;
-            if (!try access_mod.checkAccess(db, cand.ref.def, recv_ty, access_ctx)) continue;
+            if (!try access_mod.checkAccess(db, cand.ref.def, access_ctx)) continue;
             try visible_cands.append(scratch, cand);
         }
         if (visible_cands.items.len == 0) {

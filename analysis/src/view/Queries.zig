@@ -357,7 +357,7 @@ fn appendMatchingExtendMembers(
         const ext = eps.findExtend(ext_def) orelse continue;
         const matched = (try subtype_mod.matchExtendTarget(db, db.gpa, file, recv_ty, ext.*)) orelse continue;
         defer db.gpa.free(matched);
-        try appendMembersOfDef(db, alloc, out, seen, ext_def, recv_ty, ctx, prefix, true);
+        try appendMembersOfDef(db, alloc, out, seen, ext_def, ctx, prefix, true);
     }
 }
 
@@ -384,19 +384,19 @@ fn collectReceiverMemberCompletions(
 
     switch (db.types.get(unboxed)) {
         .nominal => |nom| {
-            try appendMembersOfDef(db, alloc, &out, &seen, nom.def, unboxed, ctx, prefix, false);
+            try appendMembersOfDef(db, alloc, &out, &seen, nom.def, ctx, prefix, false);
             const supers = try subtype_mod.collectAllSupertypes(db, db.gpa, file, unboxed);
             defer db.gpa.free(supers);
             for (supers) |st| {
                 if (db.types.get(st) == .nominal) {
-                    try appendMembersOfDef(db, alloc, &out, &seen, db.types.get(st).nominal.def, unboxed, ctx, prefix, false);
+                    try appendMembersOfDef(db, alloc, &out, &seen, db.types.get(st).nominal.def, ctx, prefix, false);
                 }
             }
             try appendMatchingExtendMembers(db, alloc, file, unboxed, rd.visible_extends.getForNominal(nom.def), &out, &seen, ctx, prefix);
         },
         .prim => |pk| {
             for (rd.visible_extends.getForPrim(pk)) |ext_def| {
-                try appendMembersOfDef(db, alloc, &out, &seen, ext_def, unboxed, ctx, prefix, true);
+                try appendMembersOfDef(db, alloc, &out, &seen, ext_def, ctx, prefix, true);
             }
         },
         .cpointer, .raw_array, .varray, .func => {
@@ -416,7 +416,6 @@ fn appendMembersOfDef(
     out: *std.ArrayListUnmanaged(CompletionCandidate),
     seen: *std.AutoHashMapUnmanaged(DefId, void),
     owner_def: DefId,
-    recv_ty: ids.TypeId,
     ctx: ids.AccessContext,
     prefix: []const u8,
     is_ext: bool,
@@ -431,7 +430,7 @@ fn appendMembersOfDef(
         if (is_ext) {
             if (!try access_mod.isExtendMemberAccessible(db, ctx.file_id, owner_def, m_def)) continue;
         } else {
-            if (!try access_mod.checkAccess(db, m_def, recv_ty, ctx)) continue;
+            if (!try access_mod.checkAccess(db, m_def, ctx)) continue;
         }
         try seen.put(db.gpa, m_def, {});
         try out.append(alloc, .{

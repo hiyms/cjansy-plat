@@ -12,7 +12,6 @@ const type_interner = @import("../interner/TypeInterner.zig");
 const file_state_mod = @import("../db/FileState.zig");
 const db_mod = @import("../db/Database.zig");
 const pkg_state_mod = @import("../db/PackageState.zig");
-const subtype_mod = @import("../typeck/subtype.zig");
 
 const AccessContext = ids.AccessContext;
 const AccessDomain = ids.AccessDomain;
@@ -55,11 +54,13 @@ pub inline fn isVisibleInRelation(vis: Visibility, rel: PackageRelation) bool {
     };
 }
 
-/// 统一访问权限检查：判定 `ctx` 能否访问目标声明 `target_def`（非静态 `protected` 成员访问额外校验 `receiver_ty` 子类约束）。
+/// 统一访问权限检查：判定 `ctx` 能否访问目标声明 `target_def`。
+///
+/// 跨模块 `protected` 成员仅要求当前位置位于目标类（`target_def` 的属主）的子类内部或扩展体内；
+/// 编译器不校验接收者的静态类型（`TypeCheckUtil.cpp` 的 `IsLegalAccess`），因此接收者类型不参与判定。
 pub fn checkAccess(
     db: *Database,
     target_def: DefId,
-    receiver_ty: ?TypeId,
     ctx: AccessContext,
 ) PlatformError!bool {
     const entry = try db.getDef(target_def);
@@ -93,16 +94,9 @@ pub fn checkAccess(
         .internal => return isVisibleInRelation(.internal, rel),
         .protected => {
             if (rel != .unrelated) return true;
-            // 跨模块子类内部访问父类 protected 成员
+            // 跨模块（含不同子包）访问：当前封闭声明位于目标类的继承链上，或本身是被扩展类型（extend 体内）。
             for (ctx.enclosing_defs) |enc| {
-                if (try isSubclassOf(db, ctx.file_id, enc, owner_def)) {
-                    if (receiver_ty) |rty| {
-                        const enc_ty = try db.types.intern(.{ .nominal = .{ .def = enc, .args = .empty } });
-                        if (try subtype_mod.isSubtype(db, ctx.file_id, rty, enc_ty, .{})) return true;
-                    } else {
-                        return true;
-                    }
-                }
+                if (try isEnclosedByOwner(db, enc, owner_def)) return true;
             }
             return false;
         },
@@ -145,19 +139,19 @@ pub fn isExtendMemberAccessible(
     // 2. 校验被扩展类型与泛型约束上界对当前文件可见
     const resolve_data = try db.resolve(file_id);
     for (ext_entry.constraint_types) |ct_def| {
-        if (!try isTypeVisibleInFile(db, file_id, resolve_data, ct_def)) return false;
+        if (!try isTypeVisibleInFile(db, resolve_data, ct_def)) return false;
     }
 
     // 3. 跨包接口扩展校验具体实现接口已在当前文件可见
     if (!ext_entry.is_direct and ext_entry.implemented_interfaces.len > 0) {
         if (ext_pkg.findImplementingInterface(extend_def, member_def)) |impl_iface| {
-            if (!try isTypeVisibleInFile(db, file_id, resolve_data, impl_iface)) return false;
+            if (!try isTypeVisibleInFile(db, resolve_data, impl_iface)) return false;
         } else {
             var any_iface_visible = false;
             for (ext_entry.implemented_interfaces) |iface_ty| {
                 if (db.types.get(iface_ty) == .nominal) {
                     const iface_def = db.types.get(iface_ty).nominal.def;
-                    if (try isTypeVisibleInFile(db, file_id, resolve_data, iface_def)) {
+                    if (try isTypeVisibleInFile(db, resolve_data, iface_def)) {
                         any_iface_visible = true;
                         break;
                     }
@@ -261,37 +255,52 @@ fn containsDef(slice: []const DefId, target: DefId) bool {
     return false;
 }
 
-/// 判定类型声明 `sub_def` 是否等于 `super_def` 或为其后代子类。
-fn isSubclassOf(
-    db: *Database,
-    file_id: common.FileId,
-    sub_def: DefId,
-    super_def: DefId,
-) PlatformError!bool {
-    if (DefId.eql(sub_def, super_def)) return true;
-    var cur = sub_def;
+/// 判定访问点所在封闭声明 `enclosing_def` 是否位于成员属主 `owner_def` 的继承闭包内
+/// （对应 `cangjie_compiler` 的 `SearchTargetDeclForProtectMember`）：
+/// - `enclosing_def` 为 `extend` 时以被扩展名义类型为起点；
+/// - 起点等于 `owner_def`，或沿 `class` 直接父类链上溯命中 `owner_def` 即成立。
+///
+/// 与编译器一致，闭包只覆盖类继承链：`protected` 成员属主必为名义类型，扩展引入的接口成员恒公开。
+fn isEnclosedByOwner(db: *Database, enclosing_def: DefId, owner_def: DefId) PlatformError!bool {
+    var cur = try enclosingTypeOf(db, enclosing_def) orelse return false;
     var guard: u32 = 0;
     while (guard < 64) : (guard += 1) {
+        if (DefId.eql(cur, owner_def)) return true;
         const entry = try db.getDef(cur);
         if (entry.kind != .class_) return false;
-        const header = db.nominalHeaderOf(cur) catch return false;
-        if (header.supertypes.len == 0) return false;
-        const first_super = db.types.get(header.supertypes[0]);
-        if (first_super != .nominal) return false;
-        const parent_def = first_super.nominal.def;
-        if (DefId.eql(parent_def, super_def)) return true;
-        const parent_entry = db.getDef(parent_def) catch return false;
-        if (parent_entry.kind != .class_) return false;
-        cur = parent_def;
-        _ = file_id;
+        const header = try db.nominalHeaderOf(cur);
+        // 类只允许一个直接父类；接口实现不计入 protected 成员的属主关系。
+        var next: ?DefId = null;
+        for (header.supertypes) |super_ty| {
+            const super_data = db.types.get(super_ty);
+            if (super_data != .nominal) continue;
+            const parent = try db.getDef(super_data.nominal.def);
+            if (parent.kind != .class_) continue;
+            next = super_data.nominal.def;
+            break;
+        }
+        cur = next orelse return false;
     }
     return false;
 }
 
-/// 判定名义类型 `target_def` 在指定文件 `file_id` 中是否处于可见或已导入状态。
+/// 把访问点的封闭声明归一化为类型声明：`extend` 取被扩展的名义类型。
+///
+/// 非名义扩展目标（基础类型、内置类型）不可能持有 `protected` 成员，返回 `null`。
+fn enclosingTypeOf(db: *Database, enclosing_def: DefId) PlatformError!?DefId {
+    const entry = try db.getDef(enclosing_def);
+    if (entry.kind != .extend_) return enclosing_def;
+    const pkg_state = try db.packageState(enclosing_def.pkg);
+    const ext = pkg_state.findExtend(enclosing_def) orelse return null;
+    return switch (ext.target_kind) {
+        .nominal => |target_def| target_def,
+        .prim, .builtin => null,
+    };
+}
+
+/// 判定名义类型 `target_def` 在当前文件中是否处于可见或已导入状态。
 fn isTypeVisibleInFile(
     db: *Database,
-    file_id: common.FileId,
     resolve_data: *const @import("scope.zig").FileResolveData,
     target_def: DefId,
 ) PlatformError!bool {
@@ -310,6 +319,158 @@ fn isTypeVisibleInFile(
     while (pkg_it.next()) |pkg| {
         if (pkg.* == target_def.pkg) return true;
     }
-    _ = file_id;
     return false;
+}
+
+test "跨包（不同 module）子类内部可访问父类 protected 成员且不校验接收者类型" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // 父类所在包与其子类所在包分属不同 module（`package org::name` 的 `name` 决定 module），
+    // 因此二者包关系为 `unrelated`，protected 访问必然走「跨 module 子类」分支。
+    const base_src =
+        \\package demo::protbase
+        \\
+        \\public open class Base {
+        \\    protected func hook(): Int64 {
+        \\        1
+        \\    }
+        \\    private func secret(): Int64 {
+        \\        2
+        \\    }
+        \\    internal func shared(): Int64 {
+        \\        3
+        \\    }
+        \\}
+        \\
+        \\public open class Mid <: Base {}
+    ;
+    const base_file = try db.addWorkspaceFile("/prot_x/base.cj", base_src, .{});
+    const base_pkg = try db.packageOfFile(base_file);
+    const ps_base = try db.packageState(base_pkg);
+
+    // 正例：子类内部以父类类型、子类类型、间接父类类型接收者访问 protected 成员；
+    // `extend Base` 体内以被扩展类型为起点，同样可访问。
+    const derived_src =
+        \\package demo::protuser
+        \\import demo::protbase.*
+        \\
+        \\class Derived <: Base {
+        \\    public func viaParentRecv(b: Base): Int64 {
+        \\        b.hook()
+        \\    }
+        \\    public func viaSelfRecv(d: Derived): Int64 {
+        \\        d.hook()
+        \\    }
+        \\}
+        \\
+        \\class Grand <: Mid {
+        \\    public func viaMidRecv(m: Mid): Int64 {
+        \\        m.hook()
+        \\    }
+        \\}
+        \\
+        \\extend Base {
+        \\    public func viaExtend(): Int64 {
+        \\        this.hook()
+        \\    }
+        \\}
+    ;
+    const derived_file = try db.addWorkspaceFile("/prot_x/derived.cj", derived_src, .{});
+
+    // 反例：非子类作用域，即使接收者是子类实例也不得访问。
+    const outsider_src =
+        \\package demo::protuser
+        \\import demo::protbase.*
+        \\
+        \\class Outsider {
+        \\    public func viaSubclassRecv(d: Derived): Int64 {
+        \\        d.hook()
+        \\    }
+        \\}
+    ;
+    const outsider_file = try db.addWorkspaceFile("/prot_x/outsider.cj", outsider_src, .{});
+    const user_pkg = try db.packageOfFile(derived_file);
+    const ps_user = try db.packageState(user_pkg);
+
+    try std.testing.expectEqual(PackageRelation.unrelated, db.pkg_interner.relation(user_pkg, base_pkg));
+
+    const s_base = try db.strings.intern("Base");
+    const base_def = ps_base.lookupTop(s_base)[0].def;
+    const base_entry = try db.getDef(base_def);
+    const s_hook = try db.strings.intern("hook");
+    const s_secret = try db.strings.intern("secret");
+    const s_shared = try db.strings.intern("shared");
+    var hook: ?DefId = null;
+    var secret: ?DefId = null;
+    var shared: ?DefId = null;
+    for (base_entry.members) |member| {
+        const entry = try db.getDef(member);
+        if (entry.name == s_hook) hook = member;
+        if (entry.name == s_secret) secret = member;
+        if (entry.name == s_shared) shared = member;
+    }
+
+    const s_derived = try db.strings.intern("Derived");
+    const derived_def = ps_user.lookupTop(s_derived)[0].def;
+    const s_grand = try db.strings.intern("Grand");
+    const grand_def = ps_user.lookupTop(s_grand)[0].def;
+    const s_outsider = try db.strings.intern("Outsider");
+    const outsider_def = ps_user.lookupTop(s_outsider)[0].def;
+
+    const derived_ctx: AccessContext = .{
+        .module_id = ps_user.module_id,
+        .pkg_id = user_pkg,
+        .file_id = derived_file,
+        .enclosing_defs = &.{derived_def},
+    };
+    const grand_ctx: AccessContext = .{
+        .module_id = ps_user.module_id,
+        .pkg_id = user_pkg,
+        .file_id = derived_file,
+        .enclosing_defs = &.{grand_def},
+    };
+    const outsider_ctx: AccessContext = .{
+        .module_id = ps_user.module_id,
+        .pkg_id = user_pkg,
+        .file_id = outsider_file,
+        .enclosing_defs = &.{outsider_def},
+    };
+
+    const hook_def = hook.?;
+    // 子类与间接子类作用域放行；`extend Base` 以被扩展类型为起点，同样放行。
+    try std.testing.expect(try checkAccess(&db, hook_def, derived_ctx));
+    try std.testing.expect(try checkAccess(&db, hook_def, grand_ctx));
+    var extend_ctx: ?AccessContext = null;
+    for (ps_user.extends) |ext| {
+        if (ext.target_kind != .nominal or !DefId.eql(ext.target_kind.nominal, base_def)) continue;
+        extend_ctx = .{
+            .module_id = ps_user.module_id,
+            .pkg_id = user_pkg,
+            .file_id = derived_file,
+            .enclosing_defs = &.{ext.def},
+        };
+        break;
+    }
+    try std.testing.expect(extend_ctx != null);
+    try std.testing.expect(try checkAccess(&db, hook_def, extend_ctx.?));
+    // 非子类作用域拒绝。
+    try std.testing.expect(!try checkAccess(&db, hook_def, outsider_ctx));
+    // `private` / `internal` 规则不受本次调整影响。
+    try std.testing.expect(!try checkAccess(&db, secret.?, derived_ctx));
+    try std.testing.expect(!try checkAccess(&db, shared.?, derived_ctx));
+
+    // 端到端：子类内部的两类调用不产生诊断，非子类作用域仍报不可访问。
+    const derived_diags = try db.allDiagnostics(gpa, derived_file);
+    defer gpa.free(derived_diags);
+    for (derived_diags) |diag| {
+        std.debug.print("跨包 protected 意外诊断: [{d}..{d}] {s}\n", .{ diag.range.start, diag.range.end, diag.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), derived_diags.len);
+
+    const outsider_diags = try db.allDiagnostics(gpa, outsider_file);
+    defer gpa.free(outsider_diags);
+    try std.testing.expectEqual(@as(usize, 1), outsider_diags.len);
+    try std.testing.expect(std.mem.indexOf(u8, outsider_diags[0].message, "目标可调用声明在当前作用域不可访问") != null);
 }

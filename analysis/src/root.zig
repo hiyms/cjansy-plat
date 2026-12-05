@@ -3113,8 +3113,8 @@ test "extend 成员有效可见性按目标类型封顶并用于跨包访问检�
         .pkg_id = other_pkg,
         .file_id = other_file,
     };
-    try std.testing.expect(try access.checkAccess(&db, create, null, same_ctx));
-    try std.testing.expect(!try access.checkAccess(&db, create, null, other_ctx));
+    try std.testing.expect(try access.checkAccess(&db, create, same_ctx));
+    try std.testing.expect(!try access.checkAccess(&db, create, other_ctx));
 
     // 公开签名引用 internal 目标类型的 extend 成员不产生暴露诊断。
     const create_sig = try db.callableHeaderSig(.{ .def = create });

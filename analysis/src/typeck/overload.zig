@@ -126,7 +126,7 @@ pub fn resolveCallOverload(
         }
         switch (c.ref) {
             .def => |d| {
-                if (try access_mod.checkAccess(db, d, req.receiver_ty, req.access_ctx)) {
+                if (try access_mod.checkAccess(db, d, req.access_ctx)) {
                     try visible.append(scratch, c);
                 } else {
                     try inaccessible.append(scratch, d);
