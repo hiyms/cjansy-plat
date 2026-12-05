@@ -1703,12 +1703,18 @@ fn buildVisibleExtendIndex(r: *FileResolver) PlatformError!void {
     }
     // 包级直接依赖中声明的扩展对整个包的源码文件可见（`public import` 重导出类型时尤其需要）。
     for (r.pkg_state.direct_deps) |dep| try candidate_pkgs.put(r.db.gpa, dep, {});
-    for (r.glob_import_pkgs.items) |gp| try candidate_pkgs.put(r.db.gpa, gp, {});
+    for (r.glob_import_pkgs.items) |gp| {
+        try candidate_pkgs.put(r.db.gpa, gp, {});
+        try addExportDefPackages(r.db, r.db.gpa, &candidate_pkgs, gp);
+    }
     var pkg_it = r.explicit_pkg_imports.valueIterator();
-    while (pkg_it.next()) |p| try candidate_pkgs.put(r.db.gpa, p.*, {});
+    while (pkg_it.next()) |p| {
+        try candidate_pkgs.put(r.db.gpa, p.*, {});
+        try addExportDefPackages(r.db, r.db.gpa, &candidate_pkgs, p.*);
+    }
     var exp_it = r.explicit_imports.valueIterator();
     while (exp_it.next()) |entries| {
-        for (entries.*) |e| try candidate_pkgs.put(r.db.gpa, e.def.pkg, {});
+        for (entries.*) |e| try addDefPackages(r.db, r.db.gpa, &candidate_pkgs, e.def);
     }
 
     var nom_acc: std.AutoHashMapUnmanaged(DefId, std.ArrayListUnmanaged(DefId)) = .empty;
@@ -1762,6 +1768,46 @@ fn buildVisibleExtendIndex(r: *FileResolver) PlatformError!void {
         if (list.items.len > 0) {
             r.visible_extends.by_builtin[idx] = try a.dupe(DefId, list.items);
         }
+    }
+}
+
+/// 把 `pkg` 顶层导出条目（含 `public import` 重导出与 `public type` 别名重导出）的定义包
+/// 加入扩展候选包集合。
+///
+/// 编译器判定扩展可见性要求被扩展类型以名字被导入、其约束上界可见，且接口扩展至少有一个继承接口可见
+/// （`ImportManager::IsExtendAccessible`），不要求扩展声明包被直接 import。因此 `public import` 把
+/// `demo.lex.Kind` 重导出、或 `public type Alias = demo.lex.Kind` 把类型别名重导出后，`demo.lex`
+/// 中针对 `Kind` 的扩展必须参与候选。
+///
+/// 指针内存约定：`db` 与 `set` 仅作读写借用，不转移所有权。
+fn addExportDefPackages(
+    db: *Database,
+    gpa: std.mem.Allocator,
+    set: *std.AutoHashMapUnmanaged(PackageId, void),
+    pkg: PackageId,
+) PlatformError!void {
+    const ps = try db.packageState(pkg);
+    var it = ps.top_exports.valueIterator();
+    while (it.next()) |entries| {
+        for (entries.*) |entry| try addDefPackages(db, gpa, set, entry.def);
+    }
+}
+
+/// 追加单个声明的定义包；声明为类型别名时一并追加其展开目标的名义类型定义包。
+///
+/// 指针内存约定：`db` 与 `set` 仅作读写借用，不转移所有权。
+fn addDefPackages(
+    db: *Database,
+    gpa: std.mem.Allocator,
+    set: *std.AutoHashMapUnmanaged(PackageId, void),
+    def_id: DefId,
+) PlatformError!void {
+    try set.put(gpa, def_id.pkg, {});
+    const def_pkg = try db.packageState(def_id.pkg);
+    const header = def_pkg.type_alias_headers.get(def_id.idx) orelse return;
+    switch (db.types.get(header.target)) {
+        .nominal => |nom| try set.put(gpa, nom.def.pkg, {}),
+        else => {},
     }
 }
 
@@ -2165,4 +2211,119 @@ test "跨包宏调用解析到宏定义" {
         }
     }
     try std.testing.expectEqual(@as(usize, 1), found);
+}
+
+test "public import 重导出类型的定义包扩展参与可见扩展索引" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const lex_src =
+        \\package demo.lex
+        \\
+        \\public enum Kind {
+        \\    | A
+        \\    | B
+        \\}
+        \\
+        \\extend Kind <: Equatable<Kind> {
+        \\    public operator func ==(right: Kind): Bool {
+        \\        return true
+        \\    }
+        \\}
+    ;
+    const lex_file = try db.addWorkspaceFile("/demo/lex/k.cj", lex_src, .{});
+
+    const ast_src =
+        \\package demo.ast
+        \\
+        \\public import demo.lex.*
+    ;
+    _ = try db.addWorkspaceFile("/demo/ast/a.cj", ast_src, .{});
+
+    // 第三方包声明了 Kind 的扩展但未被 use 包导入；候选包集合不得把它拉进来。
+    const ext_src =
+        \\package demo.ext
+        \\
+        \\import demo.lex.*
+        \\
+        \\extend Kind {
+        \\    public func extra(): Int64 {
+        \\        return 0
+        \\    }
+        \\}
+    ;
+    _ = try db.addWorkspaceFile("/demo/ext/e.cj", ext_src, .{});
+
+    const use_src =
+        \\package demo.use
+        \\
+        \\import demo.ast.*
+        \\
+        \\public func eq(a: Kind, b: Kind): Bool {
+        \\    return a == b
+        \\}
+    ;
+    const use_file = try db.addWorkspaceFile("/demo/use/u.cj", use_src, .{});
+
+    const lex_pkg = try db.packageOfFile(lex_file);
+    const lex_state = try db.packageState(lex_pkg);
+    const kind_entries = lex_state.lookupTop(try db.strings.intern("Kind"));
+    try std.testing.expectEqual(@as(usize, 1), kind_entries.len);
+    const kind_def = kind_entries[0].def;
+
+    const rd = try resolveFile(&db, use_file);
+    const ext_defs = rd.visible_extends.getForNominal(kind_def);
+    try std.testing.expectEqual(@as(usize, 1), ext_defs.len);
+    const ext_entry = lex_state.findExtend(ext_defs[0]) orelse return error.MissingExtend;
+    try std.testing.expectEqual(kind_def, ext_entry.target_kind.nominal);
+}
+
+test "public type 别名重导出类型的定义包扩展参与可见扩展索引" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const lex_src =
+        \\package demo.alias.lex
+        \\
+        \\public enum Kind {
+        \\    | A
+        \\    | B
+        \\}
+        \\
+        \\extend Kind <: Equatable<Kind> {
+        \\    public operator func ==(right: Kind): Bool {
+        \\        return true
+        \\    }
+        \\}
+    ;
+    const lex_file = try db.addWorkspaceFile("/demo/alias/lex/k.cj", lex_src, .{});
+
+    const alias_src =
+        \\package demo.alias.bridge
+        \\
+        \\import demo.alias.lex.*
+        \\
+        \\public type KindAlias = Kind
+    ;
+    _ = try db.addWorkspaceFile("/demo/alias/bridge/a.cj", alias_src, .{});
+
+    const use_src =
+        \\package demo.alias.use
+        \\
+        \\import demo.alias.bridge.*
+        \\
+        \\public func eq(a: KindAlias, b: KindAlias): Bool {
+        \\    return a == b
+        \\}
+    ;
+    const use_file = try db.addWorkspaceFile("/demo/alias/use/u.cj", use_src, .{});
+
+    const lex_pkg = try db.packageOfFile(lex_file);
+    const lex_state = try db.packageState(lex_pkg);
+    const kind_def = lex_state.lookupTop(try db.strings.intern("Kind"))[0].def;
+
+    const rd = try resolveFile(&db, use_file);
+    try std.testing.expectEqual(@as(usize, 1), rd.visible_extends.getForNominal(kind_def).len);
 }
