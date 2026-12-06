@@ -736,20 +736,20 @@ pub const FileQueryState = struct {
     last_decl_fp: ?FileDeclFingerprint = null,
 
     /// 承载 `SyntaxTree`、`LoweredFile`、`GreenToHirMap` 与词法/语法/`lower` 阶段诊断。
-    ast_hir_arena: std.heap.ArenaAllocator,
+    ast_hir_arena: common.ChunkArena,
     /// 承载 `FileResolveData` 与本文件各顶层声明项的 `ItemTypeckData`。
-    sema_arena: std.heap.ArenaAllocator,
+    sema_arena: common.ChunkArena,
     /// 承载对外只读视图层生成的格式化签名与展示切片。
-    view_arena: std.heap.ArenaAllocator,
+    view_arena: common.ChunkArena,
     /// 承载展开期产物：`ExpansionRecord`、产物文本副本、替换表与展开诊断。
     ///
     /// 只在文件内容变更、文件移除与 `gcTypes` 时重置；包重建不重跑宏展开。
-    expansion_arena: std.heap.ArenaAllocator,
+    expansion_arena: common.ChunkArena,
     /// 承载 `Queries.allDiagnostics` 返回值里的诊断文本（`message` 与 `related[].message` 的深拷贝）。
     ///
     /// 每次进入 `allDiagnostics` 时整体重置，因此上一次返回值里的文本到那时失效；
     /// 展开与语义层的内存池重置不影响它。
-    diag_arena: std.heap.ArenaAllocator,
+    diag_arena: common.ChunkArena,
 
     syntax_tree: ?common.SyntaxTree = null,
     parse_diagnostics: []const common.Diagnostic = &.{},

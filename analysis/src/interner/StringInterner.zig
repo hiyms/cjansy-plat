@@ -5,6 +5,7 @@
 //! 全局字符串驻留池与模块/包路径前缀树。
 
 const std = @import("std");
+const common = @import("common");
 const ids = @import("../ids.zig");
 
 const InternedId = ids.InternedId;
@@ -16,7 +17,7 @@ const PackageId = ids.PackageId;
 /// 仅用于驻留标识符、包路径段、组织名与文档注释正文；不得将每次编辑临时拼装的动态诊断消息写入驻留池。
 pub const StringInterner = struct {
     gpa: std.mem.Allocator,
-    arena: std.heap.ArenaAllocator,
+    arena: common.ChunkArena,
     map: std.StringHashMapUnmanaged(InternedId) = .empty,
     strings: std.ArrayListUnmanaged([]const u8) = .empty,
 
@@ -104,7 +105,7 @@ const ChildKey = struct {
 /// 维护模块与包路径前缀树，提供 `O(1)` 父包查询与子包前缀判定。
 pub const PackageInterner = struct {
     gpa: std.mem.Allocator,
-    arena: std.heap.ArenaAllocator,
+    arena: common.ChunkArena,
     modules: std.ArrayListUnmanaged(ModuleInfo) = .empty,
     packages: std.ArrayListUnmanaged(PackageInfo) = .empty,
     root_map: std.AutoHashMapUnmanaged(RootKey, PackageId) = .empty,

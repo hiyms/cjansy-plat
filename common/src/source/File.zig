@@ -5,6 +5,7 @@
 //! 单个文件的表示：内容缓冲、附加信息、换行缓存、两个内存池，以及文件的可编辑性。
 
 const std = @import("std");
+const ChunkArena = @import("../heap/ChunkArena.zig").ChunkArena;
 const Edit = @import("Edit.zig");
 const FileId = @import("FileId.zig").FileId;
 const LineIndex = @import("LineIndex.zig").LineIndex;
@@ -151,11 +152,11 @@ pub const File = struct {
     /// 换行缓存，与 `text` 一同维护。
     line_index: LineIndex = .{},
     /// 文件内部使用的内存池，创建文件时建立，删除文件时整体释放。编辑不会清空。
-    arena: std.heap.ArenaAllocator,
+    arena: ChunkArena,
     /// 供平台使用者读取的内存池，创建文件时建立，删除文件时整体释放。
     ///
     /// 写入之后的值在文件存续期间不再更改，编辑不会清空。
-    contract_arena: std.heap.ArenaAllocator,
+    contract_arena: ChunkArena,
 
     /// 当前文本。切片在使用期间只读；再次编辑之后需要重新取得。
     pub fn content(self: *const File) []const u8 {

@@ -323,7 +323,8 @@ pub const PackageState = struct {
     is_bootstrap: bool = false,
     /// 本包世代号（从 1 起递增，同步写入本包所有 `DefId.pkg_gen`）。
     generation: u32 = 1,
-    arena: std.heap.ArenaAllocator,
+    /// 本包全部包级数据的内存池；包重建时整体释放。
+    arena: common.ChunkArena,
 
     files: []const common.FileId = &.{},
     /// 按源文件索引本包归属该文件的全部 `DefId`（与 `PackageState.arena` 同生命周期，供 `updateFile` 安全清理本文件推导缓存）。

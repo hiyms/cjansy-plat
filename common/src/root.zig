@@ -8,6 +8,7 @@ pub const common = @import("common.zig");
 pub const token = @import("token.zig");
 pub const syntax = @import("syntax.zig");
 pub const source = @import("source.zig");
+pub const heap = @import("heap.zig");
 pub const diagnostic = @import("diagnostic.zig");
 pub const parse_error = @import("parse_error.zig");
 pub const event = @import("event.zig");
@@ -38,6 +39,7 @@ pub const isBuiltinAnnotationNameWithFeatures = annotation.isBuiltinAnnotationNa
 
 pub const Source = source.Source;
 pub const FileId = source.FileId;
+pub const ChunkArena = heap.ChunkArena;
 pub const File = source.File;
 pub const FileKind = source.FileKind;
 pub const ExpansionOrigin = source.ExpansionOrigin;
