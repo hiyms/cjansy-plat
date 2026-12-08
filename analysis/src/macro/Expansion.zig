@@ -146,6 +146,17 @@ pub fn collectRootCalls(
                         .position = .decl,
                     });
                 },
+                .stmt => |st| {
+                    if (st.* != .item or st.item != .macro_expand) continue;
+                    const me = &st.item.macro_expand;
+                    try calls_buf.append(a, .{
+                        .caller_item = li.id,
+                        .hir = me.id,
+                        .range = me.range,
+                        .call = &me.call,
+                        .position = .decl,
+                    });
+                },
                 .expr => |e| {
                     if (e.* != .macro_call) continue;
                     const mc = &e.macro_call;
@@ -593,7 +604,8 @@ fn productOrder(_: void, a: RootProduct, b: RootProduct) bool {
 }
 
 /// 判定调用的区间是否落在同一项的其它调用的 `MacroCall.input` 之内。
-fn isInsideOtherInput(call: RootCall, calls: []const RootCall) bool {
+/// 判定 `call` 是否落在同组其它调用的输入区间内。
+pub fn isInsideOtherInput(call: RootCall, calls: []const RootCall) bool {
     for (calls) |other| {
         if (other.caller_item == call.caller_item and other.hir == call.hir) continue;
         const input = other.call.input orelse continue;

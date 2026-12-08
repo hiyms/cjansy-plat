@@ -229,6 +229,8 @@ pub fn ensureExpansions(db: *Database, file: common.FileId) PlatformError!void {
         &.{}
     else
         try resolveMacroCallsForExpansion(db, tmp, file, try db.packageOfFile(file), groups);
+    // 自定义注解不参与宏展开：从展开分组中剔除并重算根调用，保留在 `resolutions` 中供语义分析消费。
+    groups = try filterCustomAnnotationGroups(tmp, groups, resolutions);
     var pending: std.ArrayListUnmanaged(PendingExpansion) = .empty;
 
     if (hasSamePackageCall(resolutions)) {
@@ -401,7 +403,9 @@ fn appendRangeOnce(
 
 /// 解析本文件全部宏调用名，产出本次展开使用的唯一一份解析结果表。
 ///
-/// 单段调用名命中本包宏名时结果为 `.same_package`（编译器不允许宏定义与宏调用位于同一包）。
+/// 单段调用名命中本包宏名时结果为 `.same_package`（编译器不允许宏定义与宏调用位于同一包）；
+/// 非表达式、无括号调用未命中宏定义时，若命中同包或可见导入中的 `@Annotation` 类则标记为
+/// `.custom_annotation`，不参与宏展开。
 /// 解析结果由 `rebuildExpansions` 深拷贝进 `FileQueryState.macro_calls`，`expansionsMatch`
 /// 命中时保留旧表，供 `resolveFile` 写早绑定与诊断。
 ///
@@ -415,6 +419,8 @@ fn resolveMacroCallsForExpansion(
 ) PlatformError![]const file_state_mod.MacroCallResolution {
     var names = try package_mod.collectPackageMacroNames(db, tmp, pkg);
     defer names.deinit(tmp);
+    var anno_names = try package_mod.collectPackageAnnotationNames(db, tmp, pkg);
+    defer anno_names.deinit(tmp);
 
     var resolver = try file_resolve_mod.MacroResolver.init(db, tmp, file);
     defer resolver.deinit(db.gpa);
@@ -443,12 +449,70 @@ fn resolveMacroCallsForExpansion(
                 .ambiguous => res.result = .ambiguous,
                 .expect_attributed => res.result = .expect_attributed,
                 .expect_plain => res.result = .expect_plain,
-                .not_found => res.result = .not_found,
+                .not_found => {
+                    if (call.position != .expr and !call.call.has_parenthesis) {
+                        const is_same_pkg_anno = path.len == 1 and anno_names.contains(path[0].text);
+                        if (is_same_pkg_anno or resolver.isCustomAnnotation(call.call)) {
+                            res.result = .custom_annotation;
+                        }
+                    }
+                },
             }
             try out.append(tmp, res);
         }
     }
     return out.items;
+}
+
+/// 从宏展开分组中剔除已判定为 `.custom_annotation` 的调用，并基于剩余调用重算根调用集合。
+///
+/// 指针内存约定：返回切片与重算后的 `calls`/`roots` 均分配在 `alloc` 临时池中，调用者不得单独释放。
+fn filterCustomAnnotationGroups(
+    alloc: std.mem.Allocator,
+    groups: []expansion_mod.RootGroup,
+    resolutions: []const file_state_mod.MacroCallResolution,
+) std.mem.Allocator.Error![]expansion_mod.RootGroup {
+    var kept: usize = 0;
+    for (groups) |*group| {
+        var has_custom = false;
+        for (group.calls) |call| {
+            if (findResolution(resolutions, .{ .item = call.caller_item, .hir = call.hir })) |res| {
+                if (res.result == .custom_annotation) {
+                    has_custom = true;
+                    break;
+                }
+            }
+        }
+        if (!has_custom) {
+            groups[kept] = group.*;
+            kept += 1;
+            continue;
+        }
+        const filtered_calls = try alloc.alloc(expansion_mod.RootCall, group.calls.len);
+        var call_n: usize = 0;
+        for (group.calls) |call| {
+            if (findResolution(resolutions, .{ .item = call.caller_item, .hir = call.hir })) |res| {
+                if (res.result == .custom_annotation) continue;
+            }
+            filtered_calls[call_n] = call;
+            call_n += 1;
+        }
+        if (call_n == 0) continue;
+        const remaining = filtered_calls[0..call_n];
+        const filtered_roots = try alloc.alloc(expansion_mod.RootCall, call_n);
+        var root_n: usize = 0;
+        for (remaining) |call| {
+            if (expansion_mod.isInsideOtherInput(call, remaining)) continue;
+            filtered_roots[root_n] = call;
+            root_n += 1;
+        }
+        if (root_n == 0) continue;
+        group.calls = remaining;
+        group.roots = filtered_roots[0..root_n];
+        groups[kept] = group.*;
+        kept += 1;
+    }
+    return groups[0..kept];
 }
 
 /// 已有合成源是否与新结果逐项一致（文本相同、未支持标记相同，且解析结果表未变）。

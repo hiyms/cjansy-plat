@@ -283,22 +283,27 @@ fn skipParenIndex(p: *const Parser, start_idx: usize) ?usize {
     return null;
 }
 
-/// 只读判断物理下标 `at_idx` 处的 `@...` 是否命中当前 feature 总表下生效的内置注解名称表。
+/// 只读判断物理下标 `at_idx` 处的 `@...` 或 `@!Annotation` 是否命中当前 feature 总表下生效的内置注解名称表。
 ///
 /// 编译器只取 `@` 后的第一个标识符（`ParseAnnotations.cpp` 的 `SeeingBuiltinAnnotation`）：
-/// `@pkg.When` 是宏调用，不是内置注解。判定必须与 lowering 的 `lowerAnnotation` 保持一致。
+/// `@pkg.When` 是宏调用，不是内置注解。`@!Annotation` 与 `@Annotation` 等效，同样按内置注解解析。
+/// 判定必须与 lowering 的 `lowerAnnotation` 保持一致。
 pub fn isBuiltinAnnotationAtIndex(p: *const Parser, at_idx: usize) bool {
-    if (at_idx >= p.tokens.len or p.tokens[at_idx].tag != .at) return false;
+    if (at_idx >= p.tokens.len) return false;
+    const at_tag = p.tokens[at_idx].tag;
+    if (at_tag != .at and at_tag != .at_excl) return false;
     const name_idx = p.nextSignificantIndex(at_idx + 1, true);
     if (name_idx >= p.tokens.len or !p.tokens[name_idx].tag.isIdentLike()) return false;
     const after = p.nextSignificantIndex(name_idx + 1, true);
     if (after < p.tokens.len and p.tokens[after].tag == .dot) return false;
-    return common.annotation.isBuiltinAnnotationNameWithFeatures(p.tokenText(p.tokens[name_idx]), p.features);
+    const name = p.tokenText(p.tokens[name_idx]);
+    if (at_tag == .at_excl) return std.mem.eql(u8, name, "Annotation");
+    return common.annotation.isBuiltinAnnotationNameWithFeatures(name, p.features);
 }
 
 /// 只读判断当前位置是否位于内置注解起始处。
 pub inline fn isBuiltinAnnotation(p: *const Parser) bool {
-    return p.sig_tag == .at and isBuiltinAnnotationAtIndex(p, p.sig_idx);
+    return (p.sig_tag == .at or p.sig_tag == .at_excl) and isBuiltinAnnotationAtIndex(p, p.sig_idx);
 }
 
 /// 只读线性跳过自物理下标 `start_idx` 起连续的内置注解，返回其后首个有效词法单元下标。
@@ -693,7 +698,7 @@ fn parseDeclModifiers(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void
 
 /// 只读前瞻自 `start_idx` 跳过前置内置注解与作用域内修饰符后，判定声明体应构造的 `SyntaxKind`。
 fn peekDeclKindAt(p: *const Parser, start_idx: usize, scope: DeclScope) ?SyntaxKind {
-    var idx = if (start_idx < p.tokens.len and p.tokens[start_idx].tag == .at)
+    var idx = if (start_idx < p.tokens.len and (p.tokens[start_idx].tag == .at or p.tokens[start_idx].tag == .at_excl))
         skipLeadingBuiltinAnnotationsIndex(p, start_idx)
     else
         p.nextSignificantIndex(start_idx, true);
@@ -1533,7 +1538,21 @@ fn parsePropSetter(p: *Parser) std.mem.Allocator.Error!void {
     try p.emitLeadingTrivia(true);
     try p.bumpAs(.identifier); // set
     if (try p.expect(.l_paren)) {
-        if (!p.at(.r_paren)) try parseFuncParam(p, .function);
+        if (!p.at(.r_paren)) {
+            const cur_tag = p.peek();
+            if (cur_tag == .at or cur_tag == .at_excl) {
+                const after_builtin = skipLeadingBuiltinAnnotationsIndex(p, p.sig_idx);
+                if (after_builtin < p.tokens.len and
+                    (p.tokens[after_builtin].tag == .at or p.tokens[after_builtin].tag == .at_excl))
+                {
+                    try parseMacroExpandParam(p, false);
+                } else {
+                    try parseFuncParam(p, .function);
+                }
+            } else {
+                try parseFuncParam(p, .function);
+            }
+        }
         _ = try p.expectClosing(.r_paren);
     }
     if (p.at(.l_curl)) {
@@ -1900,7 +1919,6 @@ fn parseMacroAttributes(p: *Parser) std.mem.Allocator.Error!void {
     try p.bump(); // [
 
     var depth: u32 = 1;
-    var token_count: usize = 0;
 
     while (p.cursor < p.tokens.len) {
         const sig_idx = p.nextSignificantIndex(p.cursor, true);
@@ -1915,7 +1933,6 @@ fn parseMacroAttributes(p: *Parser) std.mem.Allocator.Error!void {
             {
                 try p.bumpAllowDoc();
                 try p.bumpAllowDoc();
-                token_count += 1;
                 continue;
             }
         }
@@ -1923,26 +1940,21 @@ fn parseMacroAttributes(p: *Parser) std.mem.Allocator.Error!void {
         if (tok.tag == .l_square) {
             depth += 1;
             try p.bumpAllowDoc();
-            token_count += 1;
         } else if (tok.tag == .r_square) {
             depth -= 1;
             try p.bumpAllowDoc();
             if (depth == 0) break;
-            token_count += 1;
         } else {
             if (p.combinedOpAt(sig_idx)) |comb| {
                 try p.bumpCombinedAllowDoc(comb, true);
             } else {
                 try p.bumpAllowDoc();
             }
-            token_count += 1;
         }
     }
 
     if (depth > 0) {
         try p.emitError(.unclosed_delimiter);
-    } else if (token_count == 0) {
-        try p.emitError(.expected_token);
     }
     try p.finishNode();
 }

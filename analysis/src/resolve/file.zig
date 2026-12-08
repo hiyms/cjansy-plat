@@ -75,6 +75,8 @@ const FileResolver = struct {
     resolved_types: std.AutoHashMapUnmanaged(common.HirKey, TypeId) = .empty,
     early_bindings: std.AutoHashMapUnmanaged(common.HirKey, SymbolRef) = .empty,
     early_overloads: std.AutoHashMapUnmanaged(common.HirKey, scope_mod.EarlyOverloadSet) = .empty,
+    custom_annotations: std.AutoHashMapUnmanaged(common.HirKey, scope_mod.ResolvedCustomAnnotation) = .empty,
+    item_extra_hir_counts: std.AutoHashMapUnmanaged(common.ItemId, u32) = .empty,
     occurrences: std.ArrayListUnmanaged(ResolvedIdentOccurrence) = .empty,
     diagnostics: std.ArrayListUnmanaged(common.Diagnostic) = .empty,
 
@@ -1339,6 +1341,9 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
     // 5. 宏调用名解析：结果写入早绑定表与段级定位，供 `symbolAt`、`references` 与展开共用。
     try resolveMacroCalls(&resolver);
 
+    // 6. 自定义注解名称解析、早绑定与 `[...]` 实参表达式解析。
+    try resolveCustomAnnotations(&resolver, lowered, root_scope);
+
     // 展平各作用域直属局部符号索引并回填精确的 locals_start / locals_len 连续区间
     var flat_indices: std.ArrayListUnmanaged(u32) = .empty;
     for (resolver.scopes.items, 0..) |*sc, s_idx| {
@@ -1369,6 +1374,8 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
         .resolved_types = resolver.resolved_types,
         .early_bindings = resolver.early_bindings,
         .early_overloads = resolver.early_overloads,
+        .custom_annotations = resolver.custom_annotations,
+        .item_extra_hir_counts = resolver.item_extra_hir_counts,
         .early_occurrences = try resolver.occurrences.toOwnedSlice(a),
         .diagnostics = try resolver.diagnostics.toOwnedSlice(a),
     };
@@ -1645,6 +1652,72 @@ pub const MacroResolver = struct {
             self.collectCandidate(entry.def, want_params, matched, all_same_name);
         }
     }
+
+    /// 判定调用名是否命中当前文件导入环境或本包中由 `@Annotation` 修饰的自定义注解类。
+    pub fn isCustomAnnotation(self: *const MacroResolver, call: *const common.MacroCall) bool {
+        const path = call.path;
+        if (path.len == 0) return false;
+        const db = self.db;
+        if (path.len == 1) {
+            const name = db.strings.intern(path[0].text) catch return false;
+            if (self.bindings.explicit.get(name)) |entries| {
+                for (entries) |entry| {
+                    if (self.isAnnotationClassDef(entry.def)) return true;
+                }
+            }
+            for (self.bindings.globs.items) |pkg| {
+                if (self.hasAnnotationClassInPackage(pkg, name)) return true;
+            }
+            if (db.packages.get(self.caller_pkg)) |ps| {
+                if (self.hasAnnotationClassInState(ps, name)) return true;
+            }
+            return false;
+        }
+        const name = db.strings.intern(path[path.len - 1].text) catch return false;
+        const prefix = path[0 .. path.len - 1];
+        if (prefix.len == 1) {
+            const alias = db.strings.intern(prefix[0].text) catch return false;
+            if (self.bindings.explicit_pkgs.get(alias)) |pkg| {
+                if (self.hasAnnotationClassInPackage(pkg, name)) return true;
+            }
+        }
+        var segs: std.ArrayListUnmanaged(InternedId) = .empty;
+        defer segs.deinit(db.gpa);
+        for (prefix) |seg| {
+            const id = db.strings.intern(seg.text) catch return false;
+            segs.append(db.gpa, id) catch return false;
+        }
+        if (package_mod.resolveImportPackage(db, null, segs.items)) |pkg| {
+            if (pkg == self.caller_pkg) {
+                if (db.packages.get(pkg)) |ps| return self.hasAnnotationClassInState(ps, name);
+                return false;
+            }
+            return self.hasAnnotationClassInPackage(pkg, name);
+        }
+        return false;
+    }
+
+    /// 判定定义是否为 `@Annotation` 修饰的自定义注解类。
+    fn isAnnotationClassDef(self: *const MacroResolver, def: DefId) bool {
+        const ps = self.db.packages.get(def.pkg) orelse (self.db.packageState(def.pkg) catch return false);
+        const entry = ps.getDef(def.idx) orelse return false;
+        return entry.kind == .class_ and entry.annotation.is_annotation_class;
+    }
+
+    /// 判定指定外部包的导出表中是否存在同名自定义注解类。
+    fn hasAnnotationClassInPackage(self: *const MacroResolver, pkg: PackageId, name: InternedId) bool {
+        if (pkg == self.caller_pkg) return false;
+        const ps = self.db.packageState(pkg) catch return false;
+        return self.hasAnnotationClassInState(ps, name);
+    }
+
+    /// 判定已构建包状态中是否存在同名自定义注解类。
+    fn hasAnnotationClassInState(self: *const MacroResolver, ps: *const PackageState, name: InternedId) bool {
+        for (ps.lookupTop(name)) |entry| {
+            if (self.isAnnotationClassDef(entry.def)) return true;
+        }
+        return false;
+    }
 };
 
 /// 宏调用名早绑定：只消费 `FileQueryState.macro_calls`，不再自己解析。
@@ -1694,8 +1767,145 @@ fn resolveMacroCalls(r: *FileResolver) PlatformError!void {
             .source = .name_res,
             .message = "找不到宏定义",
         }),
-        .same_package => {},
+        .same_package, .custom_annotation => {},
     };
+}
+
+/// 解析本文件所有已标记为 `.custom_annotation` 的自定义注解应用点：
+/// 解析目标 `@Annotation` 类、校验跨包可见性、写入早绑定与段级定位，并解析降低 `[...]` 实参列表。
+fn resolveCustomAnnotations(
+    r: *FileResolver,
+    lowered: *const frontend.LoweredFile,
+    root_scope: ScopeId,
+) PlatformError!void {
+    const a = r.arena;
+    const fs = r.db.file_states.get(r.file) orelse return error.InvalidFileId;
+    if (fs.macro_calls.len == 0) return;
+
+    const source_text = try r.db.fileContent(r.file);
+    const access_ctx: ids.AccessContext = .{
+        .module_id = r.pkg_state.module_id,
+        .pkg_id = r.pkg_state.pkg_id,
+        .file_id = r.file,
+    };
+
+    for (fs.macro_calls) |res| {
+        if (res.result != .custom_annotation) continue;
+        const item_idx = res.item.index();
+        if (item_idx >= lowered.lowered_items.len) continue;
+        const li = &lowered.lowered_items[item_idx];
+        const node = li.node(res.hir) orelse continue;
+        const call: *const common.MacroCall = switch (node) {
+            .item => |it| if (it.* == .macro_expand) &it.macro_expand.call else continue,
+            .stmt => |st| if (st.* == .item and st.item == .macro_expand) &st.item.macro_expand.call else continue,
+            .param => |p| if (p.* == .macro_call) &p.macro_call.call else continue,
+            .variant => |v| if (v.* == .macro_call) &v.macro_call.call else continue,
+            else => continue,
+        };
+
+        const resolved_def = try resolveCustomAnnotationDef(r, call.path);
+        const key: common.HirKey = .{ .item = res.item, .hir = res.hir };
+        if (resolved_def) |def_id| {
+            if (!try access_mod.checkAccess(r.db, def_id, access_ctx)) {
+                try r.diagnostics.append(a, .{
+                    .id = "sema_inaccessible_symbol",
+                    .file = r.file,
+                    .range = res.name_range,
+                    .severity = .err,
+                    .source = .name_res,
+                    .message = "自定义注解类在当前作用域不可访问",
+                });
+            }
+            try r.early_bindings.put(a, key, .{ .def = def_id });
+            try r.recordOcc(res.name_range, .{ .def = def_id }, .type_ref, null);
+        }
+
+        var args_slice: []const common.HirCallArg = &.{};
+        var has_parse_error = false;
+        if (call.attributes) |attr_range| {
+            const base_hir: u32 = r.item_extra_hir_counts.get(res.item) orelse @intCast(li.nodes.len);
+            const lowered_args = try frontend.parseAndLowerAnnotationArgs(
+                r.db.gpa,
+                a,
+                r.file,
+                source_text,
+                attr_range,
+                r.db.feature_set,
+                base_hir,
+            );
+            args_slice = lowered_args.args;
+            has_parse_error = lowered_args.has_parse_error;
+            if (lowered_args.next_hir_index > base_hir) {
+                try r.item_extra_hir_counts.put(a, res.item, lowered_args.next_hir_index);
+            }
+            for (args_slice) |arg| {
+                try r.walkExpr(res.item, root_scope, arg.value);
+            }
+        }
+
+        try r.custom_annotations.put(a, key, .{
+            .def = resolved_def,
+            .name_range = res.name_range,
+            .args = args_slice,
+            .has_brackets = call.attributes != null,
+            .has_arg_parse_error = has_parse_error,
+        });
+    }
+}
+
+/// 按当前文件导入环境与本包符号表解析自定义注解路径指向的 `@Annotation` 类 `DefId`。
+fn resolveCustomAnnotationDef(r: *FileResolver, path: []const common.Name) PlatformError!?DefId {
+    if (path.len == 0) return null;
+    const db = r.db;
+    if (path.len == 1) {
+        const name = try db.strings.intern(path[0].text);
+        if (findAnnotationClassInState(db, r.pkg_state, name)) |d| return d;
+        if (r.explicit_imports.get(name)) |entries| {
+            for (entries) |entry| {
+                if (isDefAnnotationClass(db, entry.def)) return entry.def;
+            }
+        }
+        for (r.glob_import_pkgs.items) |pkg| {
+            const ps = db.packageState(pkg) catch continue;
+            if (findAnnotationClassInState(db, ps, name)) |d| return d;
+        }
+        return null;
+    }
+
+    const name = try db.strings.intern(path[path.len - 1].text);
+    const prefix = path[0 .. path.len - 1];
+    if (prefix.len == 1) {
+        const alias = try db.strings.intern(prefix[0].text);
+        if (r.explicit_pkg_imports.get(alias)) |pkg| {
+            try r.recordOcc(prefix[0].range, .{ .pkg = pkg }, .type_ref, null);
+            const ps = db.packageState(pkg) catch return null;
+            return findAnnotationClassInState(db, ps, name);
+        }
+    }
+    var segs: std.ArrayListUnmanaged(InternedId) = .empty;
+    defer segs.deinit(db.gpa);
+    for (prefix) |seg| {
+        try segs.append(db.gpa, try db.strings.intern(seg.text));
+    }
+    if (package_mod.resolveImportPackage(db, null, segs.items)) |pkg| {
+        const ps = db.packageState(pkg) catch return null;
+        return findAnnotationClassInState(db, ps, name);
+    }
+    return null;
+}
+
+/// 判定 `def_id` 是否为 `@Annotation` 修饰的自定义注解类。
+fn isDefAnnotationClass(db: *Database, def_id: DefId) bool {
+    const entry = db.getDef(def_id) catch return false;
+    return entry.kind == .class_ and entry.annotation.is_annotation_class;
+}
+
+/// 在包状态 `ps` 的顶层符号表中查找名为 `name` 的自定义注解类。
+fn findAnnotationClassInState(db: *Database, ps: *const PackageState, name: InternedId) ?DefId {
+    for (ps.lookupTop(name)) |entry| {
+        if (isDefAnnotationClass(db, entry.def)) return entry.def;
+    }
+    return null;
 }
 
 /// 收集当前文件可见扩展并按目标类型分组写入 `VisibleExtendIndex`。
@@ -2089,7 +2299,8 @@ fn resolveContainerItem(
 
     for (members, 0..) |*mem, m_idx| {
         if (!try when_mod.isItemActive(r.whenContext(), mem)) continue;
-        switch (mem.*) {
+        const actual_mem = package_mod.unwrapMacroItem(mem);
+        switch (actual_mem.*) {
             .func => |f| {
                 const m_def = findDefForMember(r.pkg_state, r.file, item_id, @intCast(m_idx));
                 var pushed = false;

@@ -14,9 +14,11 @@ pub const treeBuild = tree.treeBuild;
 pub const Lowerer = lower.Lowerer;
 pub const LoweredItem = lower.LoweredItem;
 pub const LoweredFile = lower.LoweredFile;
+pub const LoweredAnnotationArgs = lower.LoweredAnnotationArgs;
 pub const lowerItem = lower.lowerItem;
 pub const lowerFile = lower.lowerFile;
 pub const lowerFileWithFeatures = lower.lowerFileWithFeatures;
+pub const parseAndLowerAnnotationArgs = lower.parseAndLowerAnnotationArgs;
 
 test {
     _ = @import("./lexer.zig");

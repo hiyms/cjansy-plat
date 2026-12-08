@@ -184,6 +184,8 @@ pub const Lowerer = struct {
     green_to_hir: ?*GreenToHirMap = null,
     /// 降低阶段使用的 feature 总表，决定内置注解是否按内置种类降低。
     features: common.features.FeatureSet = common.features.default_set,
+    /// 项内分配 `HirId` 的起始下标偏移（普通顶层项固定为 0，附加实参片段可指定非零基址以避免冲突）。
+    hir_id_base: u32 = 0,
 
     current_item: ItemId = .fromIndex(0),
     nodes_buf: std.ArrayListUnmanaged(HirNode) = .empty,
@@ -228,7 +230,7 @@ pub const Lowerer = struct {
 
     /// 在项内预留下一个 `HirId` 槽位并在 `nodes_buf` 中占位，返回分配到的 `HirId`。
     fn reserveHirId(self: *Lowerer) std.mem.Allocator.Error!HirId {
-        const idx: u32 = @intCast(self.nodes_buf.items.len);
+        const idx: u32 = self.hir_id_base + @as(u32, @intCast(self.nodes_buf.items.len));
         try self.nodes_buf.append(self.gpa, undefined);
         return HirId.fromIndex(idx);
     }
@@ -243,7 +245,7 @@ pub const Lowerer = struct {
         green: ?*const GreenNode,
     ) std.mem.Allocator.Error!void {
         std.debug.assert(node.id() == id);
-        self.nodes_buf.items[id.index()] = node;
+        self.nodes_buf.items[id.index() - self.hir_id_base] = node;
         if (green) |g| {
             try self.mapGreen(g, id);
         }
@@ -255,7 +257,7 @@ pub const Lowerer = struct {
     fn dupeItemsAndSyncNodes(self: *Lowerer, items: []const HirItem) std.mem.Allocator.Error![]const HirItem {
         const slice = try self.arena.dupe(HirItem, items);
         for (slice) |*it| {
-            self.nodes_buf.items[it.id().index()] = .{ .item = it };
+            self.nodes_buf.items[it.id().index() - self.hir_id_base] = .{ .item = it };
         }
         return slice;
     }
@@ -1644,7 +1646,7 @@ pub const Lowerer = struct {
                 in_parens = true;
             } else if (child.kind == .r_paren) {
                 in_parens = false;
-            } else if (in_parens and child.kind == .func_param) {
+            } else if (in_parens and (child.kind == .func_param or child.kind == .macro_expand_param)) {
                 const p_ptr = try self.lowerParamNode(child, c_start);
                 try params.append(self.gpa, p_ptr.*);
             } else if (child.kind == .block) {
@@ -4901,6 +4903,97 @@ pub fn lowerFileWithFeatures(
     return lowerer.lowerFile(syntax_tree.tree.root);
 }
 
+/// 自定义注解 `[...]` 属性片段解析并降低后的实参列表结果。
+pub const LoweredAnnotationArgs = struct {
+    /// 降低后的调用实参列表（分配于调用方传入的 `arena`）。
+    args: []const HirCallArg = &.{},
+    /// 本次分配后的下一个可用 `HirId` 下标。
+    next_hir_index: u32 = 0,
+    /// 词法或语法解析期间是否遇到错误。
+    has_parse_error: bool = false,
+};
+
+/// 将自定义注解的 `[...]` 属性源码片段解析并降低为 `HirCallArg` 列表。
+///
+/// 通过拼接 `"@_"` 前缀复用 `decl.parseAnnotation` 与 `Lowerer.lowerAnnotation`，
+/// 并将所有节点偏移平移至原文件坐标系，且 `HirId` 从 `hir_id_base` 起顺序分配，
+/// 不与原声明项已有的 `HirId` 冲突。
+///
+/// 指针内存约定：返回结果的 `args` 及其内部所有节点指针与文本切片均分配于 `arena`，
+/// 随 `arena` 统一释放，调用者不得单独释放。
+pub fn parseAndLowerAnnotationArgs(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    file: FileId,
+    source_text: []const u8,
+    attr_range: TextRange,
+    features: common.features.FeatureSet,
+    hir_id_base: u32,
+) std.mem.Allocator.Error!LoweredAnnotationArgs {
+    if (attr_range.start > attr_range.end or attr_range.end > source_text.len) {
+        return .{ .args = &.{}, .next_hir_index = hir_id_base, .has_parse_error = true };
+    }
+    const raw = source_text[attr_range.start..attr_range.end];
+    if (raw.len < 2 or raw[0] != '[' or raw[raw.len - 1] != ']') {
+        return .{ .args = &.{}, .next_hir_index = hir_id_base, .has_parse_error = true };
+    }
+
+    // 分配在 `arena` 中，确保降低后节点借用的字面量与标识符文本与 `arena` 同寿命。
+    const prefix = "@A";
+    const buf = try arena.alloc(u8, prefix.len + raw.len);
+    @memcpy(buf[0..prefix.len], prefix);
+    @memcpy(buf[prefix.len..], raw);
+
+    var tokens: std.ArrayListUnmanaged(common.Token) = .empty;
+    defer tokens.deinit(gpa);
+    var lex = lexer_mod.Lexer.newWithTable(buf, features.part(.lexer)) catch {
+        return .{ .args = &.{}, .next_hir_index = hir_id_base, .has_parse_error = true };
+    };
+    while (true) {
+        const tok = lex.gen() catch {
+            return .{ .args = &.{}, .next_hir_index = hir_id_base, .has_parse_error = true };
+        };
+        try tokens.append(gpa, tok);
+        if (tok.tag == .end) break;
+    }
+
+    var p = parser_mod.Parser.newWithFeatures(gpa, buf, tokens.items, features);
+    defer p.deinit();
+    try p.startNode(.source_file);
+    try parser_mod.decl.parseAnnotation(&p);
+    const has_trailing = p.peek() != .end;
+    try p.finishFile();
+    try p.finishNode();
+    const has_err = p.errors.items.len > 0 or has_trailing;
+
+    const green_tree = try tree_mod.treeBuild(gpa, arena, buf, p.events.items);
+    const start_offset: u32 = if (attr_range.start >= prefix.len) attr_range.start - @as(u32, @intCast(prefix.len)) else 0;
+
+    var lowerer = Lowerer.init(gpa, arena, file, 0, null);
+    defer lowerer.deinit();
+    lowerer.features = features;
+    lowerer.hir_id_base = hir_id_base;
+
+    var args_slice: []const HirCallArg = &.{};
+    if (green_tree.root.kind == .annotation) {
+        const anno = try lowerer.lowerAnnotation(green_tree.root, start_offset);
+        args_slice = anno.args;
+    } else {
+        for (green_tree.root.children()) |child| {
+            if (child.kind == .annotation) {
+                const anno = try lowerer.lowerAnnotation(child, start_offset);
+                args_slice = anno.args;
+                break;
+            }
+        }
+    }
+    return .{
+        .args = args_slice,
+        .next_hir_index = hir_id_base + @as(u32, @intCast(lowerer.nodes_buf.items.len)),
+        .has_parse_error = has_err or lowerer.diags_buf.items.len > 0,
+    };
+}
+
 // =============================================================================
 // 静态分类与区间/字面量辅助函数
 // =============================================================================
@@ -6567,4 +6660,87 @@ test "foreign_decl 按是否出现 foreign_block 子节点填充 ForeignItem.is_
     try std.testing.expect(block.is_block);
     try std.testing.expectEqual(@as(usize, 1), block.members.len);
     try std.testing.expectEqual(std.meta.Tag(common.HirItem).func, std.meta.activeTag(block.members[0]));
+}
+
+test "@!Annotation 编译期可见写法降低为 builtin.annotation" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\@!Annotation
+        \\public class AllCustom {
+        \\    public const init() {}
+        \\}
+        \\
+        \\@!Annotation[target: [MemberFunction, GlobalFunction]]
+        \\public class FuncCustom {
+        \\    public const init() {}
+        \\}
+        \\
+    ;
+
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFileWithFeatures(gpa, alloc, stree, &map, common.features.default_set);
+    try std.testing.expectEqual(@as(usize, 0), lowered.diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 2), lowered.hir_file.items.len);
+
+    const a0 = lowered.hir_file.items[0].class.annotations[0];
+    try std.testing.expectEqual(common.annotation.BuiltinAnnotation.annotation, a0.builtin.?);
+    try std.testing.expect(a0.is_compile_time_visible);
+    try std.testing.expectEqual(@as(usize, 0), a0.args.len);
+
+    const a1 = lowered.hir_file.items[1].class.annotations[0];
+    try std.testing.expectEqual(common.annotation.BuiltinAnnotation.annotation, a1.builtin.?);
+    try std.testing.expect(a1.is_compile_time_visible);
+    try std.testing.expectEqual(@as(usize, 1), a1.args.len);
+    try std.testing.expectEqualStrings("target", a1.args[0].name.?.text);
+}
+
+test "parseAndLowerAnnotationArgs 解析自定义注解位置与命名实参" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source = "@Version[\"1.0\", level: 2]\npublic func f() {}\n";
+    const attr_start: u32 = @intCast(std.mem.indexOfScalar(u8, source, '[').?);
+    const attr_end: u32 = @intCast(std.mem.indexOfScalar(u8, source, ']').? + 1);
+
+    const res = try parseAndLowerAnnotationArgs(
+        gpa,
+        alloc,
+        .{ .index = 0, .generation = 0 },
+        source,
+        .{ .start = attr_start, .end = attr_end },
+        common.features.default_set,
+        10,
+    );
+    try std.testing.expect(!res.has_parse_error);
+    try std.testing.expectEqual(@as(usize, 2), res.args.len);
+    try std.testing.expect(res.next_hir_index > 10);
+    try std.testing.expect(res.args[0].name == null);
+    try std.testing.expectEqualStrings("level", res.args[1].name.?.text);
+    const val0_range = res.args[0].value.range();
+    try std.testing.expectEqualStrings("\"1.0\"", source[val0_range.start..val0_range.end]);
+    const val1_range = res.args[1].value.range();
+    try std.testing.expectEqualStrings("2", source[val1_range.start..val1_range.end]);
+
+    // 空 `[]` 不产生解析错误且返回空实参列表。
+    const empty_src = "@Marked[]\npublic func g() {}\n";
+    const empty_start: u32 = @intCast(std.mem.indexOfScalar(u8, empty_src, '[').?);
+    const empty_end: u32 = @intCast(std.mem.indexOfScalar(u8, empty_src, ']').? + 1);
+    const empty_res = try parseAndLowerAnnotationArgs(
+        gpa,
+        alloc,
+        .{ .index = 0, .generation = 0 },
+        empty_src,
+        .{ .start = empty_start, .end = empty_end },
+        common.features.default_set,
+        5,
+    );
+    try std.testing.expect(!empty_res.has_parse_error);
+    try std.testing.expectEqual(@as(usize, 0), empty_res.args.len);
 }

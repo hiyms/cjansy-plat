@@ -160,6 +160,20 @@ pub const VisibleExtendIndex = struct {
     }
 };
 
+/// 已解析的自定义注解调用信息（分配于 `FileQueryState.sema_arena`）。
+pub const ResolvedCustomAnnotation = struct {
+    /// 自定义注解类的 `DefId`；解析失败或非自定义注解类时为 `null`。
+    def: ?DefId,
+    /// 注解名末段的源码区间。
+    name_range: common.TextRange,
+    /// 解析并降低后的 `[...]` 实参列表；省略 `[]` 或写为 `[]` 时为空切片。
+    args: []const common.HirCallArg = &.{},
+    /// 是否书写了 `[...]` 括号。
+    has_brackets: bool = false,
+    /// 实参解析期间是否出现语法错误。
+    has_arg_parse_error: bool = false,
+};
+
 /// 文件级词法早绑定只读产物（分配于 `FileQueryState.sema_arena`，构造完成后完全不可变）。
 pub const FileResolveData = struct {
     file: common.FileId,
@@ -192,6 +206,10 @@ pub const FileResolveData = struct {
     early_bindings: std.AutoHashMapUnmanaged(common.HirKey, SymbolRef) = .empty,
     /// 早绑定阶段收集的重载候选集，移交 `typeck` 执行晚绑定决议。
     early_overloads: std.AutoHashMapUnmanaged(common.HirKey, EarlyOverloadSet) = .empty,
+    /// 已解析的自定义注解调用信息（按声明/形参/枚举构造器上的宏调用节点 `HirKey` 查询）。
+    custom_annotations: std.AutoHashMapUnmanaged(common.HirKey, ResolvedCustomAnnotation) = .empty,
+    /// 每个顶层声明项因解析自定义注解实参而扩展后的 `HirId` 上界（供 `ItemChecker` 分配 `node_types`）。
+    item_extra_hir_counts: std.AutoHashMapUnmanaged(common.ItemId, u32) = .empty,
     /// 本文件全部早绑定段级定位记录（按 `range.start` 升序互不重叠）。
     early_occurrences: []const ResolvedIdentOccurrence = &.{},
     diagnostics: []const common.Diagnostic = &.{},

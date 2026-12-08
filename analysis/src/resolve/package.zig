@@ -917,6 +917,43 @@ pub fn collectPackageMacroNames(
     return names;
 }
 
+/// 收集包 `pkg` 内所有活跃顶层 `@Annotation` 类的类名，供宏展开前的自定义注解消歧使用。
+///
+/// 指针内存约定：返回值是 `alloc` 分配的字符串表，调用方负责 `deinit(alloc)`；键切片借用各文件的
+/// `LoweredFile`（位于对应 `FileQueryState.ast_hir_arena`），随这些文件的内容变更失效。
+pub fn collectPackageAnnotationNames(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    pkg: PackageId,
+) PlatformError!std.StringHashMapUnmanaged(void) {
+    var names: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer names.deinit(alloc);
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        if (db.source.expansionOrigin(entry.id) != null) continue;
+        if (db.isPreloadViewFile(entry.id)) continue;
+        if ((try db.packageOfFile(entry.id)) != pkg) continue;
+        const lowered = try db.lower(entry.id);
+        for (lowered.hir_file.items) |*item| {
+            if (!try when_mod.isItemActive(.{ .db = db, .file = entry.id, .arena = alloc }, item)) continue;
+            const unwrapped = unwrapMacroItem(item);
+            if (unwrapped.* != .class) continue;
+            const cls = unwrapped.class;
+            var has_annotation = false;
+            for (cls.annotations) |anno| {
+                if (anno.builtin == .annotation) {
+                    has_annotation = true;
+                    break;
+                }
+            }
+            if (has_annotation) {
+                try names.put(alloc, cls.name.text, {});
+            }
+        }
+    }
+    return names;
+}
+
 /// 发射宏语义的两类包级诊断。
 ///
 /// 1. 宏声明必须在宏包：文件所属包不是 `macro package` 时，每个顶层 `macro` 声明报一次
@@ -2632,7 +2669,16 @@ fn validateAnnotationTargetArg(
                 });
                 continue;
             };
-            if (!std.mem.eql(u8, name.text, "target")) continue;
+            if (!std.mem.eql(u8, name.text, "target")) {
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = arg.range,
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = "@Annotation 只接受命名实参 target",
+                });
+                continue;
+            }
             if (seen_target) {
                 try diags.append(a, .{
                     .file = fid,
@@ -2658,7 +2704,7 @@ fn validateAnnotationTargetArg(
                 },
             };
             for (elements) |element| {
-                const element_name = singleSegmentPathText(element.value);
+                const element_name = annotationKindMemberText(element.value);
                 if (element_name != null and annotationTargetMaskOfName(element_name.?) != null) continue;
                 try diags.append(a, .{
                     .file = fid,
@@ -3802,12 +3848,43 @@ fn annotationTargetsOf(annotation: common.Annotation) u16 {
         };
         var mask: u16 = 0;
         for (elements) |element| {
-            const element_name = singleSegmentPathText(element.value) orelse continue;
+            const element_name = annotationKindMemberText(element.value) orelse continue;
             mask |= annotationTargetMaskOfName(element_name) orelse continue;
         }
         return mask;
     }
     return pkg_state_mod.annotation_targets_all;
+}
+
+/// 提取 `AnnotationKind` 成员名文本，支持无限定写法（`MemberFunction`）以及
+/// 限定写法（`AnnotationKind.MemberFunction`、`std.core.AnnotationKind.MemberFunction`）。
+fn annotationKindMemberText(expr: *const common.HirExpr) ?[]const u8 {
+    switch (expr.*) {
+        .path => |p| {
+            if (p.segments.len == 1) return p.segments[0].name.text;
+            if (p.segments.len >= 2 and std.mem.eql(u8, p.segments[p.segments.len - 2].name.text, "AnnotationKind")) {
+                return p.segments[p.segments.len - 1].name.text;
+            }
+            return null;
+        },
+        .field => |f| {
+            switch (f.base.*) {
+                .path => |p| {
+                    if (p.segments.len >= 1 and std.mem.eql(u8, p.segments[p.segments.len - 1].name.text, "AnnotationKind")) {
+                        return f.name.text;
+                    }
+                },
+                .field => |bf| {
+                    if (std.mem.eql(u8, bf.name.text, "AnnotationKind")) {
+                        return f.name.text;
+                    }
+                },
+                else => {},
+            }
+            return null;
+        },
+        else => return null,
+    }
 }
 
 /// 返回 `std.core.AnnotationKind` 成员名对应的使用位置位掩码；不是已知成员名时返回 `null`。
@@ -3871,7 +3948,7 @@ pub fn getContainerMember(top: *const common.HirItem, member_idx: u32) ?*const c
         .extend_ => |ex| ex.members,
         else => return null,
     };
-    return if (member_idx < list.len) &list[member_idx] else null;
+    return if (member_idx < list.len) unwrapMacroItem(&list[member_idx]) else null;
 }
 
 test "isIntrinsicAllowedPackage 按编译器集合判定 @Intrinsic 包" {

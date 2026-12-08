@@ -1713,6 +1713,175 @@ test "内置注解：@Annotation 类约束与 target 实参" {
     try std.testing.expectEqual(@as(usize, 8), errors);
 }
 
+test "自定义注解：声明、使用、target 约束、const 构造器与常量实参" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // 1. 定义包：含 @Annotation / @!Annotation、限定与非限定 AnnotationKind、多构造器重载与 const 主构造器。
+    const defs_src =
+        \\package annodef
+        \\
+        \\@Annotation
+        \\public class Marked {
+        \\    public const init() {}
+        \\}
+        \\
+        \\@!Annotation[target: [Type, MemberFunction, GlobalFunction, MemberVariable, GlobalVariable, MemberProperty, Init, Parameter, EnumConstructor, Extension]]
+        \\public class Version {
+        \\    public let code: String
+        \\    public let level: Int64
+        \\    public const init(code: String) {
+        \\        this.code = code
+        \\        this.level = 0
+        \\    }
+        \\    public const init(code: String, level!: Int64) {
+        \\        this.code = code
+        \\        this.level = level
+        \\    }
+        \\}
+        \\
+        \\@Annotation[target: [AnnotationKind.MemberFunction]]
+        \\public class OnlyMemberFunc {
+        \\    public const init(tag: String) {}
+        \\}
+        \\
+        \\@Annotation
+        \\public class PrimaryMarked {
+        \\    public const PrimaryMarked(public let id: Int64) {}
+        \\}
+        \\
+        \\@Annotation
+        \\class HiddenMarker {
+        \\    public const init() {}
+        \\}
+    ;
+    const defs_f = try db.addWorkspaceFile("/annodef/defs.cj", defs_src, .{});
+    const defs_diags = try db.allDiagnostics(gpa, defs_f);
+    defer gpa.free(defs_diags);
+    // 仅有 HiddenMarker 非 public 的一条 warning，零 error。
+    var defs_errors: usize = 0;
+    for (defs_diags) |d| {
+        if (d.severity == .err) {
+            std.debug.print("defs 意外错误: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+            defs_errors += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), defs_errors);
+
+    // 2. 合法使用：覆盖全部 10 种 AnnotationKind、无参省略 []、空 []、@!Name、跨包限定名与 const 实参。
+    const use_ok_src =
+        \\package app
+        \\import annodef.*
+        \\import annodef
+        \\
+        \\const VER: String = "1.0"
+        \\const func makeLevel(): Int64 { 2 }
+        \\
+        \\@Version[VER, level: makeLevel()]
+        \\@Marked
+        \\public class Service {
+        \\    @Version["field"]
+        \\    public var count: Int64 = 0
+        \\
+        \\    @Version["init"]
+        \\    public init() {}
+        \\
+        \\    @OnlyMemberFunc["run"]
+        \\    @!Marked[]
+        \\    public func run(@Version["param"] x: Int64): Int64 {
+        \\        return x + this.count
+        \\    }
+        \\
+        \\    @Version["prop"]
+        \\    public mut prop value: Int64 {
+        \\        get() { this.count }
+        \\        set(@Marked v) { this.count = v }
+        \\    }
+        \\}
+        \\
+        \\@annodef.PrimaryMarked[42]
+        \\public enum Color {
+        \\    | @Marked
+        \\      @Version["red"]
+        \\      Red
+        \\    | Blue
+        \\}
+        \\
+        \\@Version["ext"]
+        \\extend Service {
+        \\    @OnlyMemberFunc["ext_m"]
+        \\    public func ping(): Int64 { 1 }
+        \\}
+        \\
+        \\@Version["gvar"]
+        \\public let GLOBAL_FLAG: Int64 = 1
+        \\
+        \\@Version["gfunc"]
+        \\public func topEntry(): Int64 { GLOBAL_FLAG }
+    ;
+    const use_ok_f = try db.addWorkspaceFile("/app/ok.cj", use_ok_src, .{});
+    const use_ok_diags = try db.allDiagnostics(gpa, use_ok_f);
+    defer gpa.free(use_ok_diags);
+    for (use_ok_diags) |d| {
+        std.debug.print("use_ok 意外诊断: [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), use_ok_diags.len);
+
+    // 3. LSP 定位与引用：@Version 与实参中的 VER 常量均能解析，且 Version 类可查到引用。
+    const ver_anno_off: u32 = @intCast(std.mem.indexOf(u8, use_ok_src, "Version[VER").?);
+    const ver_sym = try db.symbolAt(use_ok_f, ver_anno_off);
+    try std.testing.expect(ver_sym != null);
+    const ver_const_off: u32 = @intCast(std.mem.indexOf(u8, use_ok_src, "VER, level").?);
+    const ver_const_sym = try db.symbolAt(use_ok_f, ver_const_off);
+    try std.testing.expect(ver_const_sym != null);
+    try std.testing.expectEqualStrings("VER", ver_const_sym.?.name);
+
+    const defs_ps = try db.packageState(try db.packageOfFile(defs_f));
+    const marked_def = defs_ps.lookupTop(try db.strings.intern("Marked"))[0].def;
+    const marked_refs = try db.references(gpa, .{ .def = marked_def }, false);
+    defer gpa.free(marked_refs);
+    try std.testing.expect(marked_refs.len >= 3);
+
+    // 4. 非法使用：target 位置违规、构造器不匹配、非 const 实参、局部声明位置、跨包访问非 public 注解。
+    const use_bad_src =
+        \\package appbad
+        \\import annodef.*
+        \\
+        \\let runtimeStr: String = "rt"
+        \\func runtimeLevel(): Int64 { 3 }
+        \\
+        \\@OnlyMemberFunc["bad_on_class"]
+        \\public class BadTargetClass {}
+        \\
+        \\@OnlyMemberFunc["bad_on_gfunc"]
+        \\public func badGlobalFunc() {
+        \\    @Marked
+        \\    let localVal: Int64 = 1
+        \\    _ = localVal
+        \\}
+        \\
+        \\@Version[123]
+        \\public func badCtorArg() {}
+        \\
+        \\@Version[runtimeStr, level: runtimeLevel()]
+        \\public func badNonConstArg() {}
+        \\
+        \\@HiddenMarker
+        \\public func badPrivateAnno() {}
+    ;
+    const use_bad_f = try db.addWorkspaceFile("/appbad/bad.cj", use_bad_src, .{});
+    const use_bad_diags = try db.allDiagnostics(gpa, use_bad_f);
+    defer gpa.free(use_bad_diags);
+    try std.testing.expectEqual(@as(usize, 0), countDiagsContaining(use_bad_diags, "未接入宏展开提供方"));
+    try std.testing.expectEqual(@as(usize, 0), countDiagsContaining(use_bad_diags, "找不到宏定义"));
+    try std.testing.expectEqual(@as(usize, 3), countDiagsContaining(use_bad_diags, "不能应用于当前声明位置"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(use_bad_diags, "没有匹配的 const 构造器"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(use_bad_diags, "自定义注解的实参必须是编译期常量表达式"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(use_bad_diags, "自定义注解的实参只能调用 const 函数或 const 构造器"));
+    try std.testing.expectEqual(@as(usize, 1), countDiagsContaining(use_bad_diags, "自定义注解类在当前作用域不可访问"));
+}
+
 test "内置注解：@Intrinsic 顶层无函数体声明与包限制" {
     const gpa = std.testing.allocator;
     var db = try Database.init(gpa, .{});

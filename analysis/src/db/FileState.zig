@@ -61,6 +61,8 @@ pub const MacroCallResolution = struct {
         not_found,
         /// 宏定义与宏调用位于同一包（编译器不允许，`src/Macro/MacroExpansion.cpp:37-52`）。
         same_package,
+        /// 解析为自定义注解类（由 `@Annotation` 修饰），不参与宏展开，交由语义分析校验。
+        custom_annotation,
     },
 };
 

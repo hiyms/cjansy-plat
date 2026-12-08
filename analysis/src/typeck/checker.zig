@@ -178,7 +178,9 @@ pub const ItemChecker = struct {
         pkg_state: *const PackageState,
         lowered_item: *const frontend.LoweredItem,
     ) std.mem.Allocator.Error!ItemChecker {
-        const node_types = try arena.alloc(TypeId, lowered_item.nodes.len);
+        const extra_hir_count = resolve_data.item_extra_hir_counts.get(global_item.item) orelse 0;
+        const node_count = @max(lowered_item.nodes.len, @as(usize, extra_hir_count));
+        const node_types = try arena.alloc(TypeId, node_count);
         @memset(node_types, TypeInterner.err_ty);
         var uninit_let_locals: std.AutoHashMapUnmanaged(common.HirId, u32) = .empty;
         errdefer uninit_let_locals.deinit(db.gpa);
@@ -4504,8 +4506,10 @@ pub const ItemChecker = struct {
             },
             .item => |*local_item| {
                 if (!try when_mod.isItemActive(.{ .db = db, .file = self.global_item.file, .arena = self.arena }, local_item)) return TypeInterner.unit_ty;
-                if (local_item.* == .func) {
-                    try self.checkLocalFunc(&local_item.func);
+                try self.checkItemCustomAnnotations(local_item, .local);
+                const actual_local = package_mod.unwrapMacroItem(local_item);
+                if (actual_local.* == .func) {
+                    try self.checkLocalFunc(&actual_local.func);
                 }
                 return TypeInterner.unit_ty;
             },
@@ -4566,6 +4570,7 @@ pub const ItemChecker = struct {
         var idx: usize = 0;
         for (params) |param| {
             if (!try when_mod.isParamActive(.{ .db = self.db, .file = self.global_item.file, .arena = self.arena }, &param)) continue;
+            try self.checkParamCustomAnnotations(param);
             if (package_mod.unwrapHirParam(param)) |hp| {
                 const p_ty = if (sig != null and idx < sig.?.params.len)
                     sig.?.params[idx].ty
@@ -4967,7 +4972,13 @@ pub const ItemChecker = struct {
                 try const_rules_mod.checkContainerConstRules(self, d, .struct_, s.members);
                 try self.checkContainerMembers(d, s.members);
             },
-            .enum_ => |e| if (def_opt) |d| try self.checkContainerMembers(d, e.members),
+            .enum_ => |e| if (def_opt) |d| {
+                for (e.variants) |*v| {
+                    if (!try when_mod.isVariantActive(.{ .db = self.db, .file = self.global_item.file, .arena = self.arena }, v)) continue;
+                    try self.checkVariantCustomAnnotations(v);
+                }
+                try self.checkContainerMembers(d, e.members);
+            },
             .interface => |i| if (def_opt) |d| try self.checkContainerMembers(d, i.members),
             .extend_ => |ex| if (def_opt) |d| try self.checkContainerMembers(d, ex.members),
             .type_alias => |ta| {
@@ -4978,6 +4989,276 @@ pub const ItemChecker = struct {
             },
             else => {},
         }
+    }
+
+    /// 自定义注解声明出现的作用域位置分类。
+    const CustomAnnotationSite = enum {
+        top_level,
+        member,
+        local,
+    };
+
+    /// 计算声明项在当前位置对应的 `AnnotationTarget` 允许位掩码；不允许使用自定义注解的位置返回 0。
+    fn customAnnotationMaskOfItem(item: *const common.HirItem, site: CustomAnnotationSite) u16 {
+        if (site == .local) return 0;
+        return switch (item.*) {
+            .class, .struct_, .enum_, .interface => pkg_state_mod.annotationTargetMask(.type),
+            .extend_ => pkg_state_mod.annotationTargetMask(.extension),
+            .func => pkg_state_mod.annotationTargetMask(if (site == .member) .member_function else .global_function),
+            .binding => pkg_state_mod.annotationTargetMask(if (site == .member) .member_variable else .global_variable),
+            .prop => pkg_state_mod.annotationTargetMask(.member_property),
+            .init, .primary_ctor => pkg_state_mod.annotationTargetMask(.init),
+            else => 0,
+        };
+    }
+
+    /// 检查声明项外层包裹的所有自定义注解链（含目标位置、const 构造器重载与 const 实参校验）。
+    fn checkItemCustomAnnotations(
+        self: *ItemChecker,
+        item: *const common.HirItem,
+        site: CustomAnnotationSite,
+    ) PlatformError!void {
+        const inner = package_mod.unwrapMacroItem(item);
+        const site_mask = customAnnotationMaskOfItem(inner, site);
+        var cur = item;
+        while (cur.* == .macro_expand) {
+            const me = &cur.macro_expand;
+            try self.checkCustomAnnotationNode(me.id, site_mask);
+            cur = me.wrapped orelse break;
+        }
+    }
+
+    /// 检查函数或构造器形参上的自定义注解链。
+    fn checkParamCustomAnnotations(self: *ItemChecker, param: common.Param) PlatformError!void {
+        const unwrapped = package_mod.unwrapHirParam(param);
+        var site_mask = pkg_state_mod.annotationTargetMask(.parameter);
+        if (unwrapped) |hp| {
+            if (hp.binding != null) {
+                site_mask |= pkg_state_mod.annotationTargetMask(.member_variable);
+            }
+        }
+        var cur = param;
+        while (cur == .macro_call) {
+            const pm = cur.macro_call;
+            try self.checkCustomAnnotationNode(pm.id, site_mask);
+            cur = (pm.param orelse break).*;
+        }
+    }
+
+    /// 检查枚举构造器上的自定义注解链。
+    fn checkVariantCustomAnnotations(self: *ItemChecker, variant: *const common.EnumVariant) PlatformError!void {
+        const site_mask = pkg_state_mod.annotationTargetMask(.enum_constructor);
+        var cur = variant;
+        while (cur.* == .macro_call) {
+            const vm = &cur.macro_call;
+            try self.checkCustomAnnotationNode(vm.id, site_mask);
+            const inner = vm.constructor orelse break;
+            cur = inner;
+        }
+    }
+
+    /// 校验单个自定义注解应用点：检查 `target` 使用位置约束、匹配 `const init` 构造器重载，
+    /// 并验证每个实参均为编译期常量表达式。
+    fn checkCustomAnnotationNode(
+        self: *ItemChecker,
+        hir_id: common.HirId,
+        site_mask: u16,
+    ) PlatformError!void {
+        const key: common.HirKey = .{ .item = self.global_item.item, .hir = hir_id };
+        const resolved = self.resolve_data.custom_annotations.get(key) orelse return;
+        const anno_def = resolved.def orelse return;
+        const db = self.db;
+        const scratch = self.scratch.allocator();
+        const entry = db.getDef(anno_def) catch return;
+        const anno_name = db.strings.get(entry.name);
+
+        // 1. 目标使用位置（target）校验
+        if (site_mask == 0 or (entry.annotation.annotation_targets & site_mask) == 0) {
+            const msg = try std.fmt.allocPrint(self.arena, "自定义注解 '@{s}' 不能应用于当前声明位置", .{anno_name});
+            try self.emitDiagWithId(.sema_annotation_target_invalid, resolved.name_range, msg);
+        }
+
+        if (resolved.has_arg_parse_error) {
+            const msg = try std.fmt.allocPrint(self.arena, "自定义注解 '@{s}' 的实参语法不合法", .{anno_name});
+            try self.emitDiagWithId(.sema_annotation_arg, resolved.name_range, msg);
+            return;
+        }
+
+        // 2. 收集自定义注解类的 const 构造器并执行重载决议
+        const nh = db.nominalHeaderOf(anno_def) catch return;
+        var ctors: std.ArrayListUnmanaged(EarlyCandidate) = .empty;
+        for (entry.members) |m_def| {
+            const me = db.getDef(m_def) catch continue;
+            if (((me.kind == .constructor and !me.flags.is_static) or me.kind == .primary_ctor) and me.flags.is_const) {
+                try ctors.append(scratch, .{
+                    .ref = .{ .def = m_def },
+                    .scope_level = 1,
+                    .is_reexport = false,
+                    .member_type_params = nh.type_params,
+                    .member_type_args = TypeListId.empty,
+                });
+            }
+        }
+
+        if (ctors.items.len == 0) {
+            for (resolved.args) |arg| {
+                _ = try self.synthExpr(arg.value, .expr_arg);
+                try self.checkAnnotationConstExpr(arg.value);
+            }
+            return;
+        }
+
+        const saved_frame = self.frame;
+        self.frame = &context_mod.root_frame;
+        defer self.frame = saved_frame;
+
+        const outcome = try overload_mod.resolveCallOverload(self, .{
+            .file = self.global_item.file,
+            .access_ctx = self.currentAccessContext(),
+            .call_range = resolved.name_range,
+            .candidates = ctors.items,
+            .args = resolved.args,
+            .trailing_lambda = null,
+            .explicit_type_args = &.{},
+            .expected_ret = null,
+            .receiver_ty = null,
+        });
+        switch (outcome) {
+            .resolved => |res| {
+                try self.recordLateRef(hir_id, resolved.name_range, res.target, .call);
+            },
+            .ambiguous => {
+                const msg = try std.fmt.allocPrint(self.arena, "自定义注解 '@{s}' 的 const 构造器调用存在二义性", .{anno_name});
+                try self.emitDiagWithId(.sema_annotation_arg, resolved.name_range, msg);
+            },
+            .no_match => |nm| {
+                if (!nm.has_err_arg) {
+                    const msg = try std.fmt.allocPrint(self.arena, "自定义注解 '@{s}' 没有匹配的 const 构造器", .{anno_name});
+                    try self.emitDiagWithId(.sema_annotation_arg, resolved.name_range, msg);
+                }
+            },
+        }
+
+        // 3. 校验所有实参表达式均为编译期 const 表达式
+        for (resolved.args) |arg| {
+            try self.checkAnnotationConstExpr(arg.value);
+        }
+    }
+
+    /// 递归校验自定义注解实参表达式是否为编译期常量表达式。
+    fn checkAnnotationConstExpr(self: *ItemChecker, expr: *const common.HirExpr) PlatformError!void {
+        switch (expr.*) {
+            .int_lit, .float_lit, .rune_lit, .string_lit, .bool_lit, .unit_lit => return,
+            .str_interp => |si| {
+                for (si.parts) |part| {
+                    if (part == .interpolation) {
+                        if (part.interpolation.body.stmts.len != 0 or part.interpolation.body.tail == null) {
+                            try self.emitDiagWithId(.sema_const_expr_required, expr.range(), "自定义注解的实参必须是编译期常量表达式");
+                            return;
+                        }
+                        try self.checkAnnotationConstExpr(part.interpolation.body.tail.?);
+                    }
+                }
+            },
+            .unary => |u| try self.checkAnnotationConstExpr(u.operand),
+            .binary => |b| {
+                try self.checkAnnotationConstExpr(b.lhs);
+                try self.checkAnnotationConstExpr(b.rhs);
+            },
+            .type_conv => |tc| try self.checkAnnotationConstExpr(tc.value),
+            .tuple_lit => |tl| {
+                for (tl.elements) |*el| try self.checkAnnotationConstExpr(el);
+            },
+            .array_lit => |al| {
+                for (al.elements) |el| try self.checkAnnotationConstExpr(el.value);
+            },
+            .range_expr => |re| {
+                if (re.start) |s| try self.checkAnnotationConstExpr(s);
+                if (re.end) |e| try self.checkAnnotationConstExpr(e);
+                if (re.step) |st| try self.checkAnnotationConstExpr(st);
+            },
+            .path => |p| {
+                const key: common.HirKey = .{ .item = self.global_item.item, .hir = p.id };
+                const sym = self.late_bindings.get(p.id) orelse self.resolve_data.early_bindings.get(key) orelse return;
+                if (!self.isConstSymbolRef(sym)) {
+                    try self.emitDiagWithId(.sema_const_expr_required, p.range, "自定义注解的实参必须是编译期常量表达式");
+                }
+            },
+            .field => |f| {
+                if (self.late_bindings.get(f.id)) |sym| {
+                    if (!self.isConstSymbolRef(sym)) {
+                        try self.emitDiagWithId(.sema_const_expr_required, f.range, "自定义注解的实参必须是编译期常量表达式");
+                        return;
+                    }
+                }
+                try self.checkAnnotationConstExpr(f.base);
+            },
+            .call => |c| {
+                if (self.late_bindings.get(c.id)) |sym| {
+                    if (!self.isConstCallableSymbolRef(sym)) {
+                        try self.emitDiagWithId(.sema_const_expr_required, c.range, "自定义注解的实参只能调用 const 函数或 const 构造器");
+                    }
+                }
+                for (c.args) |arg| try self.checkAnnotationConstExpr(arg.value);
+                if (c.trailing_lambda != null) {
+                    try self.emitDiagWithId(.sema_const_expr_required, c.range, "自定义注解的实参必须是编译期常量表达式");
+                }
+            },
+            .if_expr => |ie| {
+                try self.checkAnnotationConstExpr(ie.condition);
+                if (ie.then_branch.stmts.len == 0 and ie.then_branch.tail != null) {
+                    try self.checkAnnotationConstExpr(ie.then_branch.tail.?);
+                } else {
+                    try self.emitDiagWithId(.sema_const_expr_required, ie.range, "自定义注解的实参必须是编译期常量表达式");
+                }
+                if (ie.else_branch) |eb| try self.checkAnnotationConstExpr(eb);
+            },
+            .block => |*blk| {
+                if (blk.stmts.len == 0 and blk.tail != null) {
+                    try self.checkAnnotationConstExpr(blk.tail.?);
+                } else {
+                    try self.emitDiagWithId(.sema_const_expr_required, blk.range, "自定义注解的实参必须是编译期常量表达式");
+                }
+            },
+            else => {
+                try self.emitDiagWithId(.sema_const_expr_required, expr.range(), "自定义注解的实参必须是编译期常量表达式");
+            },
+        }
+    }
+
+    /// 判定符号引用是否允许出现在编译期常量表达式的值位置。
+    fn isConstSymbolRef(self: *ItemChecker, sym: SymbolRef) bool {
+        return switch (sym) {
+            .prim, .pkg => true,
+            .def => |did| blk: {
+                const de = self.db.getDef(did) catch break :blk true;
+                break :blk switch (de.kind) {
+                    .constant, .enum_variant, .class_, .struct_, .enum_, .interface_, .type_alias => true,
+                    .variable, .field, .prop, .func_, .method, .constructor, .primary_ctor => de.flags.is_const or de.annotation.is_intrinsic,
+                    else => false,
+                };
+            },
+            .local => |lid| blk: {
+                const loc = self.resolve_data.getLocal(lid.idx) orelse break :blk false;
+                break :blk loc.kind == .constant;
+            },
+            else => false,
+        };
+    }
+
+    /// 判定被调用符号引用是否为编译期可调用目标（`const` 函数、`const` 构造器或枚举构造器）。
+    fn isConstCallableSymbolRef(self: *ItemChecker, sym: SymbolRef) bool {
+        return switch (sym) {
+            .def => |did| blk: {
+                const de = self.db.getDef(did) catch break :blk true;
+                break :blk switch (de.kind) {
+                    .enum_variant => true,
+                    .func_, .method, .constructor, .primary_ctor => de.flags.is_const or de.annotation.is_intrinsic,
+                    else => false,
+                };
+            },
+            else => false,
+        };
     }
 
     /// 检查容器声明内部全部成员的方法体、构造器体、属性访问器与字段初始化表达式。
@@ -4996,8 +5277,10 @@ pub const ItemChecker = struct {
         const item_id = self.global_item.item;
         for (members, 0..) |*mem, m_idx| {
             if (!try when_mod.isItemActive(.{ .db = self.db, .file = self.global_item.file, .arena = self.arena }, mem)) continue;
+            try self.checkItemCustomAnnotations(mem, .member);
             const m_def = findDefForMember(self.pkg_state, self.global_item.file, item_id, @intCast(m_idx));
-            switch (mem.*) {
+            const actual_mem = package_mod.unwrapMacroItem(mem);
+            switch (actual_mem.*) {
                 .func => |f| {
                     try operators_mod.checkOperatorDecl(self.db, &self.diagnostics, self.arena, self.global_item.file, owner_def, &f, m_def);
                     const sig = if (m_def) |md| self.db.callableHeaderSig(.{ .def = md }) catch null else null;
@@ -5138,6 +5421,7 @@ pub const ItemChecker = struct {
                         } else {
                             for (acc.params) |param| {
                                 if (!try when_mod.isParamActive(.{ .db = self.db, .file = self.global_item.file, .arena = self.arena }, &param)) continue;
+                                try self.checkParamCustomAnnotations(param);
                                 if (package_mod.unwrapHirParam(param)) |hp| {
                                     try self.setLocalTypeByDeclHir(hp.id, pty);
                                     self.setNodeType(hp.id, pty);
@@ -5266,6 +5550,7 @@ pub fn typeCheckItem(db: *Database, global_item: GlobalItemId) PlatformError!*co
     var checker = try ItemChecker.init(db, a, global_item, resolve_data, pkg_state, &lowered.lowered_items[idx]);
     defer checker.deinit();
 
+    try checker.checkItemCustomAnnotations(item, .top_level);
     try checker.checkTopItem(package_mod.unwrapMacroItem(item));
 
     std.mem.sort(ResolvedIdentOccurrence, checker.late_occurrences.items, {}, ResolvedIdentOccurrence.lessThan);
