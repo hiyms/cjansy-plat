@@ -1,0 +1,13 @@
+.{
+    .name = .lsp,
+    .version = "0.0.0",
+    .fingerprint = 0xea9bb05f39d2e397,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "vendor",
+    },
+}
