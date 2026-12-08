@@ -8,6 +8,29 @@ const std = @import("std");
 const common = @import("common");
 
 pub const ids = @import("ids.zig");
+pub const diag = struct {
+    pub const Ids = @import("diag/Ids.zig");
+    pub const Specs = @import("diag/Specs.zig");
+    pub const Emitter = @import("diag/Emitter.zig");
+    pub const Registry = @import("diag/Registry.zig");
+    pub const Id = Ids.Id;
+    pub const Spec = Specs.Spec;
+    pub const Phase = Registry.Phase;
+    pub const Requires = Registry.Requires;
+};
+pub const decl = struct {
+    pub const Rules = @import("decl/Rules.zig");
+    pub const Shape = @import("decl/Shape.zig");
+    pub const Annotation = @import("decl/Annotation.zig");
+    pub const Check = @import("decl/Check.zig");
+};
+pub const nominal = struct {
+    pub const Attributes = @import("nominal/Attributes.zig");
+    pub const Model = @import("nominal/Model.zig");
+    pub const Override = @import("nominal/Override.zig");
+    pub const Completeness = @import("nominal/Completeness.zig");
+    pub const Generic = @import("nominal/Generic.zig");
+};
 pub const string_interner = @import("interner/StringInterner.zig");
 pub const type_interner = @import("interner/TypeInterner.zig");
 pub const file_state = @import("db/FileState.zig");
@@ -21,6 +44,16 @@ pub const scope = @import("resolve/scope.zig");
 pub const resolve_package = @import("resolve/package.zig");
 pub const resolve_file = @import("resolve/file.zig");
 pub const platform = @import("platform/When.zig");
+pub const context = @import("typeck/Context.zig");
+pub const flow = @import("typeck/Flow.zig");
+pub const capture = @import("typeck/Capture.zig");
+pub const const_value = @import("const/Value.zig");
+pub const const_eval = @import("const/Eval.zig");
+pub const const_rules = @import("const/Rules.zig");
+pub const const_domain = @import("typeck/ConstDomain.zig");
+pub const member_lookup = @import("typeck/MemberLookup.zig");
+pub const operators = @import("typeck/Operators.zig");
+pub const type_apply = @import("typeck/TypeApply.zig");
 pub const literal = @import("typeck/literal.zig");
 pub const subtype = @import("typeck/subtype.zig");
 pub const join_meet = @import("typeck/join_meet.zig");
@@ -34,6 +67,14 @@ pub const syntax_node = @import("view/SyntaxNode.zig");
 pub const symbol_view = @import("view/SymbolView.zig");
 pub const scope_view = @import("view/ScopeView.zig");
 pub const queries = @import("view/Queries.zig");
+
+/// 预编译索引的格式、文件解析、多文件组合与声明视图子模块。
+pub const preload = struct {
+    pub const Format = @import("preload/Format.zig").Format;
+    pub const Bundle = @import("preload/Bundle.zig").Bundle;
+    pub const Chain = @import("preload/Chain.zig").Chain;
+    pub const View = @import("preload/View.zig");
+};
 
 // 顶层高频类型重导出
 pub const InternedId = ids.InternedId;
@@ -98,6 +139,8 @@ pub const PackageIndexProvider = preload_index.PackageIndexProvider;
 
 pub const InferState = database.InferState;
 pub const InferredDep = database.InferredDep;
+pub const OutputKind = database.OutputKind;
+pub const ModuleSpec = database.ModuleSpec;
 pub const DatabaseConfig = database.DatabaseConfig;
 pub const Database = database.Database;
 
@@ -127,6 +170,7 @@ pub const CompletionCandidate = queries.CompletionCandidate;
 
 test {
     _ = ids;
+    _ = diag.Specs;
     _ = string_interner;
     _ = type_interner;
     _ = file_state;
@@ -710,7 +754,7 @@ test "诊断完整性：运算符、复合赋值、左值可变性、下标索�
     , "表达式类型与期望类型不兼容");
     try expectDiagContains(
         \\func testIdx() { let n = 42; let x = n[0] }
-    , "该类型不支持下标索引运算");
+    , "该类型未定义下标索引运算符 []");
     try expectDiagContains(
         \\func testConv() { let x = Int64("abc") }
     , "不支持将该类型转换为目标基础类型");
@@ -4700,6 +4744,8 @@ pub const macro_provider = @import("macro/Provider.zig");
 pub const macro_expansion = @import("macro/Expansion.zig");
 
 test {
+    _ = diag.Specs;
+    _ = decl.Check;
     _ = macro_provider;
     _ = macro_expansion;
 }

@@ -13,7 +13,7 @@ const db_mod = @import("../db/Database.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
 const file_state_mod = @import("../db/FileState.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
-const when_config = @import("WhenConfig.zig");
+pub const when_config = @import("WhenConfig.zig");
 
 const Database = db_mod.Database;
 const PlatformError = file_state_mod.PlatformError;

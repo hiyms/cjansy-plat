@@ -52,6 +52,8 @@ pub const RelatedInfo = struct {
 /// 本结构体本身不绑定特定分配策略：`message` 与 `related` 可来自编译期静态字符串、
 /// Arena 统一托管或外部借用，具体所有权与释放方式由构造方在其文档注释中说明。
 pub const Diagnostic = struct {
+    /// 平台规则稳定名称（静态字符串）；未登记规则时为 `null`。
+    id: ?[]const u8 = null,
     file: FileId,
     range: TextRange,
     severity: Severity,

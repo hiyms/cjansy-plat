@@ -17,6 +17,7 @@ const package_mod = @import("package.zig");
 const access_mod = @import("access.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const when_mod = @import("../platform/When.zig");
+const member_lookup = @import("../typeck/MemberLookup.zig");
 const literal_mod = @import("../typeck/literal.zig");
 const builtin_type_mod = @import("../typeck/builtin_type.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
@@ -596,10 +597,7 @@ const FileResolver = struct {
                         }
                         // 沿继承链递归查找父类与父接口成员
                         if (inheritance_root) |root_def| {
-                            var visited: std.AutoHashMapUnmanaged(DefId, void) = .empty;
-                            defer visited.deinit(self.db.gpa);
-                            try visited.put(self.db.gpa, root_def, {});
-                            if (try self.collectInheritedMembers(root_def, name_id, &cands, &visited)) |nf| {
+                            if (try member_lookup.collectInheritedForEarlyBind(self.db, self.db.gpa, &self.visible_extends, self.file, root_def, name_id, &cands)) |nf| {
                                 if (cands.items.len == 0) return .{ .single = .{ .def = nf } };
                                 return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
                             }
@@ -692,71 +690,6 @@ const FileResolver = struct {
             return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
         }
         return .{};
-    }
-
-    /// 沿名义类型声明头的 `supertypes` 递归收集与 `name_id` 匹配的继承成员：
-    /// 跳过构造器、终结器、主构造器与 `private` 成员，函数成员追加为同层重载候选，
-    /// 命中首个非函数成员时立即返回其 `DefId` 并停止继承链搜索；`visited` 记录已展开的父类型以阻断循环继承。
-    fn collectInheritedMembers(
-        self: *FileResolver,
-        nominal_def: DefId,
-        name_id: InternedId,
-        cands: *std.ArrayListUnmanaged(EarlyCandidate),
-        visited: *std.AutoHashMapUnmanaged(DefId, void),
-    ) PlatformError!?DefId {
-        const nh = self.db.nominalHeaderOf(nominal_def) catch return null;
-        for (nh.supertypes) |st_ty| {
-            const st_data = self.db.types.get(st_ty);
-            if (st_data != .nominal) continue;
-            const super_def = st_data.nominal.def;
-            if (visited.contains(super_def)) continue;
-            try visited.put(self.db.gpa, super_def, {});
-            const super_entry = self.db.getDef(super_def) catch continue;
-            const super_nh = self.db.nominalHeaderOf(super_def) catch null;
-            for (super_entry.members) |m_def| {
-                const me = self.db.getDef(m_def) catch continue;
-                if (me.kind == .primary_ctor or me.kind == .constructor or me.kind == .finalizer) continue;
-                if (me.declared_vis == .private) continue;
-                if (me.name != name_id) continue;
-                if (me.kind == .method or me.kind == .func_) {
-                    var duplicated = false;
-                    for (cands.items) |existing| {
-                        const same_def = switch (existing.ref) {
-                            .def => |d| DefId.eql(d, m_def),
-                            else => false,
-                        };
-                        if (same_def) {
-                            duplicated = true;
-                            break;
-                        }
-                    }
-                    if (!duplicated) {
-                        try cands.append(self.db.gpa, .{
-                            .ref = .{ .def = m_def },
-                            .scope_level = 1,
-                            .is_reexport = false,
-                            .member_type_params = if (super_nh) |sh| sh.type_params else &.{},
-                            .member_type_args = st_data.nominal.args,
-                        });
-                    }
-                } else {
-                    return m_def;
-                }
-            }
-            // 父类型自身的可见 extend 成员参与子类型的继承查找
-            var inherited_non_fn: ?DefId = null;
-            _ = try self.appendExtendMembers(
-                self.visible_extends.getForNominal(super_def),
-                null,
-                st_data.nominal.args,
-                name_id,
-                cands,
-                &inherited_non_fn,
-            );
-            if (inherited_non_fn) |nf| return nf;
-            if (try self.collectInheritedMembers(super_def, name_id, cands, visited)) |nf| return nf;
-        }
-        return null;
     }
 
     /// 判定条件表达式是否含 `&&` 链中的 `let` 解构节点。
@@ -1539,8 +1472,12 @@ fn collectImportBindings(
 pub const MacroResolution = union(enum) {
     /// 解析到唯一的宏定义及其所属包。
     found: struct { def: DefId, package: PackageId },
-    /// 同名候选多于一。
+    /// 恰好两个形参个数相同的同名候选。
     ambiguous,
+    /// 单候选形参个数不符：调用无属性但定义需要属性参数。
+    expect_attributed,
+    /// 单候选形参个数不符：调用带属性但定义只接受普通输入。
+    expect_plain,
     /// 没有候选。
     not_found,
 };
@@ -1575,67 +1512,81 @@ pub const MacroResolver = struct {
         self.bindings.deinit(gpa);
     }
 
-    /// 解析宏调用名。
-    ///
-    /// 同名宏按形参个数区分重载：带 `[...]` 属性时取两个形参的版本（`attr` 与 `input`），
-    /// 否则取一个形参的版本。两个候选形参个数相同仍然判定为歧义。
+    /// 解析宏调用名（按编译器 `MacroCallResolve.cpp:123-155` 决议并按 `DefId` 去重）：
+    /// - 带 `[...]` 属性时取 2 形参版本，否则取 1 形参版本；
+    /// - 恰好两个同形参个数候选报 `.ambiguous`（`sema_package_name_conflict`）；
+    /// - 多于两个同形参个数候选不做二义判定；
+    /// - 无匹配形参个数但存在唯一同名候选时分别报 `.expect_attributed` / `.expect_plain`。
     pub fn resolve(self: *const MacroResolver, call: *const common.MacroCall) MacroResolution {
         const path = call.path;
         if (path.len == 0) return .not_found;
         const db = self.db;
         const want_params: u8 = if (call.attributes != null) 2 else 1;
 
+        var matched: std.ArrayListUnmanaged(DefId) = .empty;
+        defer matched.deinit(db.gpa);
+        var all_same_name: std.ArrayListUnmanaged(DefId) = .empty;
+        defer all_same_name.deinit(db.gpa);
+
         if (path.len == 1) {
             const name = db.strings.intern(path[0].text) catch return .not_found;
-            var result: MacroResolution = .not_found;
-            var count: usize = 0;
             if (self.bindings.explicit.get(name)) |entries| {
                 for (entries) |entry| {
                     if (!self.isMacro(entry.def)) continue;
-                    count += self.matchCandidate(entry.def, want_params, &result);
+                    self.collectCandidate(entry.def, want_params, &matched, &all_same_name);
                 }
             }
             for (self.bindings.globs.items) |pkg| {
-                count += self.countInPackage(pkg, name, want_params, &result);
+                self.collectInPackage(pkg, name, want_params, &matched, &all_same_name);
             }
             if (db.packages.get(self.caller_pkg)) |ps| {
-                count += countMacroInState(ps, name, want_params, &result);
+                self.collectMacroInState(ps, name, want_params, &matched, &all_same_name);
             }
-            return if (count == 1) result else if (count > 1) .ambiguous else .not_found;
-        }
+        } else {
+            // 多段路径：前缀视作包路径，末段是宏名。
+            const name = db.strings.intern(path[path.len - 1].text) catch return .not_found;
+            const prefix = path[0 .. path.len - 1];
 
-        // 多段路径：前缀视作包路径，末段是宏名。
-        const name = db.strings.intern(path[path.len - 1].text) catch return .not_found;
-        const prefix = path[0 .. path.len - 1];
-        var result: MacroResolution = .not_found;
-        var count: usize = 0;
-
-        if (prefix.len == 1) {
-            const alias = db.strings.intern(prefix[0].text) catch return .not_found;
-            if (self.bindings.explicit_pkgs.get(alias)) |pkg| {
-                count += self.countInPackage(pkg, name, want_params, &result);
+            if (prefix.len == 1) {
+                const alias = db.strings.intern(prefix[0].text) catch return .not_found;
+                if (self.bindings.explicit_pkgs.get(alias)) |pkg| {
+                    self.collectInPackage(pkg, name, want_params, &matched, &all_same_name);
+                }
             }
-        }
 
-        var segs: std.ArrayListUnmanaged(InternedId) = .empty;
-        defer segs.deinit(db.gpa);
-        var ok = true;
-        for (prefix) |seg| {
-            const id = db.strings.intern(seg.text) catch {
-                ok = false;
-                break;
-            };
-            segs.append(db.gpa, id) catch {
-                ok = false;
-                break;
-            };
-        }
-        if (ok) {
-            if (package_mod.resolveImportPackage(db, null, segs.items)) |pkg| {
-                if (pkg != self.caller_pkg) count += self.countInPackage(pkg, name, want_params, &result);
+            var segs: std.ArrayListUnmanaged(InternedId) = .empty;
+            defer segs.deinit(db.gpa);
+            var ok = true;
+            for (prefix) |seg| {
+                const id = db.strings.intern(seg.text) catch {
+                    ok = false;
+                    break;
+                };
+                segs.append(db.gpa, id) catch {
+                    ok = false;
+                    break;
+                };
+            }
+            if (ok) {
+                if (package_mod.resolveImportPackage(db, null, segs.items)) |pkg| {
+                    if (pkg != self.caller_pkg) self.collectInPackage(pkg, name, want_params, &matched, &all_same_name);
+                }
             }
         }
-        return if (count == 1) result else if (count > 1) .ambiguous else .not_found;
+
+        if (matched.items.len == 1) {
+            const d = matched.items[0];
+            return .{ .found = .{ .def = d, .package = d.pkg } };
+        }
+        if (matched.items.len == 2) return .ambiguous;
+        if (matched.items.len > 2) {
+            const d = matched.items[0];
+            return .{ .found = .{ .def = d, .package = d.pkg } };
+        }
+        if (all_same_name.items.len == 1) {
+            return if (want_params == 2) .expect_plain else .expect_attributed;
+        }
+        return .not_found;
     }
 
     /// 判定定义是否为宏。
@@ -1645,35 +1596,56 @@ pub const MacroResolver = struct {
         return entry.kind == .macro_;
     }
 
-    /// 判定单个已绑定候选是否满足形参个数要求，命中时写入 `out`。
-    fn matchCandidate(self: *const MacroResolver, def: DefId, want_params: u8, out: *MacroResolution) usize {
-        const ps = self.db.packages.get(def.pkg) orelse return 0;
-        const entry = ps.getDef(def.idx) orelse return 0;
-        if (entry.macro_params != want_params) return 0;
-        out.* = .{ .found = .{ .def = def, .package = def.pkg } };
-        return 1;
+    /// 按 `DefId` 去重收集单个宏候选到 `all_same_name` 与（形参个数匹配时的）`matched`。
+    fn collectCandidate(
+        self: *const MacroResolver,
+        def: DefId,
+        want_params: u8,
+        matched: *std.ArrayListUnmanaged(DefId),
+        all_same_name: *std.ArrayListUnmanaged(DefId),
+    ) void {
+        const ps = self.db.packages.get(def.pkg) orelse return;
+        const entry = ps.getDef(def.idx) orelse return;
+        if (entry.kind != .macro_) return;
+        for (all_same_name.items) |existing| {
+            if (DefId.eql(existing, def)) return;
+        }
+        all_same_name.append(self.db.gpa, def) catch return;
+        if (entry.macro_params == want_params) {
+            matched.append(self.db.gpa, def) catch return;
+        }
     }
 
-    /// 在包导出表中查找宏名，命中时写入 `out` 并返回命中数。
-    fn countInPackage(self: *const MacroResolver, pkg: PackageId, name: InternedId, want_params: u8, out: *MacroResolution) usize {
-        if (pkg == self.caller_pkg) return 0;
-        const ps = self.db.packageState(pkg) catch return 0;
-        return countMacroInState(ps, name, want_params, out);
+    /// 在指定包导出表中收集同名宏候选。
+    fn collectInPackage(
+        self: *const MacroResolver,
+        pkg: PackageId,
+        name: InternedId,
+        want_params: u8,
+        matched: *std.ArrayListUnmanaged(DefId),
+        all_same_name: *std.ArrayListUnmanaged(DefId),
+    ) void {
+        if (pkg == self.caller_pkg) return;
+        const ps = self.db.packageState(pkg) catch return;
+        self.collectMacroInState(ps, name, want_params, matched, all_same_name);
+    }
+
+    /// 在已构建的包状态中收集同名宏候选。
+    fn collectMacroInState(
+        self: *const MacroResolver,
+        ps: *const PackageState,
+        name: InternedId,
+        want_params: u8,
+        matched: *std.ArrayListUnmanaged(DefId),
+        all_same_name: *std.ArrayListUnmanaged(DefId),
+    ) void {
+        for (ps.lookupTop(name)) |entry| {
+            const def = ps.getDef(entry.def.idx) orelse continue;
+            if (def.kind != .macro_) continue;
+            self.collectCandidate(entry.def, want_params, matched, all_same_name);
+        }
     }
 };
-
-/// 在已构建的包状态中统计满足形参个数的同名宏候选。
-fn countMacroInState(ps: *const PackageState, name: InternedId, want_params: u8, out: *MacroResolution) usize {
-    var count: usize = 0;
-    for (ps.lookupTop(name)) |entry| {
-        const def = ps.getDef(entry.def.idx) orelse continue;
-        if (def.kind != .macro_) continue;
-        if (def.macro_params != want_params) continue;
-        count += 1;
-        out.* = .{ .found = .{ .def = entry.def, .package = entry.def.pkg } };
-    }
-    return count;
-}
 
 /// 宏调用名早绑定：只消费 `FileQueryState.macro_calls`，不再自己解析。
 ///
@@ -1691,13 +1663,31 @@ fn resolveMacroCalls(r: *FileResolver) PlatformError!void {
             try r.recordOcc(res.name_range, .{ .def = def }, .call, null);
         },
         .ambiguous => try r.diagnostics.append(a, .{
+            .id = "sema_package_name_conflict",
             .file = r.file,
             .range = res.name_range,
             .severity = .err,
             .source = .name_res,
             .message = "宏调用存在多个同名候选",
         }),
+        .expect_attributed => try r.diagnostics.append(a, .{
+            .id = "macro_expect_attributed_macro",
+            .file = r.file,
+            .range = res.name_range,
+            .severity = .err,
+            .source = .name_res,
+            .message = "属性宏调用需要带属性参数的宏定义",
+        }),
+        .expect_plain => try r.diagnostics.append(a, .{
+            .id = "macro_expect_plain_macro",
+            .file = r.file,
+            .range = res.name_range,
+            .severity = .err,
+            .source = .name_res,
+            .message = "普通宏调用需要不带属性参数的宏定义",
+        }),
         .not_found => try r.diagnostics.append(a, .{
+            .id = "sema_undeclared_identifier",
             .file = r.file,
             .range = res.name_range,
             .severity = .err,
@@ -2224,6 +2214,7 @@ test "跨包宏调用解析到宏定义" {
                     try std.testing.expectEqual(SymbolKind.macro_, entry.kind);
                 },
                 .ambiguous => return error.UnexpectedAmbiguous,
+                .expect_attributed, .expect_plain => return error.UnexpectedArityMismatch,
                 .not_found => return error.UnexpectedNotFound,
             }
         }

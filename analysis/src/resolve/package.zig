@@ -19,6 +19,11 @@ const builtin_ann = @import("../builtin/Annotations.zig");
 const subtype_mod = @import("../typeck/subtype.zig");
 const builtin_type_mod = @import("../typeck/builtin_type.zig");
 const literal_mod = @import("../typeck/literal.zig");
+const nominal_attrs_mod = @import("../nominal/Attributes.zig");
+const nominal_model_mod = @import("../nominal/Model.zig");
+const nominal_override_mod = @import("../nominal/Override.zig");
+const nominal_completeness_mod = @import("../nominal/Completeness.zig");
+const nominal_generic_mod = @import("../nominal/Generic.zig");
 
 const AnnotationMeta = pkg_state_mod.AnnotationMeta;
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
@@ -324,6 +329,7 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
         var pre_it = db.source.iterator();
         while (pre_it.next()) |entry| {
             if (db.source.expansionOrigin(entry.id) != null) continue;
+            if (db.isPreloadViewFile(entry.id)) continue;
             const f_pkg = try db.packageOfFile(entry.id);
             if (f_pkg != pkg) continue;
             const fstate = db.file_states.get(entry.id) orelse return error.InvalidFileId;
@@ -334,6 +340,7 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
     var pkg_files: std.ArrayListUnmanaged(common.FileId) = .empty;
     var it = db.source.iterator();
     while (it.next()) |entry| {
+        if (db.isPreloadViewFile(entry.id)) continue;
         const f_pkg = try db.packageOfFile(entry.id);
         if (f_pkg == pkg) {
             try pkg_files.append(a, entry.id);
@@ -847,6 +854,12 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
     // 5. 校验本包名义类型的继承合法性与循环继承
     try validateNominalInheritance(db, a, state, &diags);
 
+    // 5a. eager 构建包内名义成员模型并执行覆写、实现完整性与泛型约束检查
+    try nominal_model_mod.buildPackageModels(db, state, &diags);
+    try nominal_override_mod.checkPackageOverrides(db, state, &diags);
+    try nominal_completeness_mod.checkPackageCompleteness(db, state, &diags);
+    try nominal_generic_mod.checkPackageGenerics(db, state, &diags);
+
     // 5b. 校验 `@C` 结构体、`@Annotation` 类、`@C` 函数与 `@Intrinsic` 声明的编译标记约束
     try validateCStructDeclarations(db, a, state, &diags);
     try validateCFuncDeclarations(db, a, state, &diags);
@@ -892,6 +905,7 @@ pub fn collectPackageMacroNames(
     var it = db.source.iterator();
     while (it.next()) |entry| {
         if (db.source.expansionOrigin(entry.id) != null) continue;
+        if (db.isPreloadViewFile(entry.id)) continue;
         if ((try db.packageOfFile(entry.id)) != pkg) continue;
         const lowered = try db.lower(entry.id);
         for (lowered.hir_file.items) |*item| {
@@ -930,12 +944,39 @@ fn checkPackageMacros(
                 const name = macroDeclName(item) orelse continue;
                 if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a }, item)) continue;
                 try diags.append(a, .{
+                    .id = "sema_macro_outside_macro_pkg",
                     .file = fid,
                     .range = name.range,
                     .severity = .err,
                     .source = .name_res,
                     .message = "宏声明必须定义在宏包中",
                 });
+            }
+        } else {
+            // 宏包内不允许声明非宏的 public 顶层符号。
+            for (lowered.hir_file.items) |*item| {
+                if (item.* == .macro_ or item.* == .macro_expand) continue;
+                if (!try when_mod.isItemActive(.{ .db = db, .file = fid, .arena = a }, item)) continue;
+                const mods: []const common.Modifier = switch (item.*) {
+                    .func => |f| f.modifiers,
+                    .class => |c| c.modifiers,
+                    .struct_ => |s| s.modifiers,
+                    .enum_ => |e| e.modifiers,
+                    .interface => |i| i.modifiers,
+                    .type_alias => |t| t.modifiers,
+                    .binding => |b| b.modifiers,
+                    else => &.{},
+                };
+                if (std.mem.indexOfScalar(common.Modifier, mods, .public) != null) {
+                    try diags.append(a, .{
+                        .id = "sema_macro_public_decl_in_macro_pkg",
+                        .file = fid,
+                        .range = item.range(),
+                        .severity = .err,
+                        .source = .name_res,
+                        .message = "宏包中不允许声明非宏的 public 顶层符号",
+                    });
+                }
             }
         }
 
@@ -1124,9 +1165,11 @@ fn registerTopItem(
             const name_id = try db.strings.intern(c.name.text);
             const tps = try internNames(db, a, c.type_params);
             const doc = try extractDocAtRange(db, st, c.range);
-            var flags = DefFlags.fromModifiers(c.modifiers, true, false);
+            const mods = try a.dupe(common.Modifier, c.modifiers);
+            var flags = (pkg_state_mod.ModifierSet{ .written = mods }).flags(true, false);
             const annotation = try annotationMetaFromAnnotations(db, a, c.annotations);
             flags.is_c = annotation.is_c;
+            const is_std_core = db.types.known.std_core_pkg != null and state.pkg_id == db.types.known.std_core_pkg.?;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .class_,
@@ -1137,6 +1180,8 @@ fn registerTopItem(
                 .effective_vis = vis,
                 .doc = doc,
                 .flags = flags,
+                .modifiers = .{ .written = mods },
+                .nominal = nominal_attrs_mod.derive(.class_, flags, nominal_attrs_mod.detectBuiltinPolicy(c.name.text, is_std_core)),
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
                 .annotation = annotation.meta,
@@ -1150,7 +1195,8 @@ fn registerTopItem(
             const name_id = try db.strings.intern(s.name.text);
             const tps = try internNames(db, a, s.type_params);
             const doc = try extractDocAtRange(db, st, s.range);
-            var flags = DefFlags.fromModifiers(s.modifiers, true, false);
+            const mods = try a.dupe(common.Modifier, s.modifiers);
+            var flags = (pkg_state_mod.ModifierSet{ .written = mods }).flags(true, false);
             const annotation = try annotationMetaFromAnnotations(db, a, s.annotations);
             flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
@@ -1163,6 +1209,8 @@ fn registerTopItem(
                 .effective_vis = vis,
                 .doc = doc,
                 .flags = flags,
+                .modifiers = .{ .written = mods },
+                .nominal = nominal_attrs_mod.derive(.struct_, flags, .none),
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
                 .annotation = annotation.meta,
@@ -1176,9 +1224,11 @@ fn registerTopItem(
             const name_id = try db.strings.intern(i.name.text);
             const tps = try internNames(db, a, i.type_params);
             const doc = try extractDocAtRange(db, st, i.range);
-            var flags = DefFlags.fromModifiers(i.modifiers, true, false);
+            const mods = try a.dupe(common.Modifier, i.modifiers);
+            var flags = (pkg_state_mod.ModifierSet{ .written = mods }).flags(true, false);
             const annotation = try annotationMetaFromAnnotations(db, a, i.annotations);
             flags.is_c = annotation.is_c;
+            const is_std_core = db.types.known.std_core_pkg != null and state.pkg_id == db.types.known.std_core_pkg.?;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .interface_,
@@ -1189,6 +1239,8 @@ fn registerTopItem(
                 .effective_vis = vis,
                 .doc = doc,
                 .flags = flags,
+                .modifiers = .{ .written = mods },
+                .nominal = nominal_attrs_mod.derive(.interface_, flags, nominal_attrs_mod.detectBuiltinPolicy(i.name.text, is_std_core)),
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
                 .annotation = annotation.meta,
@@ -1202,7 +1254,8 @@ fn registerTopItem(
             const name_id = try db.strings.intern(e.name.text);
             const tps = try internNames(db, a, e.type_params);
             const doc = try extractDocAtRange(db, st, e.range);
-            var flags = DefFlags.fromModifiers(e.modifiers, true, false);
+            const mods = try a.dupe(common.Modifier, e.modifiers);
+            var flags = (pkg_state_mod.ModifierSet{ .written = mods }).flags(true, false);
             const annotation = try annotationMetaFromAnnotations(db, a, e.annotations);
             flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
@@ -1215,6 +1268,8 @@ fn registerTopItem(
                 .effective_vis = vis,
                 .doc = doc,
                 .flags = flags,
+                .modifiers = .{ .written = mods },
+                .nominal = nominal_attrs_mod.derive(.enum_, flags, .none),
                 .type_param_names = tps,
                 .is_header_decl = is_header_file,
                 .annotation = annotation.meta,
@@ -2282,6 +2337,13 @@ fn validateNominalInheritance(
         else
             common.TextRange.zero;
 
+        try nominal_attrs_mod.checkNominalSelfRules(a, diags, fid, decl_range, &entry);
+        for (entry.members) |m_def| {
+            const m_entry = state.getDef(m_def.idx) orelse continue;
+            const m_range = if (m_entry.origin) |mo| nominal_model_mod.memberOriginRange(lowered, mo) else decl_range;
+            try nominal_attrs_mod.checkMemberVisibility(a, diags, fid, m_range, entry.kind, m_entry);
+        }
+
         var class_super_count: usize = 0;
         for (nh.supertypes) |st_ty| {
             if (st_ty == TypeInterner.err_ty) continue;
@@ -2311,26 +2373,10 @@ fn validateNominalInheritance(
                             });
                         }
                         const is_object = db.types.known.object_class != null and DefId.eql(super_entry.id, db.types.known.object_class.?);
-                        if (!is_object) {
-                            if (!super_entry.flags.is_open and !super_entry.flags.is_abstract) {
-                                try diags.append(a, .{
-                                    .file = fid,
-                                    .range = decl_range,
-                                    .severity = .err,
-                                    .source = .typeck,
-                                    .message = "不能继承未声明 open 或 abstract 的类",
-                                });
-                            } else if (super_entry.flags.is_sealed and super_entry.id.pkg != state.pkg_id) {
-                                try diags.append(a, .{
-                                    .file = fid,
-                                    .range = decl_range,
-                                    .severity = .err,
-                                    .source = .typeck,
-                                    .message = "不能在包外继承 sealed 类",
-                                });
-                            }
-                        }
-                    } else if (super_entry.kind != .interface_) {
+                        try nominal_attrs_mod.checkSuperEdge(a, diags, fid, decl_range, state.pkg_id, &entry, super_entry, is_object);
+                    } else if (super_entry.kind == .interface_) {
+                        try nominal_attrs_mod.checkSuperEdge(a, diags, fid, decl_range, state.pkg_id, &entry, super_entry, false);
+                    } else {
                         try diags.append(a, .{
                             .file = fid,
                             .range = decl_range,
@@ -2341,7 +2387,9 @@ fn validateNominalInheritance(
                     }
                 },
                 .struct_, .enum_, .interface_ => {
-                    if (super_entry.kind != .interface_) {
+                    if (super_entry.kind == .interface_) {
+                        try nominal_attrs_mod.checkSuperEdge(a, diags, fid, decl_range, state.pkg_id, &entry, super_entry, false);
+                    } else {
                         try diags.append(a, .{
                             .file = fid,
                             .range = decl_range,
@@ -2543,7 +2591,7 @@ fn validateAnnotationClassDeclarations(
         var has_const_init = false;
         for (entry.members) |member| {
             const member_entry = state.getDef(member.idx) orelse continue;
-            if (member_entry.kind == .constructor and member_entry.flags.is_const) {
+            if ((member_entry.kind == .constructor or member_entry.kind == .primary_ctor) and member_entry.flags.is_const) {
                 has_const_init = true;
                 break;
             }

@@ -1503,10 +1503,11 @@ test "struct 成员的 protected 修饰符与 set(_) 形参完整解析" {
     try std.testing.expectEqual(@as(usize, 1), setter.countKind(.block));
     try std.testing.expect(setter.hasKind(.throw_expr));
 
-    // 接口成员仍不允许 protected
+    // 接口成员的 `protected` 修饰符由解析器保留为常规声明节点，语义合法性由 `declCheck` 判定
     var iface = try parseAndVerify(gpa, "interface I {\n    protected func f(): Unit\n}\n");
     defer iface.deinit(gpa);
-    try std.testing.expect(iface.errors.items.len >= 1);
+    try std.testing.expectEqual(@as(usize, 0), iface.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 1), iface.root.countKind(.func_decl));
 }
 
 test "类型系统、嵌套可空、嵌套泛型与 VArray 消歧" {
@@ -2111,13 +2112,13 @@ test "声明消歧：上下文关键字主构造器、const 消歧、块内上�
         ;
         var r = try parseAndVerify(gpa, misplaced);
         defer r.deinit(gpa);
-        try std.testing.expectEqual(@as(usize, 9), r.errors.items.len);
+        try std.testing.expectEqual(@as(usize, 7), r.errors.items.len);
         var position_errors: usize = 0;
         for (r.errors.items) |e| {
             if (e.code == ParseErrorCode.invalid_declaration_position) position_errors += 1;
         }
-        try std.testing.expectEqual(@as(usize, 5), position_errors);
-        try std.testing.expectEqual(@as(usize, 5), r.root.countKind(.error_node));
+        try std.testing.expectEqual(@as(usize, 3), position_errors);
+        try std.testing.expectEqual(@as(usize, 3), r.root.countKind(.error_node));
         try std.testing.expect(r.root.hasKind(.foreign_decl));
         try std.testing.expect(r.root.hasKind(.class_decl));
         try std.testing.expect(r.root.hasKind(.match_expr));
@@ -3012,11 +3013,11 @@ test "非法位置的声明包裹在 error_node 内且内部节点正常解析" 
     var res = try parseAndVerify(gpa, src);
     defer res.deinit(gpa);
 
-    try std.testing.expectEqual(@as(usize, 13), res.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 10), res.errors.items.len);
     for (res.errors.items) |e| {
         try std.testing.expectEqual(ParseErrorCode.invalid_declaration_position, e.code);
     }
-    try std.testing.expectEqual(@as(usize, 13), res.root.countKind(.error_node));
+    try std.testing.expectEqual(@as(usize, 10), res.root.countKind(.error_node));
 
     // 第一个非法位置是声明项之后的 `import c.d`，错误节点内层仍是正常的 `import_spec`
     const first_error = res.root.findFirst(.error_node).?;

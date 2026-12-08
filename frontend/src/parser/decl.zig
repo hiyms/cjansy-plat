@@ -958,83 +958,6 @@ fn declAllowedInScope(kind: SyntaxKind, scope: DeclScope) bool {
     };
 }
 
-/// 只读判定修饰符在声明类别与作用域下是否可用；修饰符组合规则由语义阶段检查。
-fn modifierAllowedInDecl(kind: SyntaxKind, scope: DeclScope, tag: TokenTag) bool {
-    // `common`、`specific` 与 `late` 属于上下文关键字，兼容性交由语义阶段判定。
-    if (tag == .identifier or tag == .kw_common or tag == .kw_specific) return true;
-    // 片段解析不限定修饰符，交由语义阶段判定。
-    if (scope == .unknown) return true;
-    // 接口成员不允许 protected、internal 与 private；public 只产生告警
-    if ((kind == .func_decl or kind == .prop_decl) and scope == .interface_body) {
-        switch (tag) {
-            .kw_protected, .kw_internal, .kw_private => return false,
-            else => {},
-        }
-    }
-    // 扩展成员不能是 open，也不能 override/redef 原成员
-    if ((kind == .func_decl or kind == .prop_decl) and scope == .extend_body) {
-        switch (tag) {
-            .kw_open, .kw_override, .kw_redef => return false,
-            else => {},
-        }
-    }
-    // foreign 块内的函数不能使用其它函数修饰符
-    if (kind == .func_decl and scope == .foreign_block) return false;
-    const is_access = switch (tag) {
-        .kw_public, .kw_private, .kw_protected, .kw_internal => true,
-        else => false,
-    };
-    if (is_access) {
-        return switch (kind) {
-            .extend_decl, .foreign_decl, .main_decl, .finalizer_decl, .import_spec, .package_header => false,
-            .macro_decl => tag == .kw_public,
-            else => true,
-        };
-    }
-    return switch (kind) {
-        .class_decl => switch (tag) {
-            .kw_abstract, .kw_open, .kw_sealed => true,
-            else => false,
-        },
-        .interface_decl => switch (tag) {
-            .kw_open, .kw_sealed => true,
-            else => false,
-        },
-        .func_decl => switch (tag) {
-            .kw_static, .kw_open, .kw_override, .kw_redef, .kw_mut, .kw_unsafe, .kw_operator, .kw_const => true,
-            else => false,
-        },
-        .var_decl => tag == .kw_static,
-        .prop_decl => switch (tag) {
-            .kw_static, .kw_open, .kw_override, .kw_redef, .kw_mut => true,
-            else => false,
-        },
-        .init_decl => tag == .kw_static or tag == .kw_const,
-        .primary_ctor_decl => tag == .kw_const,
-        else => false,
-    };
-}
-
-/// 只读判定变量修饰符在给定作用域是否可用。
-fn varModifierAllowed(tag: TokenTag, scope: DeclScope) bool {
-    return switch (scope) {
-        .top_level => switch (tag) {
-            .kw_public, .kw_private, .kw_protected, .kw_internal => true,
-            else => false,
-        },
-        .class_body => switch (tag) {
-            .kw_public, .kw_private, .kw_protected, .kw_internal, .kw_static => true,
-            else => false,
-        },
-        .struct_body => switch (tag) {
-            .kw_public, .kw_private, .kw_protected, .kw_internal, .kw_static => true,
-            else => false,
-        },
-        .foreign_block, .interface_body, .enum_body, .extend_body, .local_block => false,
-        .unknown => true,
-    };
-}
-
 /// 只读判定声明起始处的修饰符对指定声明类别是否可用。
 ///
 /// `const` 在函数、`init` 与主构造器上属于修饰符，即使它后面还隔着其它修饰符
@@ -1043,19 +966,6 @@ fn isModifierForKind(p: *const Parser, idx: usize, kind: SyntaxKind) bool {
     if (p.tokens[idx].tag == .kw_const and
         (kind == .func_decl or kind == .init_decl or kind == .primary_ctor_decl)) return true;
     return isModifierTokenAt(p, idx);
-}
-
-/// 只读扫描声明起始处的修饰符序列，判定它们是否与声明类别和作用域相容。
-fn leadingModifiersAllowed(p: *const Parser, scope: DeclScope, kind: SyntaxKind) bool {
-    var idx = skipLeadingBuiltinAnnotationsIndex(p, p.sig_idx);
-    var has_modifier = false;
-    while (idx < p.tokens.len and isModifierForKind(p, idx, kind)) : (idx = p.nextSignificantIndex(idx + 1, true)) {
-        has_modifier = true;
-        if (!modifierAllowedInDecl(kind, scope, p.tokens[idx].tag)) return false;
-        if (kind == .var_decl and !varModifierAllowed(p.tokens[idx].tag, scope)) return false;
-    }
-    if (has_modifier and scope == .local_block and (kind == .func_decl or kind == .var_decl)) return false;
-    return true;
 }
 
 /// 返回解析声明体时使用的作用域：局部函数与局部变量带修饰符时按成员位置解析，以保留完整节点。
@@ -1097,21 +1007,20 @@ fn parseDeclNode(p: *Parser, scope: DeclScope, kind: SyntaxKind) std.mem.Allocat
 
 /// 根据已前瞻确定的声明类型 `kind` 解析单条声明。
 ///
-/// 声明类别不允许出现在当前作用域，或修饰符与声明类别不相容时，先记录
-/// `invalid_declaration_position`，再把正常解析得到的声明节点包在 `error_node` 内，
-/// 以便分析阶段既能报告出错的声明，也能限定错误范围。
+/// 声明类别不允许出现在当前作用域时，先记录 `invalid_declaration_position`，
+/// 再把正常解析得到的声明节点包在 `error_node` 内；修饰符组合与上下文合法性交由 `analysis` 的 `declCheck` 判定。
 pub fn parseDeclWithKind(p: *Parser, scope: DeclScope, kind: SyntaxKind) std.mem.Allocator.Error!void {
     if (!try p.enterDepth()) return;
     defer p.leaveDepth();
 
-    if (!declAllowedInScope(kind, scope) or !leadingModifiersAllowed(p, scope, kind)) {
+    if (!declAllowedInScope(kind, scope)) {
         try p.emitError(.invalid_declaration_position);
         try p.startNode(.error_node);
         try parseDeclNode(p, declParseScope(scope, kind), kind);
         try p.finishNode();
         return;
     }
-    try parseDeclNode(p, scope, kind);
+    try parseDeclNode(p, declParseScope(scope, kind), kind);
 }
 
 /// 根据作用域解析单条声明（或声明位置宏调用）。

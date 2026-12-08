@@ -202,6 +202,10 @@ pub fn ensureExpansions(db: *Database, file: common.FileId) PlatformError!void {
     const src = db.source.get(file) orelse return error.InvalidFileId;
     const src_version = src.version;
     if (fs.expanded_version) |version| if (version == src_version) return;
+    if (db.config.compile_macro) {
+        fs.expanded_version = src_version;
+        return;
+    }
 
     const lowered = try db.lower(file);
     const item_count = lowered.hir_file.items.len;
@@ -437,6 +441,8 @@ fn resolveMacroCallsForExpansion(
             } else switch (resolver.resolve(call.call)) {
                 .found => |found| res.result = .{ .found = found.def },
                 .ambiguous => res.result = .ambiguous,
+                .expect_attributed => res.result = .expect_attributed,
+                .expect_plain => res.result = .expect_plain,
                 .not_found => res.result = .not_found,
             }
             try out.append(tmp, res);

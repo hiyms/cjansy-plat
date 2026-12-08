@@ -67,6 +67,18 @@ pub const LocalSymbol = struct {
     callable_sig_idx: ?u32 = null,
     /// 是否属于形参、条件模式或资源声明引入（用于检测紧跟语句块内同级重定义）。
     is_block_head_binding: bool = false,
+    /// 声明所在的调用帧序号（用于跨帧闭包捕获判定）。
+    frame_index: u32 = 0,
+    /// 所属可调用体的包级 `DefId`（若声明于包级方法/构造器/函数内）。
+    callable_def: ?DefId = null,
+};
+
+/// 词法解析阶段记录的调用帧元信息（供闭包捕获与嵌套上下文查询）。
+pub const FrameInfo = struct {
+    kind: u8 = 0,
+    def: ?DefId = null,
+    parent: ?u32 = null,
+    enclosing_member: ?u32 = null,
 };
 
 /// 当前文件版本中包级声明的易漂移源码位置信息（分配于 `FileQueryState.sema_arena`，随单文件编辑自动刷新）。
@@ -161,6 +173,8 @@ pub const FileResolveData = struct {
     scope_local_indices: []const u32 = &.{},
     /// 本文件全部局部 `func` 的头部签名列表（含泛型形参、`where` 约束、命名与默认参数及显式返回类型）。
     local_callables: []const CallableHeaderSig = &.{},
+    /// 本文件词法解析记录的调用帧表（按帧序号索引）。
+    frames: []const FrameInfo = &.{},
     /// 本文件内各包级 `DefId` 在当前文件版本中的精确 `HirKey` 与源码区间映射。
     def_source_infos: std.AutoHashMapUnmanaged(DefId, DefSourceInfo) = .empty,
 

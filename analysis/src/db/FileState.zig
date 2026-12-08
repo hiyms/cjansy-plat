@@ -11,6 +11,7 @@ const ids = @import("../ids.zig");
 const scope_mod = @import("../resolve/scope.zig");
 const checker_mod = @import("../typeck/checker.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
+const preload_format = @import("../preload/Format.zig");
 
 const PackageId = ids.PackageId;
 const FileResolveData = scope_mod.FileResolveData;
@@ -22,6 +23,7 @@ const ExpansionRecord = expansion_mod.ExpansionRecord;
 pub const PlatformError =
     common.source.Error ||
     frontend.lexer.Lexer.Error ||
+    preload_format.Format.Error ||
     error{
         InvalidPackageId,
         InvalidDefId,
@@ -49,8 +51,12 @@ pub const MacroCallResolution = struct {
     result: union(enum) {
         /// 解析到唯一的宏定义。
         found: ids.DefId,
-        /// 同名候选多于一。
+        /// 恰好两个同形参个数的同名候选（二义）。
         ambiguous,
+        /// 仅存在单个同名候选，但调用无属性而定义需要属性参数（2 形参）。
+        expect_attributed,
+        /// 仅存在单个同名候选，但调用带属性而定义只接受普通输入（1 形参）。
+        expect_plain,
         /// 没有候选。
         not_found,
         /// 宏定义与宏调用位于同一包（编译器不允许，`src/Macro/MacroExpansion.cpp:37-52`）。
@@ -472,6 +478,9 @@ fn hashItemHeader(h: *DualHasher, item: *const common.HirItem) void {
             hashParams(h, f.params);
             h.tag(@intFromBool(f.is_variadic));
             h.tag(@intFromBool(f.body != null));
+            if (hasConstModifier(f.modifiers)) {
+                if (f.body) |body| hashBlockStructure(h, body);
+            }
             if (f.ret_type) |rt| {
                 h.tag(1);
                 hashHirType(h, rt);
@@ -583,6 +592,9 @@ fn hashItemHeader(h: *DualHasher, item: *const common.HirItem) void {
                 h.tag(0);
             }
             h.tag(@intFromBool(b.init != null));
+            if (b.kind == .const_ or hasConstModifier(b.modifiers)) {
+                if (b.init) |ie| hashExprStructure(h, ie);
+            }
         },
         .foreign => |fg| {
             hashModifiers(h, fg.modifiers);
@@ -613,6 +625,111 @@ fn hashItemHeader(h: *DualHasher, item: *const common.HirItem) void {
                 h.tag(0);
             }
         },
+    }
+}
+
+/// 判定修饰符切片中是否包含 `const`。
+fn hasConstModifier(mods: []const common.Modifier) bool {
+    for (mods) |m| if (m == .const_) return true;
+    return false;
+}
+
+/// 哈希 `const` 函数体的 HIR 语句块结构，使常量函数体改动触发包级缓存失效。
+fn hashBlockStructure(h: *DualHasher, blk: *const common.BlockExpr) void {
+    h.tag(0xB1);
+    h.int(@intCast(blk.stmts.len));
+    for (blk.stmts) |*stmt| {
+        h.tag(@backingInt(std.meta.activeTag(stmt.*)));
+        switch (stmt.*) {
+            .binding => |b| {
+                h.tag(@backingInt(b.kind));
+                hashPatternHead(h, b.pattern);
+                if (b.init) |ie| hashExprStructure(h, ie);
+            },
+            .expr => |es| hashExprStructure(h, es.value),
+            .item => |*it| hashItemHeader(h, it),
+        }
+    }
+    if (blk.tail) |tail| {
+        h.tag(1);
+        hashExprStructure(h, tail);
+    } else {
+        h.tag(0);
+    }
+}
+
+/// 哈希 `const` 初始化器与 `const` 函数体中的 HIR 表达式结构。
+fn hashExprStructure(h: *DualHasher, expr: *const common.HirExpr) void {
+    h.tag(@backingInt(std.meta.activeTag(expr.*)));
+    switch (expr.*) {
+        .int_lit => |il| {
+            h.str(il.text);
+            h.tag(if (il.suffix) |s| @backingInt(s) + 1 else 0);
+        },
+        .float_lit => |fl| {
+            h.str(fl.text);
+            h.tag(if (fl.suffix) |s| @backingInt(s) + 1 else 0);
+        },
+        .bool_lit => |bl| h.tag(@intFromBool(bl.value)),
+        .rune_lit => |rl| h.int(rl.value),
+        .string_lit => |sl| h.str(sl.text),
+        .path => |p| {
+            h.int(@intCast(p.segments.len));
+            for (p.segments) |seg| h.name(seg.name);
+        },
+        .unary => |u| {
+            h.tag(@backingInt(u.op));
+            hashExprStructure(h, u.operand);
+        },
+        .binary => |b| {
+            h.tag(@backingInt(b.op));
+            hashExprStructure(h, b.lhs);
+            hashExprStructure(h, b.rhs);
+        },
+        .type_conv => |tc| {
+            hashHirType(h, tc.ty);
+            hashExprStructure(h, tc.value);
+        },
+        .call => |c| {
+            hashExprStructure(h, c.callee);
+            h.int(@intCast(c.args.len));
+            for (c.args) |arg| {
+                if (arg.name) |n| h.name(n);
+                hashExprStructure(h, arg.value);
+            }
+        },
+        .field => |f| {
+            hashExprStructure(h, f.base);
+            h.name(f.name);
+        },
+        .index => |idx| {
+            hashExprStructure(h, idx.base);
+            h.int(@intCast(idx.indices.len));
+            for (idx.indices) |*i| hashExprStructure(h, i);
+        },
+        .tuple_lit => |tl| {
+            h.int(@intCast(tl.elements.len));
+            for (tl.elements) |*el| hashExprStructure(h, el);
+        },
+        .array_lit => |al| {
+            h.int(@intCast(al.elements.len));
+            for (al.elements) |el| hashExprStructure(h, el.value);
+        },
+        .if_expr => |ie| {
+            hashExprStructure(h, ie.condition);
+            hashBlockStructure(h, ie.then_branch);
+            if (ie.else_branch) |eb| hashExprStructure(h, eb);
+        },
+        .block => |*blk| hashBlockStructure(h, blk),
+        .return_expr => |ret| {
+            if (ret.value) |rv| hashExprStructure(h, rv);
+        },
+        .range_expr => |re| {
+            if (re.start) |s| hashExprStructure(h, s);
+            if (re.end) |e| hashExprStructure(h, e);
+            if (re.step) |st| hashExprStructure(h, st);
+        },
+        else => {},
     }
 }
 
@@ -736,24 +853,26 @@ pub const FileQueryState = struct {
     last_decl_fp: ?FileDeclFingerprint = null,
 
     /// 承载 `SyntaxTree`、`LoweredFile`、`GreenToHirMap` 与词法/语法/`lower` 阶段诊断。
-    ast_hir_arena: common.ChunkArena,
+    ast_hir_arena: std.heap.ArenaAllocator,
     /// 承载 `FileResolveData` 与本文件各顶层声明项的 `ItemTypeckData`。
-    sema_arena: common.ChunkArena,
+    sema_arena: std.heap.ArenaAllocator,
     /// 承载对外只读视图层生成的格式化签名与展示切片。
-    view_arena: common.ChunkArena,
+    view_arena: std.heap.ArenaAllocator,
     /// 承载展开期产物：`ExpansionRecord`、产物文本副本、替换表与展开诊断。
     ///
     /// 只在文件内容变更、文件移除与 `gcTypes` 时重置；包重建不重跑宏展开。
-    expansion_arena: common.ChunkArena,
+    expansion_arena: std.heap.ArenaAllocator,
     /// 承载 `Queries.allDiagnostics` 返回值里的诊断文本（`message` 与 `related[].message` 的深拷贝）。
     ///
     /// 每次进入 `allDiagnostics` 时整体重置，因此上一次返回值里的文本到那时失效；
     /// 展开与语义层的内存池重置不影响它。
-    diag_arena: common.ChunkArena,
+    diag_arena: std.heap.ArenaAllocator,
 
     syntax_tree: ?common.SyntaxTree = null,
     parse_diagnostics: []const common.Diagnostic = &.{},
     lowered: ?frontend.LoweredFile = null,
+    /// `declCheck` 阶段产出的声明级诊断；分配于 `ast_hir_arena`，随文件版本失效。
+    decl_diagnostics: ?[]const common.Diagnostic = null,
     green_to_hir: common.GreenToHirMap = .empty,
     /// `parse` 阶段保留的词法单元序列，供宏输入与属性提取使用；分配于 `ast_hir_arena`。
     tokens: []const common.Token = &.{},
@@ -808,6 +927,7 @@ pub const FileQueryState = struct {
         self.syntax_tree = null;
         self.parse_diagnostics = &.{};
         self.lowered = null;
+        self.decl_diagnostics = null;
         self.green_to_hir = .empty;
         self.tokens = &.{};
         self.expanded_version = null;

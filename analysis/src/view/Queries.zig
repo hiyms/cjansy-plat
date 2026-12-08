@@ -7,6 +7,7 @@
 const std = @import("std");
 const common = @import("common");
 const ids = @import("../ids.zig");
+const diag_specs = @import("../diag/Specs.zig");
 const file_state_mod = @import("../db/FileState.zig");
 const db_mod = @import("../db/Database.zig");
 const scope_mod = @import("../resolve/scope.zig");
@@ -54,6 +55,7 @@ pub const CompletionCandidate = struct {
 pub fn symbolAt(db: *Database, file: common.FileId, offset: u32) PlatformError!?SymbolView {
     // 合成源是展开产物，对外不提供符号定位；调用点处的符号由调用点文件回答。
     if (db.source.expansionOrigin(file) != null) return null;
+    if (db.isPreloadViewFile(file)) return null;
 
     const lowered = try db.lower(file);
     const rd = try db.resolve(file);
@@ -113,6 +115,7 @@ pub fn references(
             var it = db.source.iterator();
             while (it.next()) |entry| {
                 const fid = entry.id;
+                if (db.isPreloadViewFile(fid)) continue;
                 const match = switch (domain) {
                     .file_only => |f| common.FileId.eql(fid, f),
                     .def_body => |d| blk: {
@@ -184,6 +187,7 @@ pub fn completionsAt(
     file: common.FileId,
     offset: u32,
 ) PlatformError![]CompletionCandidate {
+    if (db.isPreloadViewFile(file)) return try alloc.alloc(CompletionCandidate, 0);
     const content = try db.fileContent(file);
     const safe_off = @min(offset, @as(u32, @intCast(content.len)));
 
@@ -455,6 +459,7 @@ pub fn allDiagnostics(
     alloc: std.mem.Allocator,
     file: common.FileId,
 ) PlatformError![]common.Diagnostic {
+    if (db.isPreloadViewFile(file)) return try alloc.alloc(common.Diagnostic, 0);
     const fs = db.file_states.get(file) orelse return error.InvalidFileId;
     // 进入查询即重置诊断文本池：上一次返回的诊断文本到这里全部失效。
     _ = fs.diag_arena.reset(.retain_capacity);
@@ -471,56 +476,120 @@ pub fn allDiagnostics(
     const rd = try db.resolve(file);
     const ps = try db.packageState(rd.pkg_id);
 
-    var out: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
-    errdefer out.deinit(alloc);
+    const DedupEntry = struct {
+        diag: common.Diagnostic,
+        origin_id: u64,
+    };
+    var entries: std.ArrayListUnmanaged(DedupEntry) = .empty;
+    defer entries.deinit(db.gpa);
 
-    try appendClonedDiagnostics(&out, alloc, diag_alloc, fs.parse_diagnostics);
-    try appendClonedDiagnostics(&out, alloc, diag_alloc, lowered.diagnostics);
+    try appendClonedEntries(&entries, db.gpa, diag_alloc, fs.parse_diagnostics, 0);
+    try appendClonedEntries(&entries, db.gpa, diag_alloc, lowered.diagnostics, 0);
     for (lowered.lowered_items) |li| {
-        try appendClonedDiagnostics(&out, alloc, diag_alloc, li.diagnostics);
+        try appendClonedEntries(&entries, db.gpa, diag_alloc, li.diagnostics, 0);
     }
+    try appendClonedEntries(&entries, db.gpa, diag_alloc, try db.declCheck(file), 0);
+    const is_first_pkg_file = ps.files.len > 0 and common.FileId.eql(ps.files[0], file);
     for (ps.diagnostics) |d| {
-        if (!common.FileId.eql(d.file, file)) continue;
-        try out.append(alloc, try cloneDiagnostic(diag_alloc, d));
+        const belongs = common.FileId.eql(d.file, file) or
+            (is_first_pkg_file and db.source.get(d.file) == null);
+        if (!belongs) continue;
+        var cloned = try cloneDiagnostic(diag_alloc, d);
+        if (is_first_pkg_file and db.source.get(d.file) == null) {
+            cloned.file = file;
+        }
+        try entries.append(db.gpa, .{ .diag = cloned, .origin_id = 0 });
     }
-    try appendClonedDiagnostics(&out, alloc, diag_alloc, rd.diagnostics);
+    try appendClonedEntries(&entries, db.gpa, diag_alloc, rd.diagnostics, 0);
 
     // 展开记录里的诊断（宏体上报、失败原因）位置已在调用点坐标系。
     for (fs.expansions) |maybe_record| {
         const record = maybe_record orelse continue;
-        try appendClonedDiagnostics(&out, alloc, diag_alloc, record.diagnostics);
+        try appendClonedEntries(&entries, db.gpa, diag_alloc, record.diagnostics, 0);
     }
 
     for (0..lowered.lowered_items.len) |i| {
         const tc = try db.typeCheckItem(.{ .file = file, .item = common.ItemId.fromIndex(@intCast(i)) });
-        try appendClonedDiagnostics(&out, alloc, diag_alloc, tc.diagnostics);
+        try appendClonedEntries(&entries, db.gpa, diag_alloc, tc.diagnostics, 0);
     }
 
     // 合成源自身的各阶段诊断映射回调用点区间；原始产物位置保留在 `related` 里。
-    try appendSyntheticDiagnostics(db, alloc, diag_alloc, &out, file);
+    try appendSyntheticEntries(db, db.gpa, diag_alloc, &entries, file);
+
+    // 去重键为 `(id, file, range, origin)`，只对 `id != null` 生效。
+    var out: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
+    errdefer out.deinit(alloc);
+    const DedupKey = struct {
+        id_ptr: usize,
+        id_len: usize,
+        file_idx: u32,
+        file_gen: u32,
+        start: u32,
+        end: u32,
+        origin: u64,
+    };
+    var seen_keys: std.AutoHashMapUnmanaged(DedupKey, void) = .empty;
+    defer seen_keys.deinit(db.gpa);
+    for (entries.items) |entry| {
+        if (entry.diag.id) |id_str| {
+            const key: DedupKey = .{
+                .id_ptr = @intFromPtr(id_str.ptr),
+                .id_len = id_str.len,
+                .file_idx = entry.diag.file.index,
+                .file_gen = entry.diag.file.generation,
+                .start = entry.diag.range.start,
+                .end = entry.diag.range.end,
+                .origin = entry.origin_id,
+            };
+            const gop = try seen_keys.getOrPut(db.gpa, key);
+            if (gop.found_existing) continue;
+        }
+        try out.append(alloc, entry.diag);
+    }
 
     std.mem.sort(common.Diagnostic, out.items, {}, diagnosticPosLessThan);
     return out.toOwnedSlice(alloc);
 }
 
-/// 把一组诊断逐条追加进 `out`，其中 `message` 与 `related[].message` 深拷贝进 `text_alloc`。
+/// 包装带来源标识的诊断条目（仅 `allDiagnostics` 去重使用）。
+const DedupDiagEntry = struct {
+    diag: common.Diagnostic,
+    origin_id: u64,
+};
+
+/// 把一组诊断逐条深拷贝并补齐 `id` 后追加进去重列表。
 ///
 /// 指针内存约定：`out` 的条目数组由 `alloc` 分配，条目内的文本由 `text_alloc` 分配，
 /// 随 `text_alloc` 所属内存池释放。
-fn appendClonedDiagnostics(
-    out: *std.ArrayListUnmanaged(common.Diagnostic),
+fn appendClonedEntries(
+    out: anytype,
     alloc: std.mem.Allocator,
     text_alloc: std.mem.Allocator,
     items: []const common.Diagnostic,
+    origin_id: u64,
 ) std.mem.Allocator.Error!void {
-    for (items) |item| try out.append(alloc, try cloneDiagnostic(text_alloc, item));
+    for (items) |item| {
+        try out.append(alloc, .{
+            .diag = try cloneDiagnostic(text_alloc, item),
+            .origin_id = origin_id,
+        });
+    }
 }
 
-/// 深拷贝一条诊断的 `message` 与 `related[].message` 到 `text_alloc`。
+/// 深拷贝一条诊断的 `message` 与 `related[].message` 到 `text_alloc`，并按 `Specs` 补齐缺失的 `id`。
 ///
 /// `related` 里的文件与位置照抄；只有文本需要深拷贝。
 fn cloneDiagnostic(text_alloc: std.mem.Allocator, item: common.Diagnostic) std.mem.Allocator.Error!common.Diagnostic {
     var cloned = item;
+    if (cloned.id == null) {
+        if (diag_specs.inferIdFromMessage(item.message)) |inferred| {
+            const spec = diag_specs.get(inferred);
+            cloned.id = spec.name;
+            if (inferred == .sema_float_literal_too_large or inferred == .sema_float_literal_too_small) {
+                cloned.severity = spec.severity;
+            }
+        }
+    }
     cloned.message = try text_alloc.dupe(u8, item.message);
     if (item.related.len == 0) return cloned;
     const related = try text_alloc.alloc(common.RelatedInfo, item.related.len);
@@ -545,11 +614,11 @@ fn mappedLocation(db: *Database, file: common.FileId, range: common.TextRange) L
 ///
 /// 指针内存约定：重映射后的文本直接写入调用方传入的 `text_alloc`（`FileQueryState.diag_arena`），
 /// 不再向合成源的 `expansion_arena` 追加，避免每次查询都让该内存池单调增长。
-fn appendSyntheticDiagnostics(
+fn appendSyntheticEntries(
     db: *Database,
     alloc: std.mem.Allocator,
     text_alloc: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(common.Diagnostic),
+    out: anytype,
     caller: common.FileId,
 ) PlatformError!void {
     var synthetic: std.ArrayListUnmanaged(common.FileId) = .empty;
@@ -570,6 +639,7 @@ fn appendSyntheticDiagnostics(
         try own.appendSlice(db.gpa, sfs.parse_diagnostics);
         try own.appendSlice(db.gpa, lowered.diagnostics);
         for (lowered.lowered_items) |li| try own.appendSlice(db.gpa, li.diagnostics);
+        try own.appendSlice(db.gpa, try db.declCheck(sid));
         try own.appendSlice(db.gpa, srd.diagnostics);
         for (0..lowered.lowered_items.len) |i| {
             const tc = try db.typeCheckItem(.{ .file = sid, .item = common.ItemId.fromIndex(@intCast(i)) });
@@ -579,6 +649,7 @@ fn appendSyntheticDiagnostics(
         const origin = db.source.expansionOrigin(sid) orelse continue;
         for (own.items) |diag| {
             const mapped = db.mapToOrigin(sid, diag.range) orelse continue;
+            const inferred_id = diag.id orelse if (diag_specs.inferIdFromMessage(diag.message)) |id| diag_specs.get(id).name else null;
             const message = try std.fmt.allocPrint(text_alloc, "{s}（宏 {s} 的产物）", .{ diag.message, origin.macro_name });
             // `origin.macro_name` 借用合成源的 `File.arena`，与返回值寿命不一致，必须深拷贝。
             const related = try text_alloc.alloc(common.RelatedInfo, 1);
@@ -588,12 +659,16 @@ fn appendSyntheticDiagnostics(
                 .message = try text_alloc.dupe(u8, origin.macro_name),
             };
             try out.append(alloc, .{
-                .file = mapped.file,
-                .range = mapped.range,
-                .severity = diag.severity,
-                .source = diag.source,
-                .message = message,
-                .related = related,
+                .diag = .{
+                    .id = inferred_id,
+                    .file = mapped.file,
+                    .range = mapped.range,
+                    .severity = diag.severity,
+                    .source = diag.source,
+                    .message = message,
+                    .related = related,
+                },
+                .origin_id = origin.expansion_id,
             });
         }
     }

@@ -13,6 +13,7 @@ const type_interner_mod = @import("../interner/TypeInterner.zig");
 const subtype_mod = @import("subtype.zig");
 const join_meet_mod = @import("join_meet.zig");
 const literal_mod = @import("literal.zig");
+const const_domain_mod = @import("ConstDomain.zig");
 
 const PlatformError = file_state_mod.PlatformError;
 const TypeId = ids.TypeId;
@@ -203,11 +204,10 @@ pub fn checkRangeExpr(
     }
 
     if (re.step) |st| {
-        _ = try checker.checkExpr(st, TypeInterner.int64_ty);
-        if (st.* == .int_lit) {
-            if (literal_mod.parseIntegerMagnitude(st.int_lit.text)) |mag| {
-                if (mag == 0) try checker.emitDiag(st.range(), .err, "区间步长不能为 0");
-            }
+        const st_ty = try checker.checkExpr(st, TypeInterner.int64_ty);
+        const st_dom = const_domain_mod.evalDomain(checker, st, st_ty);
+        if (st_dom.exactI128(db.config.target)) |sv| {
+            if (sv == 0) try checker.emitDiagWithId(.sema_step_non_zero_range, st.range(), "区间步长不能为 0");
         }
     }
 

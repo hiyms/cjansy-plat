@@ -7,6 +7,14 @@
 const std = @import("std");
 const common = @import("common");
 const ids = @import("../ids.zig");
+const nominal_attrs = @import("../nominal/Attributes.zig");
+const nominal_model = @import("../nominal/Model.zig");
+
+pub const Abstractness = nominal_attrs.Abstractness;
+pub const Inheritability = nominal_attrs.Inheritability;
+pub const BuiltinInterfacePolicy = nominal_attrs.BuiltinInterfacePolicy;
+pub const NominalAttributes = nominal_attrs.NominalAttributes;
+pub const NominalModel = nominal_model.NominalModel;
 
 const CallableRef = ids.CallableRef;
 const DefId = ids.DefId;
@@ -49,6 +57,34 @@ pub const DefOrigin = union(enum) {
     }
 };
 
+/// 声明修饰符原始书写集合（切片复制进 `PackageState.arena`，随包重建释放）。
+pub const ModifierSet = struct {
+    /// 按书写顺序保存，保留重复出现；切片分配于 `PackageState.arena`。
+    written: []const common.Modifier = &.{},
+
+    /// 从书写修饰符列表派生 `DefFlags`；`sealed` 与 `abstract` 不再写入 `is_open`，
+    /// 可继承性由 `NominalAttributes` 统一回答。
+    pub fn flags(self: ModifierSet, has_body: bool, is_variadic: bool) DefFlags {
+        var f: DefFlags = .{ .has_body = has_body, .is_variadic = is_variadic };
+        for (self.written) |m| {
+            switch (m) {
+                .static => f.is_static = true,
+                .open => f.is_open = true,
+                .sealed => f.is_sealed = true,
+                .abstract => f.is_abstract = true,
+                .override => f.is_override = true,
+                .redef => f.is_redef = true,
+                .mut => f.is_mut = true,
+                .const_ => f.is_const = true,
+                .unsafe => f.is_unsafe = true,
+                .operator => f.is_operator = true,
+                else => {},
+            }
+        }
+        return f;
+    }
+};
+
 /// 声明修饰标志位集合。
 pub const DefFlags = packed struct(u16) {
     is_static: bool = false,
@@ -67,31 +103,9 @@ pub const DefFlags = packed struct(u16) {
     has_body: bool = false,
     _pad: u2 = 0,
 
-    /// 从 HIR 修饰符切片构造标志位集合。
+    /// 从 HIR 修饰符切片构造标志位集合（委托给 `ModifierSet.flags`）。
     pub fn fromModifiers(modifiers: []const common.Modifier, has_body: bool, is_variadic: bool) DefFlags {
-        var f: DefFlags = .{ .has_body = has_body, .is_variadic = is_variadic };
-        for (modifiers) |m| {
-            switch (m) {
-                .static => f.is_static = true,
-                .open => f.is_open = true,
-                .sealed => {
-                    f.is_sealed = true;
-                    f.is_open = true;
-                },
-                .abstract => {
-                    f.is_abstract = true;
-                    f.is_open = true;
-                },
-                .override => f.is_override = true,
-                .redef => f.is_redef = true,
-                .mut => f.is_mut = true,
-                .const_ => f.is_const = true,
-                .unsafe => f.is_unsafe = true,
-                .operator => f.is_operator = true,
-                else => {},
-            }
-        }
-        return f;
+        return (ModifierSet{ .written = modifiers }).flags(has_body, is_variadic);
     }
 };
 
@@ -192,6 +206,10 @@ pub const DefEntry = struct {
     /// 前导文档注释正文（已去除注释定界符，统一覆盖源码声明与预编译标准库索引）。
     doc: ?InternedId = null,
     flags: DefFlags = .{},
+    /// 声明原始修饰符列表（切片复制进 `PackageState.arena`）。
+    modifiers: ModifierSet = .{},
+    /// 名义类型的派生属性（抽象性、可继承性与内置接口策略）；非名义类型为 `null`。
+    nominal: ?NominalAttributes = null,
     /// 类型形参名称列表（`class`/`struct`/`enum`/`interface`/`extend`/`type`/`func`）。
     type_param_names: []const InternedId = &.{},
     /// 成员列表（容器声明拥有）。
@@ -324,7 +342,7 @@ pub const PackageState = struct {
     /// 本包世代号（从 1 起递增，同步写入本包所有 `DefId.pkg_gen`）。
     generation: u32 = 1,
     /// 本包全部包级数据的内存池；包重建时整体释放。
-    arena: common.ChunkArena,
+    arena: std.heap.ArenaAllocator,
 
     files: []const common.FileId = &.{},
     /// 按源文件索引本包归属该文件的全部 `DefId`（与 `PackageState.arena` 同生命周期，供 `updateFile` 安全清理本文件推导缓存）。
@@ -333,6 +351,8 @@ pub const PackageState = struct {
     defs: []const DefEntry = &.{},
     /// 本包名义类型的继承、泛型约束与文档注释头表（键为 `DefId.idx`）。
     nominal_headers: std.AutoHashMapUnmanaged(u32, *const NominalHeader) = .empty,
+    /// 本包名义类型的成员关系与义务模型表（键为 `DefId.idx`，在 `buildPackageState` 内 eager 构建）。
+    nominal_models: std.AutoHashMapUnmanaged(u32, *const NominalModel) = .empty,
     /// 本包类型别名的头信息表（键为 `DefId.idx`，包含泛型形参、展开目标类型与前导文档注释）。
     type_alias_headers: std.AutoHashMapUnmanaged(u32, *const TypeAliasHeader) = .empty,
     /// 本包可调用声明（顶层函数、方法、构造器、枚举构造器、宏）的头部签名表（键为 `DefId.idx`）。

@@ -8,6 +8,8 @@ const std = @import("std");
 const common = @import("common");
 const frontend = @import("frontend");
 const ids = @import("../ids.zig");
+const diag_specs = @import("../diag/Specs.zig");
+const DiagId = @import("../diag/Ids.zig").Id;
 const file_state_mod = @import("../db/FileState.zig");
 const pkg_state_mod = @import("../db/PackageState.zig");
 const db_mod = @import("../db/Database.zig");
@@ -17,6 +19,14 @@ const access_mod = @import("../resolve/access.zig");
 const package_mod = @import("../resolve/package.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const when_mod = @import("../platform/When.zig");
+const context_mod = @import("Context.zig");
+const flow_mod = @import("Flow.zig");
+const capture_mod = @import("Capture.zig");
+const const_domain_mod = @import("ConstDomain.zig");
+const const_rules_mod = @import("../const/Rules.zig");
+const member_lookup = @import("MemberLookup.zig");
+const operators_mod = @import("Operators.zig");
+const type_apply_mod = @import("TypeApply.zig");
 const subtype_mod = @import("subtype.zig");
 const join_meet_mod = @import("join_meet.zig");
 const literal_mod = @import("literal.zig");
@@ -26,6 +36,7 @@ const builtin_expr_mod = @import("builtin_expr.zig");
 const builtin_type_mod = @import("builtin_type.zig");
 
 const AccessContext = ids.AccessContext;
+const CallableFrame = context_mod.CallableFrame;
 const Database = db_mod.Database;
 const DefId = ids.DefId;
 const EarlyCandidate = scope_mod.EarlyCandidate;
@@ -44,6 +55,14 @@ const SymbolRef = ids.SymbolRef;
 const TypeId = ids.TypeId;
 const TypeInterner = type_interner_mod.TypeInterner;
 const TypeListId = ids.TypeListId;
+
+/// 调用表达式的接收者分类（用于静态/实例匹配与 `mut` 接收者可变性检查）。
+const CallReceiverKind = enum(u8) {
+    none,
+    type_name,
+    instance,
+    this_or_super,
+};
 
 /// 表达式综合推导位置标记（与 `cangjie_compiler` 的 `SynPos` 一致）。
 pub const SynPos = enum(u8) {
@@ -112,14 +131,10 @@ pub const ItemChecker = struct {
     inferred_deps: std.ArrayListUnmanaged(InferredDep) = .empty,
     diagnostics: std.ArrayListUnmanaged(common.Diagnostic) = .empty,
 
-    /// 当前所处的封闭名义类型或扩展定义（用于 `this`、`super` 与可见性检查）。
-    enclosing_nominal: ?DefId = null,
-    /// 当前是否位于构造器体内部（允许对当前类型的 `let` 字段执行初始化赋值）。
-    in_ctor: bool = false,
-    /// 当前是否位于静态初始化器 `static init` 内部。
-    in_static_ctor: bool = false,
-    /// 当前是否位于 `mut` 实例方法内部（允许在 `struct` 中修改实例字段）。
-    in_mut_method: bool = false,
+    /// 当前所处的调用上下文帧（统一承载静态性、可变性、unsafe、const、构造器与封闭容器信息）。
+    frame: *const CallableFrame = &context_mod.root_frame,
+    /// 当前是否位于期望类型为 `CFunc` 的 lambda 体内，以及该 lambda 体的源码区间（用于区分自身形参与捕获外层变量）。
+    cfunc_lambda_range: ?common.TextRange = null,
     /// 当前是否处于可选链接收者中间求值过程（仅在最外层包裹唯一一层 `Option`）。
     in_optional_chain: bool = false,
     /// 当前被检查可调用体的返回类型目标（`null` 表示正在推导省略返回类型）。
@@ -145,14 +160,14 @@ pub const ItemChecker = struct {
     pipeline_lhs_ty: ?TypeId = null,
     /// 当前是否在循环体内（检查 `break`/`continue`）。
     loop_depth: u32 = 0,
-    /// 当前所处的不安全上下文深度：`unsafe { ... }` 块与 `unsafe func` 体递增。
-    unsafe_depth: u32 = 0,
     /// 是否处于重载候选试探阶段（按形参类型重检实参时抑制试探产生的重复诊断）。
     suppressing_diags: bool = false,
     /// 当前控制流路径上已确定初始化的未初始化 `let` 局部符号下标（升序唯一）。
     initialized_lets: std.ArrayListUnmanaged(u32) = .empty,
     /// 当前项内未初始化 `let` 局部符号的声明节点到 `resolve_data.locals` 下标的映射。
     uninit_let_locals: std.AutoHashMapUnmanaged(common.HirId, u32) = .empty,
+    /// 当前检查体内的局部常量与区间抽象域。
+    const_domain: const_domain_mod.DomainEnv = .{},
 
     /// 初始化项级检查器；返回后须调用 `deinit` 释放临时缓冲。
     pub fn init(
@@ -191,7 +206,15 @@ pub const ItemChecker = struct {
         self.local_ret_types.deinit(self.db.gpa);
         self.initialized_lets.deinit(self.db.gpa);
         self.uninit_let_locals.deinit(self.db.gpa);
+        self.const_domain.deinit(self.db.gpa);
         self.scratch.deinit();
+    }
+
+    /// 返回当前所在函数/方法声明上的 `@Overflow*` 溢出策略（默认返回 `.default`）。
+    pub fn currentOverflowStrategy(self: *const ItemChecker) pkg_state_mod.OverflowStrategy {
+        const def_id = self.frame.def orelse return .default;
+        const entry = self.db.getDef(def_id) catch return .default;
+        return entry.annotation.overflow;
     }
 
     /// 写入指定项内 `HirId` 的最终语义类型。
@@ -479,6 +502,43 @@ pub const ItemChecker = struct {
         return TypeInterner.unit_ty;
     }
 
+    /// 按诊断规则 `id` 发射一条类型检查诊断，严重级别与稳定名称统一由 `Specs` 提供。
+    pub fn emitId(
+        self: *ItemChecker,
+        range: common.TextRange,
+        id: DiagId,
+    ) std.mem.Allocator.Error!void {
+        if (self.suppressing_diags) return;
+        const spec = diag_specs.get(id);
+        try self.diagnostics.append(self.arena, .{
+            .id = spec.name,
+            .file = self.global_item.file,
+            .range = range,
+            .severity = spec.severity,
+            .source = .typeck,
+            .message = spec.template,
+        });
+    }
+
+    /// 按指定诊断规则 `id` 与自定义消息发射一条类型检查诊断。
+    pub fn emitDiagWithId(
+        self: *ItemChecker,
+        id: DiagId,
+        range: common.TextRange,
+        message: []const u8,
+    ) std.mem.Allocator.Error!void {
+        if (self.suppressing_diags) return;
+        const spec = diag_specs.get(id);
+        try self.diagnostics.append(self.arena, .{
+            .id = spec.name,
+            .file = self.global_item.file,
+            .range = range,
+            .severity = spec.severity,
+            .source = .typeck,
+            .message = message,
+        });
+    }
+
     /// 发射一条类型检查诊断并写入本项诊断列表（处于候选试探阶段时丢弃）。
     pub fn emitDiag(
         self: *ItemChecker,
@@ -487,10 +547,19 @@ pub const ItemChecker = struct {
         message: []const u8,
     ) std.mem.Allocator.Error!void {
         if (self.suppressing_diags) return;
+        const inferred = diag_specs.inferIdFromMessage(message);
+        const eff_sev = if (inferred) |id|
+            if (id == .sema_float_literal_too_large or id == .sema_float_literal_too_small)
+                diag_specs.get(id).severity
+            else
+                severity
+        else
+            severity;
         try self.diagnostics.append(self.arena, .{
+            .id = if (inferred) |id| diag_specs.get(id).name else null,
             .file = self.global_item.file,
             .range = range,
-            .severity = severity,
+            .severity = eff_sev,
             .source = .typeck,
             .message = message,
         });
@@ -502,18 +571,15 @@ pub const ItemChecker = struct {
         return entry.flags.is_unsafe;
     }
 
-    /// 进入可调用体时重建 unsafe 上下文：仅 `unsafe func` 体为不安全上下文，普通函数与 `@C` 函数体为普通上下文。
-    ///
-    /// 返回进入前的深度，调用者须在离开函数体后恢复。
-    fn enterCallableBody(self: *ItemChecker, is_unsafe: bool) u32 {
-        const prev = self.unsafe_depth;
-        self.unsafe_depth = if (is_unsafe) 1 else 0;
-        return prev;
+    /// 判定定义是否带 `const` 修饰。
+    fn defIsConst(self: *ItemChecker, def: DefId) bool {
+        const entry = self.db.getDef(def) catch return false;
+        return entry.flags.is_const;
     }
 
     /// 在普通上下文里调用 `unsafe`、`foreign` 或 `@C` 函数时报告诊断。
-    fn checkUnsafeCallTarget(self: *ItemChecker, range: common.TextRange, target: SymbolRef) PlatformError!void {
-        if (self.unsafe_depth != 0 or target != .def) return;
+    pub fn checkUnsafeCallTarget(self: *ItemChecker, range: common.TextRange, target: SymbolRef) PlatformError!void {
+        if (self.frame.unsafe_ or target != .def) return;
         const entry = try self.db.getDef(target.def);
         if (entry.flags.is_unsafe or entry.flags.is_foreign or entry.flags.is_c) {
             try self.emitDiag(range, .err, "必须在 unsafe 上下文中调用");
@@ -536,7 +602,7 @@ pub const ItemChecker = struct {
 
     /// 在普通上下文里调用 `CFunc` 函数值时报告诊断。
     fn checkUnsafeCallValue(self: *ItemChecker, range: common.TextRange, callee_ty: TypeId) PlatformError!void {
-        if (self.unsafe_depth != 0) return;
+        if (self.frame.unsafe_) return;
         const raw_ty = try self.db.types.replaceIdeal(callee_ty);
         const data = self.db.types.get(raw_ty);
         if (data == .func and data.func.is_cfunc) {
@@ -569,7 +635,7 @@ pub const ItemChecker = struct {
                 .range = range,
                 .target = target,
                 .kind = kind,
-                .owner_def = self.enclosing_nominal,
+                .owner_def = self.frame.owner,
             });
             if (target == .def) {
                 try self.outgoing_refs.append(self.arena, .{
@@ -587,7 +653,8 @@ pub const ItemChecker = struct {
             .module_id = self.pkg_state.module_id,
             .pkg_id = self.pkg_state.pkg_id,
             .file_id = self.global_item.file,
-            .enclosing_defs = if (self.enclosing_nominal != null) @as(*const [1]DefId, &self.enclosing_nominal.?) else &.{},
+            .enclosing_defs = self.frame.ownerSlice(),
+            .is_static_context = self.frame.isStatic(),
         };
     }
 
@@ -798,8 +865,10 @@ pub const ItemChecker = struct {
             .synchronized => |sy| return builtin_expr_mod.checkSynchronizedExpr(self, &sy, expected, .none),
             .block => |*blk| return self.checkBlock(blk, expected),
             .unsafe => |us| {
-                self.unsafe_depth += 1;
-                defer self.unsafe_depth -= 1;
+                const uf = self.frame.withUnsafe();
+                const prev = self.frame;
+                self.frame = &uf;
+                defer self.frame = prev;
                 return self.checkBlock(us.body, expected);
             },
             .if_expr => |ie| return self.checkIfExpr(&ie, expected, .none),
@@ -884,7 +953,7 @@ pub const ItemChecker = struct {
 
     /// 校验当前 `@C` 结构体内的成员变量类型：不能为 `Unit`，且必须满足 `CType` 约束。
     fn checkCStructMemberType(self: *ItemChecker, range: common.TextRange, ty: TypeId) PlatformError!void {
-        const owner = self.enclosing_nominal orelse return;
+        const owner = self.frame.owner orelse return;
         const nh = self.db.nominalHeaderOf(owner) catch return;
         if (!nh.is_c_type) return;
         if (ty == TypeInterner.err_ty) return;
@@ -981,6 +1050,12 @@ pub const ItemChecker = struct {
                 }
                 const lhs_ty = try self.synthExpr(asg.lhs, .left_value);
                 try self.checkAssignableLValue(asg.lhs, asg.op == .assign);
+                if (asg.lhs.* == .path) {
+                    const lkey: common.HirKey = .{ .item = self.global_item.item, .hir = asg.lhs.path.id };
+                    if (self.resolve_data.early_bindings.get(lkey)) |lb| {
+                        if (lb == .local) self.const_domain.invalidate(lb.local.idx);
+                    }
+                }
                 if (asg.op == .assign) {
                     if (lhs_ty != TypeInterner.err_ty) {
                         _ = try self.checkExprWithCharLiteral(asg.rhs, lhs_ty);
@@ -1013,6 +1088,7 @@ pub const ItemChecker = struct {
                     try self.emitDiag(tc.range, .err, "不支持将该类型转换为目标基础类型");
                     return TypeInterner.err_ty;
                 }
+                try const_domain_mod.checkTypeConvOverflow(self, &tc, val_ty, target_ty);
                 return target_ty;
             },
             .varray => |va| {
@@ -1140,8 +1216,10 @@ pub const ItemChecker = struct {
             .spawn => |sp| return builtin_expr_mod.checkSpawnExpr(self, &sp, null),
             .synchronized => |sy| return builtin_expr_mod.checkSynchronizedExpr(self, &sy, null, pos),
             .unsafe => |us| {
-                self.unsafe_depth += 1;
-                defer self.unsafe_depth -= 1;
+                const uf = self.frame.withUnsafe();
+                const prev = self.frame;
+                self.frame = &uf;
+                defer self.frame = prev;
                 return self.synthBlock(us.body, pos);
             },
             .quote => |q| {
@@ -1277,7 +1355,7 @@ pub const ItemChecker = struct {
     }
 
     /// 校验赋值或自增自减的左值表达式合法性与可变性。
-    fn checkAssignableLValue(self: *ItemChecker, lhs: *const common.HirExpr, is_plain_assign: bool) PlatformError!void {
+    pub fn checkAssignableLValue(self: *ItemChecker, lhs: *const common.HirExpr, is_plain_assign: bool) PlatformError!void {
         const db = self.db;
         switch (lhs.*) {
             .index => |idx| {
@@ -1290,43 +1368,7 @@ pub const ItemChecker = struct {
                 if (self.isOptionalChainBase(idx.base) and idx.base.* != .optional) {
                     base_ty = db.types.unwrapOptionOnce(base_ty) orelse base_ty;
                 }
-                switch (db.types.get(base_ty)) {
-                    .tuple => {
-                        try self.emitDiag(idx.range, .err, "元组元素不可通过下标修改");
-                    },
-                    .varray => {
-                        try self.checkAssignableLValue(idx.base, is_plain_assign);
-                    },
-                    .raw_array => {},
-                    .cpointer => {},
-                    .nominal => |nom| {
-                        if (db.types.known.array_struct != null and DefId.eql(nom.def, db.types.known.array_struct.?)) {
-                            return;
-                        }
-                        if (db.types.known.string_struct != null and DefId.eql(nom.def, db.types.known.string_struct.?)) {
-                            try self.emitDiag(idx.range, .err, "String 字符不可通过下标修改");
-                            return;
-                        }
-                        // 检查名义类型是否定义了 set 形式的 `operator func [](idx..., value!: V)`
-                        const op_id = try db.strings.intern("[]");
-                        const cands = try self.collectMemberCandidates(base_ty, op_id, true);
-                        const access_ctx = self.currentAccessContext();
-                        var has_setter = false;
-                        for (cands) |c| {
-                            if (c.ref != .def) continue;
-                            if (!try access_mod.checkAccess(db, c.ref.def, access_ctx)) continue;
-                            const sig = db.callableHeaderSig(.{ .def = c.ref.def }) catch continue;
-                            if (sig.params.len == idx.indices.len + 1) {
-                                has_setter = true;
-                                break;
-                            }
-                        }
-                        if (!has_setter) {
-                            try self.emitDiag(idx.range, .err, "该类型未定义可写下标运算符 []");
-                        }
-                    },
-                    else => {},
-                }
+                try operators_mod.checkIndexSetForm(self, base_ty, &idx, is_plain_assign);
             },
             .path => |p| {
                 const key: common.HirKey = .{ .item = self.global_item.item, .hir = p.id };
@@ -1344,7 +1386,7 @@ pub const ItemChecker = struct {
                     const entry = db.getDef(sym.def) catch return;
                     if (entry.kind == .field and !entry.flags.is_static) {
                         if (is_this_member) {
-                            if (entry.owner != null and self.isStructDef(entry.owner.?) and !self.in_ctor and !self.in_mut_method) {
+                            if (entry.owner != null and self.isStructDef(entry.owner.?) and !self.frame.isInstanceCtor() and !self.frame.isMutMember()) {
                                 try self.emitDiag(lhs.range(), .err, "在 struct 非 mut 方法中不能修改实例字段");
                             }
                         } else if (p.segments.len >= 2 and entry.owner != null and self.isStructDef(entry.owner.?)) {
@@ -1387,8 +1429,8 @@ pub const ItemChecker = struct {
             },
             else => {
                 const lhs_ty = if (lhs.id().index() < self.node_types.len) self.node_types[lhs.id().index()] else TypeInterner.err_ty;
-                if (lhs_ty != TypeInterner.err_ty) {
-                    try self.emitDiag(lhs.range(), .err, "赋值左侧必须为可修改的左值表达式");
+                if (lhs_ty != TypeInterner.err_ty or lhs.* == .tuple_lit) {
+                    try self.emitId(lhs.range(), .sema_assign_to_invalid_lvalue);
                 }
             },
         }
@@ -1428,12 +1470,12 @@ pub const ItemChecker = struct {
                         if (!entry.flags.is_mut) {
                             // 仅允许在对应静态/实例构造器体内以普通赋值 `=` 对自身 `let` 字段执行初始化
                             const ctor_match = if (entry.flags.is_static)
-                                self.in_static_ctor
+                                self.frame.isStaticCtor()
                             else
-                                self.in_ctor and !self.in_static_ctor;
+                                self.frame.isInstanceCtor();
                             const ctor_init_ok = is_plain_assign and ctor_match and is_this_member and
-                                self.enclosing_nominal != null and entry.owner != null and
-                                DefId.eql(self.enclosing_nominal.?, entry.owner.?);
+                                self.frame.owner != null and entry.owner != null and
+                                DefId.eql(self.frame.owner.?, entry.owner.?);
                             if (!ctor_init_ok) {
                                 try self.emitDiag(range, .err, "不能对不可变字段赋值");
                             }
@@ -1518,6 +1560,7 @@ pub const ItemChecker = struct {
         switch (u.op) {
             .neg => {
                 if (d == .ideal_int or d == .ideal_float or (d == .prim and (d.prim.isInteger() or d.prim.isFloat()))) {
+                    try const_domain_mod.checkUnaryOverflow(self, u, op_ty);
                     return op_ty;
                 }
                 return self.resolveUnaryOperatorOverload(op_ty, "-", u.range);
@@ -1766,6 +1809,7 @@ pub const ItemChecker = struct {
                                 if (lhs_ok and rhs_ok) {
                                     if (db.types.hasIdeal(lhs_ty)) lhs_ty = try self.checkExpr(b.lhs, u_exp);
                                     if (db.types.hasIdeal(rhs_ty)) rhs_ty = try self.checkExpr(b.rhs, u_exp);
+                                    try const_domain_mod.checkBinaryOverflow(self, b, lhs_ty, rhs_ty, u_exp);
                                     return u_exp;
                                 }
                             }
@@ -1780,6 +1824,7 @@ pub const ItemChecker = struct {
                     if (lhs_i64 and rhs_u64) {
                         if (lhs_ty == TypeInterner.ideal_int_ty) _ = try self.checkExpr(b.lhs, TypeInterner.int64_ty);
                         if (rhs_ty == TypeInterner.ideal_int_ty) _ = try self.checkExpr(b.rhs, TypeInterner.uint64_ty);
+                        try const_domain_mod.checkBinaryOverflow(self, b, TypeInterner.int64_ty, TypeInterner.uint64_ty, TypeInterner.int64_ty);
                         return TypeInterner.int64_ty;
                     }
                     const lhs_f64 = lhs_ty == TypeInterner.float64_ty or lhs_ty == TypeInterner.ideal_float_ty;
@@ -1813,6 +1858,7 @@ pub const ItemChecker = struct {
                     const lhs_int = ld == .ideal_int or (ld == .prim and ld.prim.isInteger());
                     const rhs_int = rd == .ideal_int or (rd == .prim and rd.prim.isInteger());
                     if (lhs_int and rhs_int) {
+                        try const_domain_mod.checkBinaryOverflow(self, b, lhs_ty, rhs_ty, lhs_ty);
                         return lhs_ty;
                     }
                 } else if (!is_exp) {
@@ -1839,6 +1885,9 @@ pub const ItemChecker = struct {
                     };
 
                     if (same_numeric_ty) |num_ty| {
+                        if (!is_cmp) {
+                            try const_domain_mod.checkBinaryOverflow(self, b, lhs_ty, rhs_ty, num_ty);
+                        }
                         return if (is_cmp) TypeInterner.bool_ty else num_ty;
                     }
 
@@ -2085,7 +2134,7 @@ pub const ItemChecker = struct {
         };
     }
 
-    /// 检查下标索引表达式 `base[idx...]`（内置支持元组、`Array<T>`、`VArray<T, $N>`、`String`、`CPointer<T>` 与 `operator func []`）。
+    /// 检查下标索引表达式 `base[idx...]`（委托 `Operators.resolveIndexGet` 统一决议）。
     fn checkIndexExpr(self: *ItemChecker, idx: *const common.IndexExpr, pos: SynPos) PlatformError!TypeId {
         const db = self.db;
         const is_opt_chain = self.isOptionalChainBase(idx.base);
@@ -2093,161 +2142,14 @@ pub const ItemChecker = struct {
             try self.synthOptionalChainOperand(idx.base)
         else
             try self.synthExpr(idx.base, .none);
-        const base_ty = try db.types.replaceIdeal(raw_base);
-        if (base_ty == TypeInterner.err_ty) {
-            for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
-            return TypeInterner.err_ty;
-        }
-
-        const elem_res: TypeId = switch (db.types.get(base_ty)) {
-            .tuple => |list_id| blk: {
-                const elems = db.types.getList(list_id);
-                if (idx.indices.len != 1) {
-                    try self.emitDiag(idx.range, .err, "元组下标索引必须恰好提供 1 个整数字面量");
-                    for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
-                    break :blk TypeInterner.err_ty;
-                }
-                const idx0 = &idx.indices[0];
-                _ = try self.checkExpr(idx0, TypeInterner.int64_ty);
-                if (idx0.* != .int_lit) {
-                    try self.emitDiag(idx0.range(), .err, "元组下标索引必须为非负整数字面量");
-                    break :blk TypeInterner.err_ty;
-                }
-                const mag = literal_mod.parseIntegerMagnitude(idx0.int_lit.text) orelse {
-                    try self.emitDiag(idx0.range(), .err, "元组下标索引必须为合法非负整数字面量");
-                    break :blk TypeInterner.err_ty;
-                };
-                if (mag >= elems.len) {
-                    try self.emitDiag(idx0.range(), .err, "元组下标索引越界");
-                    break :blk TypeInterner.err_ty;
-                }
-                break :blk elems[@intCast(mag)];
-            },
-            .varray => |va| blk: {
-                if (idx.indices.len != 1) {
-                    try self.emitDiag(idx.range, .err, "VArray 下标索引必须恰好提供 1 个 Int64 参数");
-                    for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
-                    break :blk TypeInterner.err_ty;
-                }
-                _ = try self.checkExpr(&idx.indices[0], TypeInterner.int64_ty);
-                break :blk va.elem;
-            },
-            .raw_array => |elem| blk: {
-                if (idx.indices.len != 1) {
-                    try self.emitDiag(idx.range, .err, "RawArray 下标索引必须恰好提供 1 个 Int64 参数");
-                    for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
-                    break :blk TypeInterner.err_ty;
-                }
-                _ = try self.checkExpr(&idx.indices[0], TypeInterner.int64_ty);
-                break :blk elem;
-            },
-            .cpointer => blk: {
-                if (idx.indices.len != 1) {
-                    try self.emitDiag(idx.range, .err, "CPointer 下标索引必须恰好提供 1 个 Int64 参数");
-                    for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
-                    break :blk TypeInterner.err_ty;
-                }
-                // 编译器只对 Tuple 与 VArray 提供内建下标，其余类型（含 CPointer）经 `operator func []` 决议。
-                break :blk try self.resolveIndexOperator(base_ty, idx, "CPointer 类型没有内建下标索引，且当前文件未声明可见的 operator func []");
-            },
-            .nominal => |nom| blk: {
-                if (db.types.known.array_struct != null and DefId.eql(nom.def, db.types.known.array_struct.?)) {
-                    const args = db.types.getList(nom.args);
-                    if (idx.indices.len != 1) {
-                        try self.emitDiag(idx.range, .err, "Array 下标索引必须恰好提供 1 个索引或区间参数");
-                        for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
-                        break :blk TypeInterner.err_ty;
-                    }
-                    const range_i64 = if (db.types.known.range_struct) |rdef|
-                        try db.types.intern(.{ .nominal = .{ .def = rdef, .args = try db.types.internList(&.{TypeInterner.int64_ty}) } })
-                    else
-                        TypeInterner.err_ty;
-                    // 下标既可为整数索引，也可为已推导为 `Range<Int64>` 的变量（`arr[r]`）。
-                    const idx_ty = try self.synthExpr(&idx.indices[0], .none);
-                    if (range_i64 != TypeInterner.err_ty and try subtype_mod.isSubtype(db, self.global_item.file, idx_ty, range_i64, .{})) {
-                        try self.checkAssignable(idx.indices[0].range(), idx_ty, range_i64);
-                        break :blk base_ty;
-                    }
-                    try self.checkAssignable(idx.indices[0].range(), idx_ty, TypeInterner.int64_ty);
-                    break :blk if (args.len == 1) args[0] else TypeInterner.err_ty;
-                }
-                if (db.types.known.string_struct != null and DefId.eql(nom.def, db.types.known.string_struct.?)) {
-                    if (idx.indices.len != 1) {
-                        try self.emitDiag(idx.range, .err, "String 下标索引必须恰好提供 1 个索引或区间参数");
-                        for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
-                        break :blk TypeInterner.err_ty;
-                    }
-                    const range_i64 = if (db.types.known.range_struct) |rdef|
-                        try db.types.intern(.{ .nominal = .{ .def = rdef, .args = try db.types.internList(&.{TypeInterner.int64_ty}) } })
-                    else
-                        TypeInterner.err_ty;
-                    // 字符串下标：整数索引返回字节 `UInt8`，区间（含变量区间）返回 `String` 切片。
-                    const idx_ty = try self.synthExpr(&idx.indices[0], .none);
-                    if (range_i64 != TypeInterner.err_ty and try subtype_mod.isSubtype(db, self.global_item.file, idx_ty, range_i64, .{})) {
-                        try self.checkAssignable(idx.indices[0].range(), idx_ty, range_i64);
-                        break :blk base_ty;
-                    }
-                    try self.checkAssignable(idx.indices[0].range(), idx_ty, TypeInterner.int64_ty);
-                    break :blk TypeInterner.uint8_ty;
-                }
-                break :blk try self.resolveIndexOperator(base_ty, idx, "该类型未定义下标索引运算符 []");
-            },
-            else => blk: {
-                for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
-                try self.emitDiag(idx.range, .err, "该类型不支持下标索引运算");
-                break :blk TypeInterner.err_ty;
-            },
-        };
-
+        const elem_res = try operators_mod.resolveIndexGet(self, raw_base, idx);
         if (elem_res == TypeInterner.err_ty) return TypeInterner.err_ty;
+        if (idx.indices.len == 1) {
+            const idx_ty = self.nodeTypeOf(idx.indices[0].id()) orelse TypeInterner.int64_ty;
+            try const_domain_mod.checkIndexBounds(self, idx.base, raw_base, &idx.indices[0], idx_ty, idx.range);
+        }
         const wrap_opt = is_opt_chain and !self.in_optional_chain and pos != .left_value;
         return if (wrap_opt) try db.types.internOption(elem_res) else elem_res;
-    }
-
-    /// 按 `operator func []` 决议下标表达式（接收者成员与可见 extend）；无候选时以
-    /// `no_candidates_msg` 报告。返回元素类型，失败返回 `err_ty`。
-    fn resolveIndexOperator(
-        self: *ItemChecker,
-        base_ty: TypeId,
-        idx: *const common.IndexExpr,
-        no_candidates_msg: []const u8,
-    ) PlatformError!TypeId {
-        const db = self.db;
-        const op_id = try db.strings.intern("[]");
-        const cands = try self.collectMemberCandidates(base_ty, op_id, true);
-        if (cands.len == 0) {
-            for (idx.indices) |*i_expr| _ = try self.synthExpr(i_expr, .none);
-            try self.emitDiag(idx.range, .err, no_candidates_msg);
-            return TypeInterner.err_ty;
-        }
-        const scratch = self.scratch.allocator();
-        const call_args = try scratch.alloc(common.HirCallArg, idx.indices.len);
-        for (idx.indices, 0..) |*i_expr, i| {
-            call_args[i] = .{ .name = null, .is_inout = false, .value = i_expr, .range = i_expr.range() };
-        }
-        const outcome = try overload_mod.resolveCallOverload(self, .{
-            .file = self.global_item.file,
-            .access_ctx = self.currentAccessContext(),
-            .call_range = idx.range,
-            .candidates = cands,
-            .args = call_args,
-            .receiver_ty = base_ty,
-        });
-        return switch (outcome) {
-            .resolved => |r| blk: {
-                try self.recordLateRef(idx.id, idx.range, r.target, .call);
-                try self.checkUnsafeCallTarget(idx.range, r.target);
-                break :blk r.ret_ty;
-            },
-            .ambiguous => blk: {
-                try self.emitDiag(idx.range, .err, "下标运算符 [] 命中多个重载候选，存在二义性");
-                break :blk TypeInterner.err_ty;
-            },
-            .no_match => |nm| blk: {
-                try self.emitCallNoMatchDiag(idx.range, nm, "未找到匹配的下标运算符 [] 实现");
-                break :blk TypeInterner.err_ty;
-            },
-        };
     }
 
     /// 判定接收者表达式是否源自可选链（`a?`、`a?.b`、`a?(x)`、`a?[0]`）。
@@ -2276,7 +2178,7 @@ pub const ItemChecker = struct {
     }
 
     /// 根据重载决议 `.no_match` 的详细原因发射诊断（若仅因实参本身含 `err_ty` 导致则不产生重复级联诊断）。
-    fn emitCallNoMatchDiag(
+    pub fn emitCallNoMatchDiag(
         self: *ItemChecker,
         range: common.TextRange,
         nm: anytype,
@@ -2312,20 +2214,41 @@ pub const ItemChecker = struct {
         const seg0 = p.segments[0];
         if (!seg0.name.is_raw) {
             if (std.mem.eql(u8, seg0.name.text, "this")) {
+                if (self.frame.owner != null and self.frame.isStatic()) {
+                    try self.emitId(seg0.name.range, .sema_use_this_in_static);
+                    return TypeInterner.err_ty;
+                }
                 const this_ty = try self.enclosingSelfType();
                 if (this_ty == TypeInterner.err_ty) {
                     try self.emitDiag(seg0.name.range, .err, "this 只能在类型或 extend 声明内部使用");
                     return TypeInterner.err_ty;
                 }
-                return self.resolveRemainingSegments(p.id, this_ty, p.segments[1..], expected);
+                if (p.segments.len == 1 and self.frame.isMutMember() and self.frame.owner != null and self.isStructDef(self.frame.owner.?)) {
+                    try self.emitId(seg0.name.range, .sema_this_as_expr_in_mut_func);
+                }
+                if (self.frame.kind == .lambda or self.frame.kind == .nested_func) {
+                    try capture_mod.checkCaptureThis(.{
+                        .db = db,
+                        .diags = &self.diagnostics,
+                        .arena = self.arena,
+                        .file = self.global_item.file,
+                        .frame = self.frame,
+                        .is_cfunc_lambda = self.cfunc_lambda_range != null,
+                    }, seg0.name.range);
+                }
+                return self.resolveRemainingSegments(p.id, this_ty, p.segments[1..], expected, false, true);
             }
             if (std.mem.eql(u8, seg0.name.text, "super")) {
+                if (self.frame.owner != null and self.frame.isStatic()) {
+                    try self.emitId(seg0.name.range, .sema_use_this_in_static);
+                    return TypeInterner.err_ty;
+                }
                 const super_ty = try self.enclosingSuperType();
                 if (super_ty == TypeInterner.err_ty) {
                     try self.emitDiag(seg0.name.range, .err, "super 只能在存在父类的 class 声明内部使用");
                     return TypeInterner.err_ty;
                 }
-                return self.resolveRemainingSegments(p.id, super_ty, p.segments[1..], expected);
+                return self.resolveRemainingSegments(p.id, super_ty, p.segments[1..], expected, false, true);
             }
         }
 
@@ -2335,6 +2258,45 @@ pub const ItemChecker = struct {
                     try self.emitDiag(seg0.name.range, .err, "目标标识符在当前作用域不可访问");
                     return TypeInterner.err_ty;
                 }
+                try self.checkDirectMemberAccessContext(seg0.name.range, sym.def);
+                if (self.frame.kind == .lambda or self.frame.kind == .nested_func) {
+                    try capture_mod.checkCaptureInstanceMember(.{
+                        .db = db,
+                        .diags = &self.diagnostics,
+                        .arena = self.arena,
+                        .file = self.global_item.file,
+                        .frame = self.frame,
+                        .is_cfunc_lambda = self.cfunc_lambda_range != null,
+                    }, seg0.name.range, sym.def);
+                }
+            } else if (sym == .local) {
+                if (self.resolve_data.getLocal(sym.local.idx)) |loc| {
+                    if (self.cfunc_lambda_range) |lr| {
+                        // 声明位置在 CFunc lambda 范围之外的局部符号即被捕获的外层变量
+                        if (loc.name_range.start < lr.start or loc.name_range.end > lr.end) {
+                            const is_init = !loc.is_uninitialized_let or self.isInitializedLet(sym.local.idx);
+                            try capture_mod.checkCaptureLocal(.{
+                                .db = db,
+                                .diags = &self.diagnostics,
+                                .arena = self.arena,
+                                .file = self.global_item.file,
+                                .frame = self.frame,
+                                .is_cfunc_lambda = true,
+                            }, seg0.name.range, is_init);
+                        }
+                    } else if (loc.is_uninitialized_let and !self.isInitializedLet(sym.local.idx)) {
+                        if (self.frame.kind == .lambda or self.frame.kind == .nested_func) {
+                            try capture_mod.checkCaptureLocal(.{
+                                .db = db,
+                                .diags = &self.diagnostics,
+                                .arena = self.arena,
+                                .file = self.global_item.file,
+                                .frame = self.frame,
+                                .is_cfunc_lambda = false,
+                            }, seg0.name.range, false);
+                        }
+                    }
+                }
             }
             if (p.segments.len == 1) {
                 if (!allow_type_or_pkg and try self.isTypeOrPkgSymbol(sym)) {
@@ -2342,7 +2304,10 @@ pub const ItemChecker = struct {
                     return TypeInterner.err_ty;
                 }
                 const cur_ty = try self.typeOfSymbolRef(sym, seg0.type_args, expected);
-                if (!allow_type_or_pkg) try self.checkUnsafeFunctionValue(seg0.name.range, sym);
+                if (!allow_type_or_pkg) {
+                    try self.checkUnsafeFunctionValue(seg0.name.range, sym);
+                    try capture_mod.checkMutableFuncAsValue(db, &self.diagnostics, self.arena, self.global_item.file, seg0.name.range, sym);
+                }
                 if (sym == .def) {
                     try self.outgoing_refs.append(self.arena, .{
                         .target = sym.def,
@@ -2355,6 +2320,7 @@ pub const ItemChecker = struct {
             // 多段路径：支持 `pkg.Item`、`Type.member`、`val.field.sub`
             var cur_ty = try self.typeOfSymbolRef(sym, seg0.type_args, expected);
             var seg_start: usize = 1;
+            var next_is_type_recv = try self.isTypeReceiverSymbol(sym);
             if (sym == .pkg and p.segments.len >= 2) {
                 const seg1 = p.segments[1];
                 const seg1_id = try db.strings.intern(seg1.name.text);
@@ -2398,9 +2364,10 @@ pub const ItemChecker = struct {
                 if (p.segments.len == 2 and !allow_type_or_pkg) try self.checkUnsafeFunctionValue(seg1.name.range, target_sym);
                 try self.recordLateRef(p.id, seg1.name.range, target_sym, .read);
                 cur_ty = try self.typeOfSymbolRef(target_sym, seg1.type_args, expected);
+                next_is_type_recv = try self.isTypeReceiverSymbol(target_sym);
                 seg_start = 2;
             }
-            return self.resolveRemainingSegments(p.id, cur_ty, p.segments[seg_start..], expected);
+            return self.resolveRemainingSegments(p.id, cur_ty, p.segments[seg_start..], expected, next_is_type_recv, false);
         }
 
         // 若为重载函数组（作为高阶函数值使用）
@@ -2411,7 +2378,7 @@ pub const ItemChecker = struct {
                         if (p.segments.len == 1 and !allow_type_or_pkg) try self.checkUnsafeFunctionValue(seg0.name.range, c_ref);
                         try self.recordLateRef(p.id, seg0.name.range, c_ref, .read);
                         const fn_ty = try self.typeOfSymbolRef(c_ref, seg0.type_args, expected);
-                        return self.resolveRemainingSegments(p.id, fn_ty, p.segments[1..], expected);
+                        return self.resolveRemainingSegments(p.id, fn_ty, p.segments[1..], expected, false, false);
                     },
                     .ambiguous => {
                         try self.emitDiag(seg0.name.range, .err, "重载函数作为值使用时存在二义性");
@@ -2460,6 +2427,155 @@ pub const ItemChecker = struct {
         };
     }
 
+    /// 判定符号是否为类型名接收者（用于区分 `Type.member` 与 `instance.member`）。
+    fn isTypeReceiverSymbol(self: *ItemChecker, sym: SymbolRef) PlatformError!bool {
+        return switch (sym) {
+            .prim, .type_param => true,
+            .def => |d| blk: {
+                const entry = self.db.getDef(d) catch break :blk false;
+                break :blk switch (entry.kind) {
+                    .class_, .struct_, .enum_, .interface_, .type_alias => true,
+                    else => false,
+                };
+            },
+            .pkg, .local => false,
+        };
+    }
+
+    /// 校验无限定直接访问当前容器成员时的静态上下文与 open/abstract 构造器限制。
+    fn checkDirectMemberAccessContext(self: *ItemChecker, range: common.TextRange, def_id: DefId) PlatformError!void {
+        const owner = self.frame.owner orelse return;
+        const entry = self.db.getDef(def_id) catch return;
+        if (entry.kind != .field and entry.kind != .prop and entry.kind != .method) return;
+        if (!try context_mod.isMemberOfOrInheritedBy(self.db, owner, def_id)) return;
+        if (self.frame.isStatic() and !entry.flags.is_static) {
+            try self.emitId(range, .sema_non_static_member_in_static);
+            return;
+        }
+        if (self.frame.isInstanceCtor() and !entry.flags.is_static and (entry.kind == .method or entry.kind == .prop)) {
+            if (try context_mod.isOpenOrAbstractClass(self.db, owner)) {
+                try self.emitId(range, .sema_illegal_member_used_in_open_constructor);
+            }
+        }
+    }
+
+    /// 校验调用决议目标在当前调用帧中的上下文合法性（静态/实例、`mut` 接收者、`const` 调用链、open/abstract 构造器）。
+    fn checkCallContextRules(
+        self: *ItemChecker,
+        range: common.TextRange,
+        target: SymbolRef,
+        recv_kind: CallReceiverKind,
+        receiver_ty: ?TypeId,
+        recv_expr: ?*const common.HirExpr,
+    ) PlatformError!void {
+        if (target != .def) return;
+        const db = self.db;
+        const entry = db.getDef(target.def) catch return;
+
+        // 1. 静态与实例上下文匹配
+        if (entry.kind == .method) {
+            switch (recv_kind) {
+                .type_name => {
+                    if (!entry.flags.is_static) {
+                        try self.emitId(range, .sema_non_static_member_by_type);
+                    }
+                },
+                .instance, .this_or_super => {
+                    if (entry.flags.is_static) {
+                        try self.emitId(range, .sema_static_member_by_instance);
+                    }
+                },
+                .none => {
+                    if (self.frame.isStatic() and !entry.flags.is_static) {
+                        if (self.frame.owner) |owner| {
+                            if (try context_mod.isMemberOfOrInheritedBy(db, owner, target.def)) {
+                                try self.emitId(range, .sema_non_static_member_in_static);
+                            }
+                        }
+                    }
+                },
+            }
+        }
+
+        // 2. open/abstract 类构造器内调用本类或父类的实例方法
+        if ((recv_kind == .none or recv_kind == .this_or_super) and self.frame.isInstanceCtor() and entry.kind == .method and !entry.flags.is_static) {
+            if (self.frame.owner) |owner| {
+                if (try context_mod.isOpenOrAbstractClass(db, owner) and try context_mod.isMemberOfOrInheritedBy(db, owner, target.def)) {
+                    try self.emitId(range, .sema_illegal_member_used_in_open_constructor);
+                }
+            }
+        }
+
+        // 3. 不可变值调用 mut 方法
+        if (entry.kind == .method and entry.flags.is_mut and !entry.flags.is_static) {
+            switch (recv_kind) {
+                .none, .this_or_super => {
+                    if (self.frame.owner) |owner| {
+                        const self_ty = try self.enclosingSelfType();
+                        if (self_ty != TypeInterner.err_ty and self.isValueType(self_ty) and !self.frame.isInstanceCtor() and !self.frame.isMutMember()) {
+                            _ = owner;
+                            try self.emitId(range, .sema_immutable_access_mutable_func);
+                        }
+                    }
+                },
+                .instance => {
+                    if (receiver_ty) |rty| {
+                        if (rty != TypeInterner.err_ty and self.isValueType(rty)) {
+                            if (recv_expr) |re| {
+                                if (!self.isReceiverMutableForMutCall(re)) {
+                                    try self.emitId(range, .sema_immutable_access_mutable_func);
+                                }
+                            }
+                        }
+                    }
+                },
+                .type_name => {},
+            }
+        }
+
+        // 4. const 函数/构造器调用非 const 源码函数
+        if (self.frame.isConst() and entry.origin != null and !entry.flags.is_const and !entry.annotation.is_intrinsic) {
+            if (entry.kind == .func_ or entry.kind == .method or entry.kind == .constructor or entry.kind == .primary_ctor) {
+                try self.emitId(range, .sema_const_func_calls_non_const);
+            }
+        }
+    }
+
+    /// 判定值类型接收者表达式是否可变（用于 `mut` 方法调用合法性检查）。
+    fn isReceiverMutableForMutCall(self: *ItemChecker, expr: *const common.HirExpr) bool {
+        return switch (expr.*) {
+            .path => |p| blk: {
+                if (p.segments.len == 0) break :blk true;
+                const key: common.HirKey = .{ .item = self.global_item.item, .hir = p.id };
+                const sym = self.resolve_data.early_bindings.get(key) orelse break :blk true;
+                break :blk switch (sym) {
+                    .local => |lid| if (self.resolve_data.getLocal(lid.idx)) |loc| loc.is_mut else true,
+                    .def => |did| if (self.db.getDef(did)) |de| switch (de.kind) {
+                        .variable, .constant, .field, .prop => de.flags.is_mut,
+                        else => true,
+                    } else |_| true,
+                    else => true,
+                };
+            },
+            .field => |f| blk: {
+                const sym = self.late_bindings.get(f.id) orelse break :blk true;
+                if (sym == .def) {
+                    if (self.db.getDef(sym.def)) |de| {
+                        if ((de.kind == .field or de.kind == .prop) and !de.flags.is_mut) break :blk false;
+                    } else |_| {}
+                }
+                const b_idx = f.base.id().index();
+                const base_ty = if (b_idx < self.node_types.len) self.node_types[b_idx] else TypeInterner.err_ty;
+                if (base_ty != TypeInterner.err_ty and self.isValueType(base_ty)) {
+                    break :blk self.isReceiverMutableForMutCall(f.base);
+                }
+                break :blk true;
+            },
+            .index => true,
+            else => false,
+        };
+    }
+
     /// 沿路径后续点分段逐段解析成员字段、属性、枚举构造器或方法。
     fn resolveRemainingSegments(
         self: *ItemChecker,
@@ -2467,10 +2583,14 @@ pub const ItemChecker = struct {
         start_ty: TypeId,
         segs: []const common.ExprPathSegment,
         expected: ?TypeId,
+        first_is_type_recv: bool,
+        first_is_this_or_super: bool,
     ) PlatformError!TypeId {
         var cur_ty = start_ty;
-        for (segs) |seg| {
-            cur_ty = try self.lookupMemberType(hir_id, cur_ty, seg.name, seg.type_args, expected, false);
+        for (segs, 0..) |seg, i| {
+            const is_type_recv = if (i == 0) first_is_type_recv else false;
+            const is_this_super = if (i == 0) first_is_this_or_super else false;
+            cur_ty = try self.lookupMemberType(hir_id, cur_ty, seg.name, seg.type_args, expected, false, is_type_recv, is_this_super);
         }
         return cur_ty;
     }
@@ -2482,9 +2602,8 @@ pub const ItemChecker = struct {
             try self.synthOptionalChainOperand(f.base)
         else
             try self.synthExpr(f.base, .none);
-        const base_ty = try self.db.types.replaceIdeal(raw_base);
         const wrap_opt = is_opt_chain and !self.in_optional_chain and pos != .left_value;
-        return self.lookupMemberType(f.id, base_ty, f.name, f.type_args, expected, wrap_opt);
+        return self.lookupMemberType(f.id, raw_base, f.name, f.type_args, expected, wrap_opt, false, false);
     }
 
     /// 按接收者类型与成员名称查找字段、属性、方法或枚举构造器并记录晚绑定。
@@ -2496,6 +2615,8 @@ pub const ItemChecker = struct {
         type_args: []const common.HirType,
         expected: ?TypeId,
         wrap_option_result: bool,
+        is_type_receiver: bool,
+        is_this_or_super: bool,
     ) PlatformError!TypeId {
         const db = self.db;
         if (recv_ty == TypeInterner.err_ty) return TypeInterner.err_ty;
@@ -2525,7 +2646,7 @@ pub const ItemChecker = struct {
         }
 
         const name_id = try db.strings.intern(member_name.text);
-        const cands = try self.collectMemberCandidates(recv_ty, name_id, false);
+        const cands = try self.collectMemberCandidatesWithKind(recv_ty, name_id, false, is_type_receiver);
         if (cands.len == 0) {
             try self.emitDiag(member_name.range, .err, "该类型不存在指定成员");
             return TypeInterner.err_ty;
@@ -2606,6 +2727,18 @@ pub const ItemChecker = struct {
         };
 
         const entry = db.getDef(chosen.ref.def) catch return TypeInterner.err_ty;
+        if (is_type_receiver and !entry.flags.is_static and entry.kind != .enum_variant and entry.kind != .constructor and entry.kind != .primary_ctor) {
+            try self.emitId(member_name.range, .sema_non_static_member_by_type);
+        } else if (!is_type_receiver and entry.flags.is_static) {
+            try self.emitId(member_name.range, .sema_static_member_by_instance);
+        }
+        if (is_this_or_super and self.frame.isInstanceCtor() and !entry.flags.is_static and (entry.kind == .method or entry.kind == .prop)) {
+            if (self.frame.owner) |owner| {
+                if (try context_mod.isOpenOrAbstractClass(db, owner)) {
+                    try self.emitId(member_name.range, .sema_illegal_member_used_in_open_constructor);
+                }
+            }
+        }
         try self.recordLateRef(hir_id, member_name.range, chosen.ref, .read);
 
         var raw_ty: TypeId = switch (entry.kind) {
@@ -2659,7 +2792,7 @@ pub const ItemChecker = struct {
         const db = self.db;
         const elem_ty = db.types.get(recv_ty).cpointer;
         // 该快捷分支绕过普通成员调用检查和 `DefFlags` 调用位检查，因此在这里按成员的 `is_unsafe` 复核。
-        if (self.unsafe_depth == 0 and try self.memberIsUnsafe(recv_ty, method_name)) {
+        if (!self.frame.unsafe_ and try self.memberIsUnsafe(recv_ty, method_name)) {
             try self.emitDiag(c.range, .err, "必须在 unsafe 上下文中调用");
         }
         const ret_inner: TypeId = if (std.mem.eql(u8, method_name, "isNull") or std.mem.eql(u8, method_name, "isNotNull")) blk: {
@@ -2712,11 +2845,20 @@ pub const ItemChecker = struct {
     ) PlatformError!TypeId {
         const db = self.db;
         const tah = db.typeAliasHeaderOf(alias_def) catch return TypeInterner.err_ty;
-        if (explicit_targs.len > 0 and explicit_targs.len != tah.type_params.len) {
-            try self.emitDiag(c.range, .err, "类型别名泛型类型实参个数不匹配");
-            for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
-            if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
-            return TypeInterner.err_ty;
+        switch (type_apply_mod.checkArity(tah.type_params.len, explicit_targs.len, true)) {
+            .ok => {},
+            .non_generic_type_args => {
+                try self.emitId(c.range, .sema_non_generic_type_args);
+                for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
+                if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
+                return TypeInterner.err_ty;
+            },
+            .wrong_type_arg_count, .bare_generic => {
+                try self.emitDiag(c.range, .err, "类型别名泛型类型实参个数不匹配");
+                for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
+                if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
+                return TypeInterner.err_ty;
+            },
         }
 
         const inst_target = if (tah.type_params.len > 0 and explicit_targs.len == tah.type_params.len)
@@ -3116,6 +3258,8 @@ pub const ItemChecker = struct {
         var receiver_ty: ?TypeId = null;
         var candidates: std.ArrayListUnmanaged(EarlyCandidate) = .empty;
         var callee_range = c.callee.range();
+        var call_recv_kind: CallReceiverKind = .none;
+        var call_recv_expr: ?*const common.HirExpr = null;
 
         switch (c.callee.*) {
             .path => |p| {
@@ -3129,7 +3273,7 @@ pub const ItemChecker = struct {
                     // 构造器内委托调用 `this(...)` / `super(...)`
                     if (!seg0.name.is_raw and (std.mem.eql(u8, seg0.name.text, "this") or std.mem.eql(u8, seg0.name.text, "super"))) {
                         const is_super = std.mem.eql(u8, seg0.name.text, "super");
-                        if (!self.in_ctor or self.in_static_ctor) {
+                        if (!self.frame.isInstanceCtor()) {
                             try self.emitDiag(c.range, .err, "this(...) 或 super(...) 构造器委托调用只能出现在实例构造器内部");
                             for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
                             if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
@@ -3380,6 +3524,16 @@ pub const ItemChecker = struct {
                                 if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
                                 return TypeInterner.err_ty;
                             }
+                            if (p.segments.len == 2 and try self.isTypeReceiverSymbol(sym0)) {
+                                call_recv_kind = .type_name;
+                            } else if (p.segments.len == 2 and !p.segments[0].name.is_raw and
+                                (std.mem.eql(u8, p.segments[0].name.text, "this") or std.mem.eql(u8, p.segments[0].name.text, "super")))
+                            {
+                                call_recv_kind = .this_or_super;
+                            } else {
+                                call_recv_kind = .instance;
+                                call_recv_expr = c.callee;
+                            }
                             receiver_ty = try db.types.replaceIdeal(rty);
                             if (db.types.get(receiver_ty.?) == .cpointer) {
                                 if (try self.checkCPointerMethodCall(c, receiver_ty.?, last.name.text, expected, wrap_opt)) |cp_res| {
@@ -3403,6 +3557,14 @@ pub const ItemChecker = struct {
                             for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
                             if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
                             return TypeInterner.err_ty;
+                        }
+                        if (p.segments.len == 2 and !p.segments[0].name.is_raw and
+                            (std.mem.eql(u8, p.segments[0].name.text, "this") or std.mem.eql(u8, p.segments[0].name.text, "super")))
+                        {
+                            call_recv_kind = .this_or_super;
+                        } else {
+                            call_recv_kind = .instance;
+                            call_recv_expr = c.callee;
                         }
                         receiver_ty = try db.types.replaceIdeal(rty);
                         if (db.types.get(receiver_ty.?) == .cpointer) {
@@ -3439,6 +3601,8 @@ pub const ItemChecker = struct {
                     return TypeInterner.err_ty;
                 }
                 receiver_ty = rty;
+                call_recv_kind = .instance;
+                call_recv_expr = f.base;
                 if (db.types.get(rty) == .cpointer) {
                     if (try self.checkCPointerMethodCall(c, rty, f.name.text, expected, wrap_opt)) |cp_res| {
                         return cp_res;
@@ -3478,6 +3642,7 @@ pub const ItemChecker = struct {
                 .resolved => |res| {
                     try self.recordLateRef(c.id, callee_range, res.target, .call);
                     try self.checkUnsafeCallTarget(c.range, res.target);
+                    try self.checkCallContextRules(callee_range, res.target, call_recv_kind, receiver_ty, call_recv_expr);
                     if (res.type_args != TypeListId.empty) {
                         try self.instantiated_type_args.put(self.arena, c.id, res.type_args);
                     }
@@ -3577,6 +3742,7 @@ pub const ItemChecker = struct {
                 .resolved => |res| {
                     try self.recordLateRef(c.id, callee_range, res.target, .call);
                     try self.checkUnsafeCallTarget(c.range, res.target);
+                    try self.checkCallContextRules(callee_range, res.target, .instance, callee_ty, c.callee);
                     const final_ret = if (wrap_opt and res.ret_ty != TypeInterner.err_ty)
                         try db.types.internOption(res.ret_ty)
                     else
@@ -3631,11 +3797,20 @@ pub const ItemChecker = struct {
             return TypeInterner.err_ty;
         }
 
-        if (explicit_targs.len > 0 and explicit_targs.len != nh.type_params.len) {
-            try self.emitDiag(c.range, .err, "构造器泛型类型实参个数与类型声明不匹配");
-            for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
-            if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
-            return TypeInterner.err_ty;
+        switch (type_apply_mod.checkArity(nh.type_params.len, explicit_targs.len, true)) {
+            .ok => {},
+            .non_generic_type_args => {
+                try self.emitId(c.range, .sema_non_generic_type_args);
+                for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
+                if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
+                return TypeInterner.err_ty;
+            },
+            .wrong_type_arg_count, .bare_generic => {
+                try self.emitDiag(c.range, .err, "构造器泛型类型实参个数与类型声明不匹配");
+                for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
+                if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
+                return TypeInterner.err_ty;
+            },
         }
 
         const targs_id: TypeListId = if (explicit_targs.len == nh.type_params.len)
@@ -3721,174 +3896,38 @@ pub const ItemChecker = struct {
         return constructed_ty;
     }
 
-    /// 追加 `ext_defs` 中匹配名称的可见 extend 成员候选：`match_ty` 非空时用其匹配 extend 目标并记录实参映射，
-    /// 为空时使用 `fixed_args`（如 `prim` 目标保持成员签名原样）。
-    fn appendExtendMemberCandidates(
-        self: *ItemChecker,
-        list: *std.ArrayListUnmanaged(EarlyCandidate),
-        seen: *std.AutoHashMapUnmanaged(DefId, void),
-        ext_defs: []const DefId,
-        match_ty: ?TypeId,
-        fixed_args: TypeListId,
-        member_name: InternedId,
-        operators_only: bool,
-    ) PlatformError!void {
-        const db = self.db;
-        const scratch = self.scratch.allocator();
-        for (ext_defs) |ext_def| {
-            const ps = db.packageState(ext_def.pkg) catch continue;
-            const ext = ps.findExtend(ext_def) orelse continue;
-            var ext_args = fixed_args;
-            if (match_ty) |mty| {
-                const matched = (try subtype_mod.matchExtendTarget(db, db.gpa, self.global_item.file, mty, ext.*)) orelse continue;
-                defer db.gpa.free(matched);
-                ext_args = try db.types.internList(matched);
-            }
-            const oe = db.getDef(ext_def) catch continue;
-            for (oe.members) |m_def| {
-                const me = db.getDef(m_def) catch continue;
-                if (me.name != member_name) continue;
-                if (operators_only and !me.flags.is_operator) continue;
-                if (!try access_mod.isExtendMemberAccessible(db, self.global_item.file, ext_def, m_def)) continue;
-                if (seen.contains(m_def)) continue;
-                try seen.put(scratch, m_def, {});
-                try list.append(scratch, .{
-                    .ref = .{ .def = m_def },
-                    .scope_level = 1,
-                    .is_reexport = false,
-                    .member_type_params = ext.type_params,
-                    .member_type_args = ext_args,
-                });
-            }
-        }
-    }
-
-    /// 收集指定接收者类型（自身成员、继承链成员及当前文件 `VisibleExtendIndex` 扩展成员）中匹配名称的候选列表。
+    /// 收集指定接收者类型中匹配名称的成员或运算符候选（委托 `MemberLookup.collect`）。
     /// 返回切片借用自 `self.scratch`，在当前声明项检查结束前有效，调用者不得释放。
-    fn collectMemberCandidates(
+    pub fn collectMemberCandidates(
         self: *ItemChecker,
         recv_ty: TypeId,
         member_name: InternedId,
         operators_only: bool,
     ) PlatformError![]const EarlyCandidate {
-        const db = self.db;
-        const scratch = self.scratch.allocator();
-        var list: std.ArrayListUnmanaged(EarlyCandidate) = .empty;
-        var seen: std.AutoHashMapUnmanaged(DefId, void) = .empty;
+        return self.collectMemberCandidatesWithKind(recv_ty, member_name, operators_only, false);
+    }
 
-        const addFromDef = struct {
-            /// 将指定容器声明中匹配名称的成员追加至候选列表并去重，同时记录该容器在接收者类型下的泛型映射。
-            fn call(
-                db_in: *Database,
-                alloc: std.mem.Allocator,
-                out: *std.ArrayListUnmanaged(EarlyCandidate),
-                visited: *std.AutoHashMapUnmanaged(DefId, void),
-                owner_def: DefId,
-                name: InternedId,
-                ops_only: bool,
-                type_params: []const ids.TypeParamRef,
-                type_args: TypeListId,
-            ) std.mem.Allocator.Error!void {
-                const oe = db_in.getDef(owner_def) catch return;
-                for (oe.members) |m_def| {
-                    const me = db_in.getDef(m_def) catch continue;
-                    if (me.name != name) continue;
-                    if (ops_only and !me.flags.is_operator) continue;
-                    if (visited.contains(m_def)) continue;
-                    try visited.put(alloc, m_def, {});
-                    try out.append(alloc, .{
-                        .ref = .{ .def = m_def },
-                        .scope_level = 1,
-                        .is_reexport = false,
-                        .member_type_params = type_params,
-                        .member_type_args = type_args,
-                    });
-                }
-            }
-        }.call;
-
-        switch (db.types.get(recv_ty)) {
-            .class_this => |def_id| {
-                const targs_id: TypeListId = if (db.nominalHeaderOf(def_id)) |nh| blk: {
-                    if (nh.type_params.len == 0) break :blk TypeListId.empty;
-                    const buf = try db.gpa.alloc(TypeId, nh.type_params.len);
-                    defer db.gpa.free(buf);
-                    for (nh.type_params, 0..) |tp, i| buf[i] = try db.types.intern(.{ .type_param = tp });
-                    break :blk try db.types.internList(buf);
-                } else |_| TypeListId.empty;
-                const as_nom = try db.types.intern(.{ .nominal = .{ .def = def_id, .args = targs_id } });
-                return self.collectMemberCandidates(as_nom, member_name, operators_only);
+    /// 按接收者类型与是否为类型名接收者统一收集成员或运算符候选（委托 `MemberLookup.collect`）。
+    /// 返回切片借用自 `self.scratch`，在当前声明项检查结束前有效，调用者不得释放。
+    pub fn collectMemberCandidatesWithKind(
+        self: *ItemChecker,
+        recv_ty: TypeId,
+        member_name: InternedId,
+        operators_only: bool,
+        is_type_name: bool,
+    ) PlatformError![]const EarlyCandidate {
+        const recv = (try member_lookup.receiverFromType(self.db, recv_ty, is_type_name)) orelse return &.{};
+        return member_lookup.collect(
+            self.db,
+            self.scratch.allocator(),
+            &self.resolve_data.visible_extends,
+            .{
+                .receiver = recv,
+                .name = member_name,
+                .operators_only = operators_only,
+                .file = self.global_item.file,
             },
-            .nominal => |nom| {
-                try addFromDef(db, scratch, &list, &seen, nom.def, member_name, operators_only, typeParamsOf(db, nom.def), nom.args);
-                // 沿继承链收集父类与接口成员，并纳入各父类型自身的可见 extend 成员（含接口的 extend 实现）
-                const supers = try subtype_mod.collectAllSupertypes(db, db.gpa, self.global_item.file, recv_ty);
-                defer db.gpa.free(supers);
-                for (supers) |st| {
-                    if (st == recv_ty) continue;
-                    if (db.types.get(st) != .nominal) continue;
-                    const sup_nom = db.types.get(st).nominal;
-                    try addFromDef(db, scratch, &list, &seen, sup_nom.def, member_name, operators_only, typeParamsOf(db, sup_nom.def), sup_nom.args);
-                    try self.appendExtendMemberCandidates(
-                        &list,
-                        &seen,
-                        self.resolve_data.visible_extends.getForNominal(sup_nom.def),
-                        st,
-                        TypeListId.empty,
-                        member_name,
-                        operators_only,
-                    );
-                }
-                // 收集当前文件可见的接收者自身 extend 成员
-                try self.appendExtendMemberCandidates(
-                    &list,
-                    &seen,
-                    self.resolve_data.visible_extends.getForNominal(nom.def),
-                    recv_ty,
-                    TypeListId.empty,
-                    member_name,
-                    operators_only,
-                );
-            },
-            .prim => |pk| {
-                try self.appendExtendMemberCandidates(
-                    &list,
-                    &seen,
-                    self.resolve_data.visible_extends.getForPrim(pk),
-                    null,
-                    TypeListId.empty,
-                    member_name,
-                    operators_only,
-                );
-            },
-            .cpointer, .raw_array, .varray, .func => {
-                const builtin_target = subtype_mod.builtinExtendTargetOf(db, recv_ty) orelse return list.items;
-                try self.appendExtendMemberCandidates(
-                    &list,
-                    &seen,
-                    self.resolve_data.visible_extends.getForBuiltin(builtin_target),
-                    recv_ty,
-                    TypeListId.empty,
-                    member_name,
-                    operators_only,
-                );
-            },
-            .type_param => |tp| {
-                const bounds = try subtype_mod.getTypeParamUpperBounds(db, db.gpa, tp);
-                defer db.gpa.free(bounds);
-                for (bounds) |bty| {
-                    const sub_cands = try self.collectMemberCandidates(bty, member_name, operators_only);
-                    for (sub_cands) |sc| {
-                        if (sc.ref == .def and !seen.contains(sc.ref.def)) {
-                            try seen.put(scratch, sc.ref.def, {});
-                            try list.append(scratch, sc);
-                        }
-                    }
-                }
-            },
-            else => {},
-        }
-        return list.items;
+        );
     }
 
     /// 检查 `if` 表达式（含 `if-let`、省略 `else` 固定为 `Unit` 与多分支 `computeJoin`）。
@@ -4436,6 +4475,26 @@ pub const ItemChecker = struct {
                     try self.emitDiag(b.range, .err, "局部变量声明缺少类型标注或初始化表达式");
                 }
                 try self.checkPattern(b.pattern, var_ty);
+                if (b.pattern.* == .binding) {
+                    const pkey: common.HirKey = .{ .item = self.global_item.item, .hir = b.pattern.binding.id };
+                    for (self.resolve_data.locals) |loc| {
+                        if (!common.HirKey.eql(loc.decl_key, pkey)) continue;
+                        const loc_idx = loc.id.idx;
+                        if (b.init) |ie| {
+                            const dom = const_domain_mod.evalDomain(self, ie, var_ty);
+                            if (dom != .unknown) {
+                                try self.const_domain.values.put(db.gpa, loc_idx, dom);
+                            } else {
+                                self.const_domain.invalidate(loc_idx);
+                            }
+                            if (ie.* == .array_lit) {
+                                try self.const_domain.array_lens.put(db.gpa, loc_idx, ie.array_lit.elements.len);
+                            }
+                        } else {
+                            self.const_domain.invalidate(loc_idx);
+                        }
+                    }
+                }
                 self.setNodeType(b.id, var_ty);
                 return TypeInterner.unit_ty;
             },
@@ -4468,8 +4527,12 @@ pub const ItemChecker = struct {
 
         try self.bindFuncParamTypes(f.params, sig);
         if (f.body) |body| {
-            const prev_unsafe = self.enterCallableBody(std.mem.indexOfScalar(common.Modifier, f.modifiers, .unsafe) != null);
-            defer self.unsafe_depth = prev_unsafe;
+            const is_unsafe = std.mem.indexOfScalar(common.Modifier, f.modifiers, .unsafe) != null;
+            const is_const = std.mem.indexOfScalar(common.Modifier, f.modifiers, .const_) != null;
+            const nested_frame = CallableFrame.forNestedCallable(self.frame, .nested_func, is_unsafe, is_const);
+            const prev_frame = self.frame;
+            self.frame = &nested_frame;
+            defer self.frame = prev_frame;
             const ret_ty = if (sig != null and sig.?.explicit_ret != null)
                 try self.checkCallableBody(body, sig.?.explicit_ret.?)
             else blk: {
@@ -4522,8 +4585,9 @@ pub const ItemChecker = struct {
 
     /// 获取当前封闭名义类型或 `extend` 的 `This` 类型。
     fn enclosingSelfType(self: *ItemChecker) PlatformError!TypeId {
+        if (self.frame.self_ty) |st| return st;
         const db = self.db;
-        const enc = self.enclosing_nominal orelse return TypeInterner.err_ty;
+        const enc = self.frame.owner orelse return TypeInterner.err_ty;
         const entry = db.getDef(enc) catch return TypeInterner.err_ty;
         if (entry.kind == .extend_) {
             const ps = try db.packageState(enc.pkg);
@@ -4543,7 +4607,7 @@ pub const ItemChecker = struct {
     /// 判定重载候选中是否存在当前封闭类型（含 `extend` 目标）的无接收者成员，
     /// 供无限定成员调用补充隐式接收者类型。
     fn hasEnclosingMemberCandidate(self: *ItemChecker, cands: []const EarlyCandidate) PlatformError!bool {
-        const enc = self.enclosing_nominal orelse return false;
+        const enc = self.frame.owner orelse return false;
         const self_ty = try self.enclosingSelfType();
         const target_def: ?DefId = if (self_ty != TypeInterner.err_ty and self.db.types.get(self_ty) == .nominal)
             self.db.types.get(self_ty).nominal.def
@@ -4565,7 +4629,7 @@ pub const ItemChecker = struct {
     /// 获取当前封闭类的直接父类类型（仅当封闭类型为 `class` 且存在 `class` 直接父类时合法）。
     fn enclosingSuperType(self: *ItemChecker) PlatformError!TypeId {
         const db = self.db;
-        const enc = self.enclosing_nominal orelse return TypeInterner.err_ty;
+        const enc = self.frame.owner orelse return TypeInterner.err_ty;
         const enc_entry = db.getDef(enc) catch return TypeInterner.err_ty;
         if (enc_entry.kind != .class_) return TypeInterner.err_ty;
         const nh = db.nominalHeaderOf(enc) catch return TypeInterner.err_ty;
@@ -4833,8 +4897,13 @@ pub const ItemChecker = struct {
                     if (s.explicit_ret) |er| try self.checkDeclVisibilityExposure(def_id, er, f.range);
                 }
                 if (f.body) |body| {
-                    const prev_unsafe = self.enterCallableBody(self.defIsUnsafe(def_id));
-                    defer self.unsafe_depth = prev_unsafe;
+                    const is_const = self.defIsConst(def_id);
+                    const fn_frame = CallableFrame.forTopCallable(.func, def_id, self.defIsUnsafe(def_id), is_const);
+                    const prev_frame = self.frame;
+                    self.frame = &fn_frame;
+                    defer self.frame = prev_frame;
+                    self.const_domain.clear();
+                    if (is_const) try const_rules_mod.checkConstBodyNoVar(self, body);
                     const ret = if (sig != null and sig.?.explicit_ret != null)
                         try self.checkCallableBody(body, sig.?.explicit_ret.?)
                     else blk: {
@@ -4877,6 +4946,11 @@ pub const ItemChecker = struct {
             },
             .main => |m| {
                 try self.bindFuncParamTypes(m.params, null);
+                const main_is_unsafe = if (def_opt) |d| self.defIsUnsafe(d) else std.mem.indexOfScalar(common.Modifier, m.modifiers, .unsafe) != null;
+                const main_frame = CallableFrame.forTopCallable(.main, def_opt, main_is_unsafe, false);
+                const prev_frame = self.frame;
+                self.frame = &main_frame;
+                defer self.frame = prev_frame;
                 if (m.ret_type) |rt| {
                     const rty = self.resolve_data.resolved_types.get(.{ .item = item_id, .hir = rt.id() }) orelse TypeInterner.unit_ty;
                     _ = try self.checkCallableBody(m.body, rty);
@@ -4885,8 +4959,14 @@ pub const ItemChecker = struct {
                 }
             },
             .binding => |b| try self.checkBindingItem(&b, null),
-            .class => |c| if (def_opt) |d| try self.checkContainerMembers(d, c.members),
-            .struct_ => |s| if (def_opt) |d| try self.checkContainerMembers(d, s.members),
+            .class => |c| if (def_opt) |d| {
+                try const_rules_mod.checkContainerConstRules(self, d, .class_, c.members);
+                try self.checkContainerMembers(d, c.members);
+            },
+            .struct_ => |s| if (def_opt) |d| {
+                try const_rules_mod.checkContainerConstRules(self, d, .struct_, s.members);
+                try self.checkContainerMembers(d, s.members);
+            },
             .enum_ => |e| if (def_opt) |d| try self.checkContainerMembers(d, e.members),
             .interface => |i| if (def_opt) |d| try self.checkContainerMembers(d, i.members),
             .extend_ => |ex| if (def_opt) |d| try self.checkContainerMembers(d, ex.members),
@@ -4902,9 +4982,16 @@ pub const ItemChecker = struct {
 
     /// 检查容器声明内部全部成员的方法体、构造器体、属性访问器与字段初始化表达式。
     fn checkContainerMembers(self: *ItemChecker, owner_def: DefId, members: []const common.HirItem) PlatformError!void {
-        const prev_enc = self.enclosing_nominal;
-        self.enclosing_nominal = owner_def;
-        defer self.enclosing_nominal = prev_enc;
+        const container_frame = CallableFrame.forContainer(owner_def, null);
+        const prev_frame = self.frame;
+        self.frame = &container_frame;
+        defer self.frame = prev_frame;
+        const self_ty_resolved = try self.enclosingSelfType();
+        const self_ty_opt: ?TypeId = if (self_ty_resolved != TypeInterner.err_ty) self_ty_resolved else null;
+        const container_frame_with_ty = CallableFrame.forContainer(owner_def, self_ty_opt);
+        self.frame = &container_frame_with_ty;
+
+        try flow_mod.checkContainerInitRules(self.db, &self.diagnostics, self.arena, self.global_item.file, owner_def, members);
 
         const item_id = self.global_item.item;
         for (members, 0..) |*mem, m_idx| {
@@ -4912,6 +4999,7 @@ pub const ItemChecker = struct {
             const m_def = findDefForMember(self.pkg_state, self.global_item.file, item_id, @intCast(m_idx));
             switch (mem.*) {
                 .func => |f| {
+                    try operators_mod.checkOperatorDecl(self.db, &self.diagnostics, self.arena, self.global_item.file, owner_def, &f, m_def);
                     const sig = if (m_def) |md| self.db.callableHeaderSig(.{ .def = md }) catch null else null;
                     try self.bindFuncParamTypes(f.params, sig);
                     if (m_def) |md| {
@@ -4920,13 +5008,19 @@ pub const ItemChecker = struct {
                             if (s.explicit_ret) |er| try self.checkDeclVisibilityExposure(md, er, f.range);
                         }
                     }
-                    const prev_mut_method = self.in_mut_method;
-                    self.in_mut_method = if (m_def) |md| (if (self.db.getDef(md)) |de| de.flags.is_mut else |_| false) else false;
-                    defer self.in_mut_method = prev_mut_method;
+                    const m_entry = if (m_def) |md| self.db.getDef(md) catch null else null;
+                    const is_static = if (m_entry) |de| de.flags.is_static else std.mem.indexOfScalar(common.Modifier, f.modifiers, .static) != null;
+                    const is_mut = if (m_entry) |de| de.flags.is_mut else std.mem.indexOfScalar(common.Modifier, f.modifiers, .mut) != null;
+                    const is_const = if (m_entry) |de| de.flags.is_const else std.mem.indexOfScalar(common.Modifier, f.modifiers, .const_) != null;
+                    const is_unsafe = if (m_entry) |de| de.flags.is_unsafe else std.mem.indexOfScalar(common.Modifier, f.modifiers, .unsafe) != null;
 
                     if (f.body) |body| {
-                        const prev_unsafe = self.enterCallableBody(if (m_def) |md| self.defIsUnsafe(md) else false);
-                        defer self.unsafe_depth = prev_unsafe;
+                        const m_frame = CallableFrame.forMemberCallable(.method, m_def, owner_def, self_ty_opt, is_static, is_mut, is_const, is_unsafe);
+                        const saved = self.frame;
+                        self.frame = &m_frame;
+                        defer self.frame = saved;
+                        self.const_domain.clear();
+                        if (is_const) try const_rules_mod.checkConstBodyNoVar(self, body);
                         const ret = if (sig != null and sig.?.explicit_ret != null)
                             try self.checkCallableBody(body, sig.?.explicit_ret.?)
                         else blk: {
@@ -4975,48 +5069,71 @@ pub const ItemChecker = struct {
                 .init => |in| {
                     const sig = if (m_def) |md| self.db.callableHeaderSig(.{ .def = md }) catch null else null;
                     try self.bindFuncParamTypes(in.params, sig);
-                    const is_static_init = if (m_def) |md| (if (self.db.getDef(md)) |de| de.flags.is_static else |_| false) else false;
-                    const prev_ctor = self.in_ctor;
-                    const prev_static_ctor = self.in_static_ctor;
-                    self.in_ctor = true;
-                    self.in_static_ctor = is_static_init;
-                    defer {
-                        self.in_ctor = prev_ctor;
-                        self.in_static_ctor = prev_static_ctor;
-                    }
-                    const prev_unsafe = self.enterCallableBody(if (m_def) |md| self.defIsUnsafe(md) else false);
-                    defer self.unsafe_depth = prev_unsafe;
+                    const m_entry = if (m_def) |md| self.db.getDef(md) catch null else null;
+                    const is_static_init = if (m_entry) |de| de.flags.is_static else std.mem.indexOfScalar(common.Modifier, in.modifiers, .static) != null;
+                    const is_const = if (m_entry) |de| de.flags.is_const else std.mem.indexOfScalar(common.Modifier, in.modifiers, .const_) != null;
+                    const is_unsafe = if (m_entry) |de| de.flags.is_unsafe else std.mem.indexOfScalar(common.Modifier, in.modifiers, .unsafe) != null;
+                    const ctor_frame = CallableFrame.forMemberCallable(
+                        if (is_static_init) .static_init else .init,
+                        m_def,
+                        owner_def,
+                        self_ty_opt,
+                        is_static_init,
+                        false,
+                        is_const,
+                        is_unsafe,
+                    );
+                    const saved = self.frame;
+                    self.frame = &ctor_frame;
+                    defer self.frame = saved;
+                    self.const_domain.clear();
+                    if (is_const) try const_rules_mod.checkConstBodyNoVar(self, in.body);
                     _ = try self.checkCallableBody(in.body, TypeInterner.unit_ty);
                 },
                 .primary_ctor => |pc| {
                     const sig = if (m_def) |md| self.db.callableHeaderSig(.{ .def = md }) catch null else null;
                     try self.bindFuncParamTypes(pc.params, sig);
-                    const prev_ctor = self.in_ctor;
-                    const prev_static_ctor = self.in_static_ctor;
-                    self.in_ctor = true;
-                    self.in_static_ctor = false;
-                    defer {
-                        self.in_ctor = prev_ctor;
-                        self.in_static_ctor = prev_static_ctor;
-                    }
-                    const prev_unsafe = self.enterCallableBody(if (m_def) |md| self.defIsUnsafe(md) else false);
-                    defer self.unsafe_depth = prev_unsafe;
+                    const m_entry = if (m_def) |md| self.db.getDef(md) catch null else null;
+                    const is_const = if (m_entry) |de| de.flags.is_const else std.mem.indexOfScalar(common.Modifier, pc.modifiers, .const_) != null;
+                    const is_unsafe = if (m_entry) |de| de.flags.is_unsafe else std.mem.indexOfScalar(common.Modifier, pc.modifiers, .unsafe) != null;
+                    const pctor_frame = CallableFrame.forMemberCallable(.primary_ctor, m_def, owner_def, self_ty_opt, false, false, is_const, is_unsafe);
+                    const saved = self.frame;
+                    self.frame = &pctor_frame;
+                    defer self.frame = saved;
+                    self.const_domain.clear();
+                    if (is_const) try const_rules_mod.checkConstBodyNoVar(self, pc.body);
                     _ = try self.checkCallableBody(pc.body, TypeInterner.unit_ty);
                 },
                 .finalizer => |fin| {
                     try self.bindFuncParamTypes(fin.params, null);
-                    const prev_unsafe = self.enterCallableBody(false);
-                    defer self.unsafe_depth = prev_unsafe;
+                    const fin_frame = CallableFrame.forMemberCallable(.finalizer, m_def, owner_def, self_ty_opt, false, false, false, false);
+                    const saved = self.frame;
+                    self.frame = &fin_frame;
+                    defer self.frame = saved;
                     _ = try self.checkCallableBody(fin.body, TypeInterner.unit_ty);
                 },
                 .prop => |p| {
                     const pty = if (m_def) |md| try self.db.propTypeOf(md) else TypeInterner.err_ty;
                     if (m_def) |md| try self.checkDeclVisibilityExposure(md, pty, p.range);
-                    const prev_mut_method = self.in_mut_method;
-                    self.in_mut_method = if (m_def) |md| (if (self.db.getDef(md)) |de| de.flags.is_mut else |_| false) else false;
-                    defer self.in_mut_method = prev_mut_method;
+                    const m_entry = if (m_def) |md| self.db.getDef(md) catch null else null;
+                    const is_static = if (m_entry) |de| de.flags.is_static else std.mem.indexOfScalar(common.Modifier, p.modifiers, .static) != null;
+                    const is_mut = if (m_entry) |de| de.flags.is_mut else std.mem.indexOfScalar(common.Modifier, p.modifiers, .mut) != null;
                     for (p.accessors) |acc| {
-                        if (std.mem.eql(u8, acc.name.text, "get")) {
+                        const is_get = std.mem.eql(u8, acc.name.text, "get");
+                        const acc_frame = CallableFrame.forMemberCallable(
+                            if (is_get) .prop_get else .prop_set,
+                            m_def,
+                            owner_def,
+                            self_ty_opt,
+                            is_static,
+                            is_mut,
+                            false,
+                            false,
+                        );
+                        const saved = self.frame;
+                        self.frame = &acc_frame;
+                        defer self.frame = saved;
+                        if (is_get) {
                             _ = try self.checkCallableBody(acc.body, pty);
                         } else {
                             for (acc.params) |param| {
@@ -5030,7 +5147,19 @@ pub const ItemChecker = struct {
                         }
                     }
                 },
-                .binding => |b| try self.checkBindingItem(&b, @intCast(m_idx)),
+                .binding => |b| {
+                    const is_static = std.mem.indexOfScalar(common.Modifier, b.modifiers, .static) != null;
+                    const is_const = b.kind == .const_ or std.mem.indexOfScalar(common.Modifier, b.modifiers, .const_) != null;
+                    if (is_static) {
+                        const sf_frame = CallableFrame.forStaticFieldInit(owner_def, self_ty_opt, is_const);
+                        const saved = self.frame;
+                        self.frame = &sf_frame;
+                        defer self.frame = saved;
+                        try self.checkBindingItem(&b, @intCast(m_idx));
+                    } else {
+                        try self.checkBindingItem(&b, @intCast(m_idx));
+                    }
+                },
                 else => {},
             }
         }
@@ -5174,7 +5303,6 @@ pub fn inferFuncReturnType(db: *Database, def_id: DefId) PlatformError!TypeId {
 
     var checker = try ItemChecker.init(db, tmp_arena.allocator(), .{ .file = file, .item = item_id }, resolve_data, pkg_state, &lowered.lowered_items[item_id.index()]);
     defer checker.deinit();
-    checker.enclosing_nominal = entry.owner;
 
     const top = package_mod.unwrapMacroItem(lowered.lowered_items[item_id.index()].item);
     const fn_item: ?*const common.FuncItem = switch (origin) {
@@ -5189,8 +5317,11 @@ pub fn inferFuncReturnType(db: *Database, def_id: DefId) PlatformError!TypeId {
     const sig = db.callableHeaderSig(.{ .def = def_id }) catch null;
     try checker.bindFuncParamTypes(f.params, sig);
     const body = f.body orelse return TypeInterner.unit_ty;
-    const prev_unsafe = checker.enterCallableBody(entry.flags.is_unsafe);
-    defer checker.unsafe_depth = prev_unsafe;
+    const infer_frame = if (entry.owner) |owner_def|
+        CallableFrame.forMemberCallable(.method, def_id, owner_def, null, entry.flags.is_static, entry.flags.is_mut, entry.flags.is_const, entry.flags.is_unsafe)
+    else
+        CallableFrame.forTopCallable(.func, def_id, entry.flags.is_unsafe, entry.flags.is_const);
+    checker.frame = &infer_frame;
     return checker.synthCallableBody(body);
 }
 
@@ -5211,7 +5342,14 @@ pub fn inferVarType(db: *Database, def_id: DefId) PlatformError!TypeId {
 
     var checker = try ItemChecker.init(db, tmp_arena.allocator(), .{ .file = bv.file, .item = bv.item }, resolve_data, pkg_state, &lowered.lowered_items[bv.item.index()]);
     defer checker.deinit();
-    checker.enclosing_nominal = entry.owner;
+    const var_frame = if (entry.owner) |owner_def|
+        (if (entry.flags.is_static)
+            CallableFrame.forStaticFieldInit(owner_def, null, entry.flags.is_const)
+        else
+            CallableFrame.forContainer(owner_def, null))
+    else
+        context_mod.root_frame;
+    checker.frame = &var_frame;
 
     const top = package_mod.unwrapMacroItem(lowered.lowered_items[bv.item.index()].item);
     const b_item = if (bv.member_idx) |midx|

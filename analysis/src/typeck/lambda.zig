@@ -11,6 +11,7 @@ const file_state_mod = @import("../db/FileState.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const solver_mod = @import("solver.zig");
 const subtype_mod = @import("subtype.zig");
+const context_mod = @import("Context.zig");
 const package_mod = @import("../resolve/package.zig");
 const when_mod = @import("../platform/When.zig");
 
@@ -82,6 +83,18 @@ pub fn checkLambda(
         try checker.emitDiag(lam.range, .err, "Lambda 表达式形参个数与期望函数类型不匹配");
     }
 
+    const lam_frame = context_mod.CallableFrame.forNestedCallable(checker.frame, .lambda, false, false);
+    const prev_frame = checker.frame;
+    const prev_cfunc_range = checker.cfunc_lambda_range;
+    checker.frame = &lam_frame;
+    if (t_data.func.is_cfunc) {
+        checker.cfunc_lambda_range = lam.range;
+    }
+    defer {
+        checker.frame = prev_frame;
+        checker.cfunc_lambda_range = prev_cfunc_range;
+    }
+
     const tgt_ret = t_data.func.ret;
     const body_ret = if (tgt_ret == TypeInterner.quest_ty)
         try checker.synthCallableBody(lam.body)
@@ -136,6 +149,11 @@ pub fn synthLambda(
             idx += 1;
         }
     }
+
+    const lam_frame = context_mod.CallableFrame.forNestedCallable(checker.frame, .lambda, false, false);
+    const prev_frame = checker.frame;
+    checker.frame = &lam_frame;
+    defer checker.frame = prev_frame;
 
     const ret_ty = try checker.synthCallableBody(lam.body);
     const param_list = try db.types.internList(final_params[0..idx]);

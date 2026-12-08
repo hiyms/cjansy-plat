@@ -26,6 +26,7 @@ const scope_view_mod = @import("../view/ScopeView.zig");
 const queries_mod = @import("../view/Queries.zig");
 const when_config_mod = @import("../platform/WhenConfig.zig");
 const when_mod = @import("../platform/When.zig");
+const decl_check_mod = @import("../decl/Check.zig");
 const macro_mod = @import("../macro/Provider.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
 
@@ -46,7 +47,7 @@ const PackageId = ids.PackageId;
 const PackageIndexProvider = preload_mod.PackageIndexProvider;
 const PackageInterner = string_interner_mod.PackageInterner;
 const PackageState = pkg_state_mod.PackageState;
-const PlatformError = file_state_mod.PlatformError;
+pub const PlatformError = file_state_mod.PlatformError;
 const ScopeView = scope_view_mod.ScopeView;
 const StringInterner = string_interner_mod.StringInterner;
 const SymbolRef = ids.SymbolRef;
@@ -118,11 +119,34 @@ pub const InferredDep = struct {
     kind: enum(u8) { return_ty, var_ty },
 };
 
+/// 产出形态；决定是否执行可执行入口 `main` 缺失检查。
+pub const OutputKind = enum(u8) {
+    exe,
+    lib,
+    macro_pkg,
+};
+
+/// 模块与包入口配置。
+pub const ModuleSpec = struct {
+    /// 模块名，用于校验同源集合中 `package` 头的根段一致。
+    name: ?[]const u8 = null,
+    /// 依赖包源码目录；只作配置载体，扫描与登记由工具层执行。
+    import_paths: []const []const u8 = &.{},
+    /// 目标包全名过滤；为 `null` 时检查登记的全部工作区包。
+    package: ?[]const u8 = null,
+    /// 本次产出形态；决定是否检查 `main` 缺失。
+    output_kind: OutputKind = .exe,
+};
+
 /// `Database` 初始化配置。
 pub const DatabaseConfig = struct {
     target: TargetConfig = .{},
     /// `@When` 条件编译求值配置：默认取值与逐文件覆盖。
     when: when_config_mod.Config = .{},
+    /// 模块与包产出配置。
+    module: ModuleSpec = .{},
+    /// 宏包编译模式（`--compile-macro`）：跳过宏调用展开与 `main` 入口检查。
+    compile_macro: bool = false,
     /// 启用的 feature 总表；为 `null` 时使用 `common.features.default_set`。
     ///
     /// 非 `null` 时这份总表完全替代默认总表（默认的 `hw/rune_literal` 也不再生效）。
@@ -136,6 +160,14 @@ pub const DatabaseConfig = struct {
     type_interner_gc_threshold: u32 = 131072,
     /// 宏展开提供方；为 `null` 时宏调用保持未展开并产生诊断。
     macro: ?macro_mod.Provider = null,
+};
+
+/// 预编译声明视图缓存条目。
+pub const PreloadView = struct {
+    /// 视图文件句柄。
+    file: common.FileId,
+    /// 声明名在视图文本中的字节区间。
+    name_range: common.TextRange,
 };
 
 /// 面向 LSP、格式化与静态检查平台的增量按需语义分析数据库。
@@ -180,6 +212,11 @@ pub const Database = struct {
     /// 类型别名展开三色缓存（拦截循环 `type A = B; type B = A`）。
     type_alias_cache: std.AutoHashMapUnmanaged(DefId, InferState) = .empty,
 
+    /// `DefId` 到声明视图的缓存。
+    preload_views: std.AutoHashMapUnmanaged(DefId, PreloadView) = .empty,
+    /// 视图文件到 `DefId` 的反向索引；未绑定 `DefId` 时为 `null`。
+    preload_view_files: std.AutoHashMapUnmanaged(common.FileId, ?DefId) = .empty,
+
     /// 递增修订版本号，标记工作区发生过修改，避免同一查询周期内重复遍历 `inferred_deps`。
     revision: u64 = 0,
 
@@ -204,6 +241,7 @@ pub const Database = struct {
         errdefer db.deinit();
 
         try db.mountStdCore();
+        try db.installBuiltinTypeDocs();
         _ = try builtin_catalog_mod.install(&db);
         return db;
     }
@@ -237,12 +275,41 @@ pub const Database = struct {
         self.active_infer_chain.deinit(self.gpa);
         self.cyclic_inferred_defs.deinit(self.gpa);
         self.type_alias_cache.deinit(self.gpa);
+        self.preload_views.deinit(self.gpa);
+        self.preload_view_files.deinit(self.gpa);
 
         self.types.deinit();
         self.pkg_interner.deinit();
         self.strings.deinit();
         self.source.deinit();
         self.* = undefined;
+    }
+
+    /// 安装编译器内建基础类型的默认文档注释；与 `std.core` 来源无关。
+    pub fn installBuiltinTypeDocs(self: *Database) PlatformError!void {
+        const pairs = [_]struct { ids.PrimKind, []const u8 }{
+            .{ .int8, "8 位有符号整数类型（范围 -128 至 127）。" },
+            .{ .int16, "16 位有符号整数类型（范围 -32768 至 32767）。" },
+            .{ .int32, "32 位有符号整数类型。" },
+            .{ .int64, "64 位有符号整数类型，也是无后缀整数字面量的默认类型。" },
+            .{ .int_native, "与目标平台指针位宽一致的有符号整数类型。" },
+            .{ .uint8, "8 位无符号整数类型（范围 0 至 255）。" },
+            .{ .uint16, "16 位无符号整数类型（范围 0 至 65535）。" },
+            .{ .uint32, "32 位无符号整数类型。" },
+            .{ .uint64, "64 位无符号整数类型。" },
+            .{ .uint_native, "与目标平台指针位宽一致的无符号整数类型。" },
+            .{ .float16, "IEEE 754 半精度（16 位）浮点类型。" },
+            .{ .float32, "IEEE 754 单精度（32 位）浮点类型。" },
+            .{ .float64, "IEEE 754 双精度（64 位）浮点类型，也是无后缀浮点字面量的默认类型。" },
+            .{ .rune, "表示单个 Unicode 码点的字符类型。" },
+            .{ .bool_, "布尔逻辑类型，取值为 true 或 false。" },
+            .{ .unit, "仅包含唯一取值 () 的单元类型。" },
+            .{ .nothing, "所有类型的底类型，表示不会正常返回的发散表达式。" },
+            .{ .cstring, "C 互操作空终止字节字符串类型。" },
+        };
+        for (pairs) |pair| {
+            self.types.setPrimDoc(pair[0], try self.strings.intern(pair[1]));
+        }
     }
 
     /// 挂载 `std.core`（优先调用外部 `preload_provider`，否则使用内置最小引导包）。
@@ -396,6 +463,16 @@ pub const Database = struct {
         }
 
         // 2. 先预留并更新全部非预编译包的世代号，再无失败地销毁全部 PackageState 与反向依赖图
+        var preloaded: std.ArrayListUnmanaged(PackageId) = .empty;
+        defer preloaded.deinit(self.gpa);
+        if (self.config.preload_provider) |prov| {
+            var ensure_it = self.packages.iterator();
+            while (ensure_it.next()) |kv| {
+                if (!kv.value_ptr.*.is_preloaded) continue;
+                if (!prov.vtable.hasPackage(prov.ptr, self, kv.key_ptr.*)) continue;
+                try preloaded.append(self.gpa, kv.key_ptr.*);
+            }
+        }
         try self.pkg_generations.ensureUnusedCapacity(self.gpa, @intCast(self.packages.count()));
         var pkg_it = self.packages.iterator();
         while (pkg_it.next()) |kv| {
@@ -422,7 +499,16 @@ pub const Database = struct {
 
         // 4. 重新挂载 std.core、重新绑定核心 KnownDefs 并重装内置目录（内置目录随包销毁，按固定 DefId 重建）
         try self.mountStdCore();
+        try self.installBuiltinTypeDocs();
         _ = try builtin_catalog_mod.install(self);
+
+        // 重新挂载其余预编译包：按包路径段数升序减少递归深度；Provider 仍是权威版本。
+        std.mem.sort(PackageId, preloaded.items, self, struct {
+            fn lessThan(db: *Database, a: PackageId, b: PackageId) bool {
+                return db.pkg_interner.getPackage(a).segments.len < db.pkg_interner.getPackage(b).segments.len;
+            }
+        }.lessThan);
+        for (preloaded.items) |pkg| _ = try self.packageState(pkg);
 
         // 5. 基础类型已重建，逐个文件推展开（合成源已在第 1 步全部销毁）
         var prepare: std.ArrayListUnmanaged(common.FileId) = .empty;
@@ -497,8 +583,11 @@ pub const Database = struct {
         try self.invalidatePackageDecls(pkg);
         // 写路径负责推进展开：读路径（`resolve`/`packageState`/`typeCheckItem`）只消费已准备好的结果。
         try self.ensureExpansions(fid);
-        // 新文件声明了宏：同包其它文件的「宏定义与宏调用同包」判定发生变化，逐个重算展开。
-        if (try self.fileDeclaresMacro(fid)) try self.refreshSamePackageExpansions(pkg, fid);
+        // 新文件声明了宏：刷新同包其它文件的同包判定，并刷新跨包中存在未解析宏调用的文件（避免文件登记顺序影响宏解析）。
+        if (try self.fileDeclaresMacro(fid)) {
+            try self.refreshSamePackageExpansions(pkg, fid);
+            try self.refreshCrossPackageMacroCallers(pkg);
+        }
         self.revision +%= 1;
     }
 
@@ -530,8 +619,29 @@ pub const Database = struct {
         var it = self.source.iterator();
         while (it.next()) |entry| {
             if (self.source.expansionOrigin(entry.id) != null) continue;
+            if (self.isPreloadViewFile(entry.id)) continue;
             if (common.FileId.eql(entry.id, skip)) continue;
             if ((try self.packageOfFile(entry.id)) != pkg) continue;
+            try files.append(self.gpa, entry.id);
+        }
+        for (files.items) |fid| {
+            const fs = self.file_states.get(fid) orelse continue;
+            fs.expanded_version = null;
+            try self.ensureExpansions(fid);
+        }
+    }
+
+    /// 刷新其它包中存在未解析宏调用（或等待宏包登记）的源文件展开，消除多文件登记顺序敏感性。
+    fn refreshCrossPackageMacroCallers(self: *Database, macro_pkg: PackageId) PlatformError!void {
+        var files: std.ArrayListUnmanaged(common.FileId) = .empty;
+        defer files.deinit(self.gpa);
+        var it = self.source.iterator();
+        while (it.next()) |entry| {
+            if (self.source.expansionOrigin(entry.id) != null) continue;
+            if (self.isPreloadViewFile(entry.id)) continue;
+            if ((try self.packageOfFile(entry.id)) == macro_pkg) continue;
+            const fs = self.file_states.get(entry.id) orelse continue;
+            if (fs.macro_calls.len == 0) continue;
             try files.append(self.gpa, entry.id);
         }
         for (files.items) |fid| {
@@ -594,6 +704,39 @@ pub const Database = struct {
         return out.toOwnedSlice(alloc);
     }
 
+    /// 登记预编译声明视图文件：内容已由 `View` 生成，作为 `FileType.Header` 只读文件挂载。
+    ///
+    /// 不触发包级失效、不推进包归属、不改变 `std_core_source_pending`。
+    pub fn addPreloadViewFile(self: *Database, text: []const u8) PlatformError!common.FileId {
+        const fid = try self.source.addReadOnlyView(text, .{ .typ = .Header });
+        errdefer self.source.remove(fid) catch {};
+
+        const fs = try self.createFileState(fid);
+        errdefer {
+            _ = self.file_states.fetchRemove(fid);
+            fs.deinit();
+            self.gpa.destroy(fs);
+        }
+        fs.last_pkg = null;
+        fs.last_decl_fp = null;
+        try self.ensureExpansions(fid);
+        errdefer self.destroyExpansions(fid) catch {};
+
+        try self.preload_view_files.put(self.gpa, fid, null);
+        return fid;
+    }
+
+    /// 查询 `def` 已登记的声明视图文件；未登记时返回 `null`。
+    pub fn preloadViewFileId(self: *const Database, def: DefId) ?common.FileId {
+        const view = self.preload_views.get(def) orelse return null;
+        return view.file;
+    }
+
+    /// 判定文件是否为预编译声明视图。
+    pub inline fn isPreloadViewFile(self: *const Database, file: common.FileId) bool {
+        return self.preload_view_files.contains(file);
+    }
+
     /// 移除文件，清理其推导缓存、文件状态并对受影响包及其传递下游包执行失效。
     ///
     /// 合成源走 `destroySyntheticFile`：它的文件状态、`expansion_index` 条目与源槽位必须一起移除，
@@ -605,6 +748,9 @@ pub const Database = struct {
     /// 与新增/编辑一侧一样刷新它们的展开。
     pub fn removeFile(self: *Database, file: common.FileId) PlatformError!void {
         const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        if (self.preload_view_files.fetchRemove(file)) |kv| {
+            if (kv.value) |def| _ = self.preload_views.remove(def);
+        }
         const old_pkg = fs.last_pkg;
         if (old_pkg) |op| {
             self.purgeFileInferredCaches(op, file);
@@ -941,6 +1087,9 @@ pub const Database = struct {
     ///
     /// 合成源归属调用点文件所属的包。
     pub fn packageOfFile(self: *Database, file: common.FileId) PlatformError!PackageId {
+        if (self.source.get(file)) |f| {
+            if (f.kind == .view) return error.InvalidFileId;
+        }
         if (self.source.expansionOrigin(file)) |origin| return self.packageOfFile(origin.file);
         const lowered = try self.lower(file);
         if (lowered.hir_file.package) |ph| {
@@ -1033,9 +1182,30 @@ pub const Database = struct {
     fn hasSourceFilesFor(self: *Database, pkg: PackageId) PlatformError!bool {
         var it = self.source.iterator();
         while (it.next()) |entry| {
+            if (self.isPreloadViewFile(entry.id)) continue;
             if ((try self.packageOfFile(entry.id)) == pkg) return true;
         }
         return false;
+    }
+
+    /// 获取单文件声明级检查结果（修饰符、声明形态与内置注解校验）；返回切片借用自
+    /// `FileQueryState.ast_hir_arena`，随文件版本失效，调用者不得释放。
+    pub fn declCheck(self: *Database, file: common.FileId) PlatformError![]const common.Diagnostic {
+        const lowered = try self.lower(file);
+        const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        if (fs.decl_diagnostics) |cached| return cached;
+        const diags = try decl_check_mod.checkFile(
+            fs.ast_hir_arena.allocator(),
+            file,
+            &lowered.hir_file,
+            .{
+                .features = self.config.features orelse common.features.default_set,
+                .module_name = self.config.module.name,
+                .is_macro_expansion = self.source.expansionOrigin(file) != null,
+            },
+        );
+        fs.decl_diagnostics = diags;
+        return diags;
     }
 
     /// 获取单文件词法早绑定产物 `FileResolveData`；返回指针借用自 `FileQueryState.sema_arena`，调用者不得释放。
@@ -1046,6 +1216,14 @@ pub const Database = struct {
         const rd = try file_resolve_mod.resolveFile(self, file);
         fs.resolve_data = rd;
         return rd;
+    }
+
+    /// 查询名义类型的成员模型 `NominalModel`（只读查询，结果随所属 `PackageState` 缓存并销毁）。
+    /// 返回指针借用自所属 `PackageState.arena`，调用者不得释放。
+    pub fn nominalModel(self: *Database, def: DefId) PlatformError!?*const pkg_state_mod.NominalModel {
+        const ps = try self.packageState(def.pkg);
+        if (ps.generation != def.pkg_gen) return error.InvalidDefId;
+        return ps.nominal_models.get(def.idx);
     }
 
     /// 校验 `def.pkg_gen` 与 `def.idx` 后返回只读 `DefEntry`；借用自所属 `PackageState.arena`，调用者不得释放。
@@ -1302,6 +1480,7 @@ pub const Database = struct {
 
     /// 定位单文件字节位置 `offset` 处的最内层词法作用域视图 `ScopeView`。
     pub fn scopeAt(self: *Database, file: common.FileId, offset: u32) PlatformError!?ScopeView {
+        if (self.isPreloadViewFile(file)) return null;
         const rd = try self.resolve(file);
         const s = rd.scopeAt(offset) orelse return null;
         return .{
