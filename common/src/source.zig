@@ -190,6 +190,18 @@ pub const Source = struct {
         return self.addInternal(.expansion, origin, null, text, extra);
     }
 
+    /// 登记只读声明视图文件：无磁盘路径、内容复制一份、不可编辑、不可转为工作区。
+    ///
+    /// 返回的 `FileId` 与普通文件一样可被 `content`/`parse`/`lower` 查询。
+    /// `extra` 与其它文件一样被深拷贝。
+    pub fn addReadOnlyView(
+        self: *Source,
+        text: []const u8,
+        extra: FileExtraInfo,
+    ) Error!FileId {
+        return self.addInternal(.view, null, null, text, extra);
+    }
+
     /// 合成源的来源记录；不是合成源时返回 `null`。
     ///
     /// 返回值中的 `macro_name` 借用自文件 `arena`，在文件删除之前有效。
@@ -313,7 +325,7 @@ pub const Source = struct {
     /// 合成源没有磁盘来源，不可转为工作区文件，返回 `error.ReadOnlyFile`。
     pub fn openForEdit(self: *Source, id: FileId) Error!void {
         const f = try self.getOrError(id);
-        if (f.kind == .expansion) return error.ReadOnlyFile;
+        if (f.kind == .expansion or f.kind == .view) return error.ReadOnlyFile;
         f.kind = .workspace;
     }
 
@@ -321,7 +333,7 @@ pub const Source = struct {
     /// 同一路径返回同一个 FileId 与当前内存内容。合成源保持合成源身份不变。
     pub fn freeze(self: *Source, id: FileId) Error!void {
         const f = try self.getOrError(id);
-        if (f.kind == .expansion) return;
+        if (f.kind == .expansion or f.kind == .view) return;
         f.kind = .external;
     }
 
@@ -785,4 +797,22 @@ test "合成源不进入路径索引且禁止编辑" {
     try source.freeze(id);
     try std.testing.expectEqual(FileKind.expansion, source.get(id).?.kind);
     try std.testing.expect(source.expansionOrigin(caller) == null);
+}
+
+test "声明视图无路径且保持只读" {
+    const gpa = std.testing.allocator;
+    var source = Source.init(gpa);
+    defer source.deinit();
+
+    const id = try source.addReadOnlyView("class A {\n}\n", .{ .typ = .Header });
+    const f = source.get(id).?;
+    try std.testing.expectEqual(FileKind.view, f.kind);
+    try std.testing.expect(f.path == null);
+    try std.testing.expectEqual(FileType.Header, f.extra.typ);
+    try std.testing.expectEqualStrings("class A {\n}\n", try source.content(id));
+
+    try std.testing.expectError(error.ReadOnlyFile, source.applyEdit(id, .{ .range = .{ .start = 0, .end = 0 }, .new_text = "x" }));
+    try std.testing.expectError(error.ReadOnlyFile, source.openForEdit(id));
+    try source.freeze(id);
+    try std.testing.expectEqual(FileKind.view, source.get(id).?.kind);
 }

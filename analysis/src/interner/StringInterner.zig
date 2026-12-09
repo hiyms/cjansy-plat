@@ -5,7 +5,6 @@
 //! 全局字符串驻留池与模块/包路径前缀树。
 
 const std = @import("std");
-const common = @import("common");
 const ids = @import("../ids.zig");
 
 const InternedId = ids.InternedId;
@@ -17,7 +16,7 @@ const PackageId = ids.PackageId;
 /// 仅用于驻留标识符、包路径段、组织名与文档注释正文；不得将每次编辑临时拼装的动态诊断消息写入驻留池。
 pub const StringInterner = struct {
     gpa: std.mem.Allocator,
-    arena: common.ChunkArena,
+    arena: std.heap.ArenaAllocator,
     map: std.StringHashMapUnmanaged(InternedId) = .empty,
     strings: std.ArrayListUnmanaged([]const u8) = .empty,
 
@@ -48,6 +47,18 @@ pub const StringInterner = struct {
         return id;
     }
 
+    /// 驻留借用切片并返回稳定句柄；不复制文本，`text` 必须存活到 `StringInterner.deinit`。
+    ///
+    /// 同一文本已存在时返回既有句柄，不改变其所有权来源。
+    pub fn internStatic(self: *StringInterner, text: []const u8) std.mem.Allocator.Error!InternedId {
+        if (self.map.get(text)) |existing| return existing;
+        const id = InternedId.fromIndex(@intCast(self.strings.items.len));
+        try self.strings.ensureUnusedCapacity(self.gpa, 1);
+        try self.map.put(self.gpa, text, id);
+        self.strings.appendAssumeCapacity(text);
+        return id;
+    }
+
     /// 只读查找已驻留文本；不存在返回 `null`。
     pub fn lookup(self: *const StringInterner, text: []const u8) ?InternedId {
         return self.map.get(text);
@@ -57,7 +68,6 @@ pub const StringInterner = struct {
     pub inline fn get(self: *const StringInterner, id: InternedId) []const u8 {
         return self.strings.items[id.index()];
     }
-
     /// 返回当前已驻留的字符串总数。
     pub inline fn count(self: *const StringInterner) usize {
         return self.strings.items.len;
@@ -105,7 +115,7 @@ const ChildKey = struct {
 /// 维护模块与包路径前缀树，提供 `O(1)` 父包查询与子包前缀判定。
 pub const PackageInterner = struct {
     gpa: std.mem.Allocator,
-    arena: common.ChunkArena,
+    arena: std.heap.ArenaAllocator,
     modules: std.ArrayListUnmanaged(ModuleInfo) = .empty,
     packages: std.ArrayListUnmanaged(PackageInfo) = .empty,
     root_map: std.AutoHashMapUnmanaged(RootKey, PackageId) = .empty,
@@ -310,4 +320,20 @@ test "PackageInterner 模块隔离与父子包关系判定" {
     try std.testing.expectEqual(PackageRelation.unrelated, pkgs.relation(p_a, p_org1_a));
     try std.testing.expect(pkgs.isSameOrSubPackage(p_abc, p_ab));
     try std.testing.expect(!pkgs.isSameOrSubPackage(p_ab, p_abc));
+}
+
+test "internStatic 去重且不释放借用文本" {
+    const gpa = std.testing.allocator;
+    var strings = StringInterner.init(gpa);
+
+    const borrowed = try gpa.dupe(u8, "borrowed-text");
+    const a = try strings.internStatic(borrowed);
+    const b = try strings.intern("borrowed-text");
+    try std.testing.expectEqual(a, b);
+    try std.testing.expectEqualStrings("borrowed-text", strings.get(a));
+
+    strings.deinit();
+    // deinit 不得释放借用字节；否则这里与测试分配器会报告非法释放。
+    try std.testing.expectEqualStrings("borrowed-text", borrowed);
+    gpa.free(borrowed);
 }

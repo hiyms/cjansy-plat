@@ -332,31 +332,6 @@ pub fn bootstrapBuiltinCore(db: *Database) PlatformError!void {
         }
     }.call;
 
-    // 预填基础类型默认文档注释
-    const prim_doc_pairs = [_]struct { PrimKind, []const u8 }{
-        .{ .int8, "8 位有符号整数类型（范围 -128 至 127）。" },
-        .{ .int16, "16 位有符号整数类型（范围 -32768 至 32767）。" },
-        .{ .int32, "32 位有符号整数类型。" },
-        .{ .int64, "64 位有符号整数类型，也是无后缀整数字面量的默认类型。" },
-        .{ .int_native, "与目标平台指针位宽一致的有符号整数类型。" },
-        .{ .uint8, "8 位无符号整数类型（范围 0 至 255）。" },
-        .{ .uint16, "16 位无符号整数类型（范围 0 至 65535）。" },
-        .{ .uint32, "32 位无符号整数类型。" },
-        .{ .uint64, "64 位无符号整数类型。" },
-        .{ .uint_native, "与目标平台指针位宽一致的无符号整数类型。" },
-        .{ .float16, "IEEE 754 半精度（16 位）浮点类型。" },
-        .{ .float32, "IEEE 754 单精度（32 位）浮点类型。" },
-        .{ .float64, "IEEE 754 双精度（64 位）浮点类型，也是无后缀浮点字面量的默认类型。" },
-        .{ .rune, "表示单个 Unicode 码点的字符类型。" },
-        .{ .bool_, "布尔逻辑类型，取值为 true 或 false。" },
-        .{ .unit, "仅包含唯一取值 () 的单元类型。" },
-        .{ .nothing, "所有类型的底类型，表示不会正常返回的发散表达式。" },
-        .{ .cstring, "C 互操作空终止字节字符串类型。" },
-    };
-    for (prim_doc_pairs) |pair| {
-        db.types.setPrimDoc(pair[0], try db.strings.intern(pair[1]));
-    }
-
     // 注册 std.core 核心名义类型
     const any_def = try addNominal(db, a, &defs_buf, state, .interface_, "Any", "仓颉所有类型默认实现的顶层接口。", &.{}, &.{});
     const any_ty = try db.types.intern(.{ .nominal = .{ .def = any_def, .args = .empty } });

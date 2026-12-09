@@ -5,7 +5,6 @@
 //! 全局规范化类型驻留池、内建类型文档表与已知标准库声明句柄表。
 
 const std = @import("std");
-const common = @import("common");
 const ids = @import("../ids.zig");
 
 const DefId = ids.DefId;
@@ -286,7 +285,7 @@ pub const TypeInterner = struct {
     pub const cstring_ty: TypeId = .fromIndex(21);
 
     gpa: std.mem.Allocator,
-    arena: common.ChunkArena,
+    arena: std.heap.ArenaAllocator,
     types: std.ArrayListUnmanaged(TypeData) = .empty,
     type_map: std.HashMapUnmanaged(TypeData, TypeId, TypeDataContext, std.hash_map.default_max_load_percentage) = .empty,
     lists: std.ArrayListUnmanaged([]const TypeId) = .empty,

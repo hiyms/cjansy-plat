@@ -5,7 +5,6 @@
 //! 单个文件的表示：内容缓冲、附加信息、换行缓存、两个内存池，以及文件的可编辑性。
 
 const std = @import("std");
-const ChunkArena = @import("../heap/ChunkArena.zig").ChunkArena;
 const Edit = @import("Edit.zig");
 const FileId = @import("FileId.zig").FileId;
 const LineIndex = @import("LineIndex.zig").LineIndex;
@@ -105,9 +104,10 @@ pub const FileType = enum { Source, Header };
 
 /// 文件的可编辑性。
 ///
-/// 三类文件的存储形状完全相同，差别只在于 `Source.applyEdits` 的入口检查，因此工作区
-/// 与外部文件相互转换只需要修改一个字段，不需要重建内容或丢弃换行缓存。合成源没有
-/// 磁盘来源，只由 `Source.addExpansion` 创建，内容在删除之前不变。
+/// 四类文件的存储形状完全相同，差别只在于 `Source.applyEdits` 的入口检查，因此工作区
+/// 与外部文件相互转换只需要修改一个字段，不需要重建内容或丢弃换行缓存。合成源与声明
+/// 视图没有磁盘来源，只由 `Source.addExpansion` / `Source.addReadOnlyView` 创建，在删除之前
+/// 不可编辑、内容不变。
 pub const FileKind = enum {
     /// 工作区文件，允许应用 Edit。
     workspace,
@@ -115,6 +115,8 @@ pub const FileKind = enum {
     external,
     /// 宏展开产物构成的合成源，内容由 `Source.addExpansion` 给定，禁止编辑。
     expansion,
+    /// 预编译声明视图：无磁盘路径、只读、不参与包归属。
+    view,
 };
 
 /// 合成源的来源记录：哪个调用点、哪个宏、同一文件内的第几次展开。
@@ -152,11 +154,11 @@ pub const File = struct {
     /// 换行缓存，与 `text` 一同维护。
     line_index: LineIndex = .{},
     /// 文件内部使用的内存池，创建文件时建立，删除文件时整体释放。编辑不会清空。
-    arena: ChunkArena,
+    arena: std.heap.ArenaAllocator,
     /// 供平台使用者读取的内存池，创建文件时建立，删除文件时整体释放。
     ///
     /// 写入之后的值在文件存续期间不再更改，编辑不会清空。
-    contract_arena: ChunkArena,
+    contract_arena: std.heap.ArenaAllocator,
 
     /// 当前文本。切片在使用期间只读；再次编辑之后需要重新取得。
     pub fn content(self: *const File) []const u8 {

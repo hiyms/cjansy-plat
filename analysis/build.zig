@@ -87,5 +87,25 @@ pub fn build(b: *std.Build) void {
         const tool = b.addExecutable(.{ .name = "project_check", .root_module = tool_mod });
         tool.root_module.link_libc = true;
         b.installArtifact(tool);
+
+        // 预编译索引生成器：按 manifest 或单包参数写出索引文件。
+        const preload_tool_mod = b.createModule(.{
+            .root_source_file = b.path("src/tools/gen_preload.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "analysis", .module = mod },
+                .{ .name = "analysis_macro", .module = macro_mod },
+                .{ .name = "common", .module = common_dep.module("common") },
+                .{ .name = "frontend", .module = frontend_dep.module("frontend") },
+            },
+        });
+        const preload_tool = b.addExecutable(.{ .name = "gen_preload", .root_module = preload_tool_mod });
+        preload_tool.root_module.link_libc = true;
+        b.installArtifact(preload_tool);
+
+        const preload_tool_tests = b.addTest(.{ .root_module = preload_tool_mod });
+        const run_preload_tool_tests = b.addRunArtifact(preload_tool_tests);
+        test_step.dependOn(&run_preload_tool_tests.step);
     }
 }
