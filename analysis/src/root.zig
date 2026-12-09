@@ -4912,9 +4912,342 @@ const FixedProductProvider = struct {
 pub const macro_provider = @import("macro/Provider.zig");
 pub const macro_expansion = @import("macro/Expansion.zig");
 
+test "quickfix：未定义标识符补具名导入并消除诊断" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/dep/lib.cj", "package dep\npublic func helper() {}\n", .{});
+    const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f() { helper() }\n", .{});
+    const diags = try db.allDiagnostics(gpa, app);
+    defer gpa.free(diags);
+    const target = try findQuickFixDiag(diags, "sema_undeclared_identifier");
+
+    const schemes = try db.quickFix(gpa, target);
+    defer freeQuickFix(gpa, schemes);
+    try std.testing.expectEqual(@as(usize, 1), schemes.len);
+    try std.testing.expectEqualStrings("import dep.helper\n", schemes[0][0].new_text);
+
+    try db.updateFile(app, schemes[0]);
+    const after = try db.allDiagnostics(gpa, app);
+    defer gpa.free(after);
+    try std.testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "quickfix：不成立的导入删除整行并消除诊断" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const app = try db.addWorkspaceFile("/app/main.cj", "package app\nimport no.such.pkg.*\nfunc f() {}\n", .{});
+    const diags = try db.allDiagnostics(gpa, app);
+    defer gpa.free(diags);
+    const target = try findQuickFixDiag(diags, "sema_import_package_unresolved");
+
+    const schemes = try db.quickFix(gpa, target);
+    defer freeQuickFix(gpa, schemes);
+    try std.testing.expectEqual(@as(usize, 1), schemes.len);
+
+    try db.updateFile(app, schemes[0]);
+    const after = try db.allDiagnostics(gpa, app);
+    defer gpa.free(after);
+    try std.testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "quickfix：接口成员经分派补齐实现并消除诊断" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/ext/lib.cj", "package ext\npublic interface I {\n    func take(): Unit\n}\n", .{});
+    const app = try db.addWorkspaceFile("/app/main.cj", "package app\nimport ext.I\npublic class C <: I {}\n", .{});
+    const diags = try db.allDiagnostics(gpa, app);
+    defer gpa.free(diags);
+    const target = try findQuickFixDiag(diags, "sema_interface_member_must_be_implemented");
+
+    const schemes = try db.quickFix(gpa, target);
+    defer freeQuickFix(gpa, schemes);
+    try std.testing.expectEqual(@as(usize, 1), schemes.len);
+    try std.testing.expectEqual(@as(usize, 1), schemes[0].len);
+    try std.testing.expect(std.mem.indexOf(u8, schemes[0][0].new_text, "public func take(): Unit {}") != null);
+
+    try db.updateFile(app, schemes[0]);
+    const after = try db.allDiagnostics(gpa, app);
+    defer gpa.free(after);
+    try std.testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "quickfix：无修复规则与不可编辑文件返回空方案" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f() { let x: Int64 = 1; let y: String = x }\n", .{});
+    const diags = try db.allDiagnostics(gpa, app);
+    defer gpa.free(diags);
+    const type_diag = try findQuickFixDiag(diags, "sema_type_mismatch");
+    const type_schemes = try db.quickFix(gpa, type_diag);
+    defer freeQuickFix(gpa, type_schemes);
+    try std.testing.expectEqual(@as(usize, 0), type_schemes.len);
+
+    const null_schemes = try db.quickFix(gpa, .{
+        .id = null,
+        .file = app,
+        .range = .{ .start = 0, .end = 0 },
+        .severity = .err,
+        .source = .typeck,
+        .message = "",
+    });
+    defer freeQuickFix(gpa, null_schemes);
+    try std.testing.expectEqual(@as(usize, 0), null_schemes.len);
+
+    const external = try db.addExternalFile("/dep/lib.cj", "package dep\nimport no.such.pkg.*\n", .{});
+    const external_schemes = try db.quickFix(gpa, .{
+        .id = "sema_import_package_unresolved",
+        .file = external,
+        .range = .{ .start = 0, .end = 0 },
+        .severity = .err,
+        .source = .name_res,
+        .message = "",
+    });
+    defer freeQuickFix(gpa, external_schemes);
+    try std.testing.expectEqual(@as(usize, 0), external_schemes.len);
+}
+
+test "quickfix：调用方分配器与数据库分配器不同也按合同释放" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var db = try Database.init(arena.allocator(), .{});
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/dep/lib.cj", "package dep\npublic func helper() {}\n", .{});
+    const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f() { helper() }\n", .{});
+    const diags = try db.allDiagnostics(gpa, app);
+    defer gpa.free(diags);
+    const target = try findQuickFixDiag(diags, "sema_undeclared_identifier");
+
+    const schemes = try db.quickFix(gpa, target);
+    defer freeQuickFix(gpa, schemes);
+    try std.testing.expectEqual(@as(usize, 1), schemes.len);
+    try std.testing.expectEqualStrings("import dep.helper\n", schemes[0][0].new_text);
+}
+
+test "quickfix：两个方案分别应用都能消除诊断" {
+    const gpa = std.testing.allocator;
+    const src = "package app\nfunc f() {\n    func helpe() {}\n    helper()\n}\n";
+    for (0..2) |which| {
+        var db = try Database.init(gpa, .{});
+        defer db.deinit();
+        _ = try db.addWorkspaceFile("/dep/lib.cj", "package dep\npublic func helper() {}\n", .{});
+        const app = try db.addWorkspaceFile("/app/main.cj", src, .{});
+        const diags = try db.allDiagnostics(gpa, app);
+        defer gpa.free(diags);
+        const target = try findQuickFixDiag(diags, "sema_undeclared_identifier");
+
+        const schemes = try db.quickFix(gpa, target);
+        defer freeQuickFix(gpa, schemes);
+        try std.testing.expectEqual(@as(usize, 2), schemes.len);
+        try std.testing.expectEqualStrings("import dep.helper\n", schemes[0][0].new_text);
+        try std.testing.expectEqualStrings("helpe", schemes[1][0].new_text);
+        try std.testing.expectEqual(target.range.start, schemes[1][0].range.start);
+        try std.testing.expectEqual(target.range.end, schemes[1][0].range.end);
+
+        try db.updateFile(app, schemes[which]);
+        const after = try db.allDiagnostics(gpa, app);
+        defer gpa.free(after);
+        try std.testing.expectEqual(@as(usize, 0), after.len);
+    }
+}
+
+test "quickfix：导入当前包自身的声明被删除整行" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const app = try db.addWorkspaceFile("/app/main.cj", "package app\nimport app.*\nfunc f() {}\n", .{});
+    const diags = try db.allDiagnostics(gpa, app);
+    defer gpa.free(diags);
+    const target = try findQuickFixDiag(diags, "sema_package_import_self");
+
+    const schemes = try db.quickFix(gpa, target);
+    defer freeQuickFix(gpa, schemes);
+    try std.testing.expectEqual(@as(usize, 1), schemes.len);
+
+    try db.updateFile(app, schemes[0]);
+    try std.testing.expectEqualStrings("package app\nfunc f() {}\n", try db.fileContent(app));
+    const after = try db.allDiagnostics(gpa, app);
+    defer gpa.free(after);
+    try std.testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "quickfix：不可导入的包声明被删除整行" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/dep/lib.cj", "internal package org.dep\npublic func helper() {}\n", .{});
+    const app = try db.addWorkspaceFile("/app/main.cj", "package app\nimport org.dep.*\nfunc f() {}\n", .{});
+    const diags = try db.allDiagnostics(gpa, app);
+    defer gpa.free(diags);
+    const target = try findQuickFixDiag(diags, "sema_import_package_inaccessible");
+
+    const schemes = try db.quickFix(gpa, target);
+    defer freeQuickFix(gpa, schemes);
+    try std.testing.expectEqual(@as(usize, 1), schemes.len);
+
+    try db.updateFile(app, schemes[0]);
+    try std.testing.expectEqualStrings("package app\nfunc f() {}\n", try db.fileContent(app));
+    const after = try db.allDiagnostics(gpa, app);
+    defer gpa.free(after);
+    try std.testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "quickfix：非抽象类补齐继承的抽象成员" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/app/base.cj",
+        "package app\npublic abstract class Base {\n    public abstract func value(): Int64\n}\n",
+        .{},
+    );
+    const app = try db.addWorkspaceFile("/app/impl.cj", "package app\npublic class C <: Base {}\n", .{});
+    const diags = try db.allDiagnostics(gpa, app);
+    defer gpa.free(diags);
+    const target = try findQuickFixDiag(diags, "sema_class_need_abstract_modifier_or_func_need_impl");
+
+    const schemes = try db.quickFix(gpa, target);
+    defer freeQuickFix(gpa, schemes);
+    try std.testing.expectEqual(@as(usize, 1), schemes.len);
+    try std.testing.expect(std.mem.indexOf(u8, schemes[0][0].new_text, "public func value(): Int64 {") != null);
+
+    try db.updateFile(app, schemes[0]);
+    const after = try db.allDiagnostics(gpa, app);
+    defer gpa.free(after);
+    try std.testing.expectEqual(@as(usize, 0), after.len);
+}
+
+test "quickfix：包间循环导入的诊断被删除" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const dep = try db.addWorkspaceFile("/dep/lib.cj", "package dep\nimport app.*\npublic func helper() {}\n", .{});
+    const app = try db.addWorkspaceFile("/app/main.cj", "package app\nimport dep.*\nfunc f() {}\n", .{});
+
+    // 循环诊断可能随包构建次序落在任一侧，两个文件都要找。
+    var target: ?common.Diagnostic = null;
+    for ([_]common.FileId{ app, dep }) |fid| {
+        const diags = try db.allDiagnostics(gpa, fid);
+        defer gpa.free(diags);
+        for (diags) |item| {
+            const id = item.id orelse continue;
+            if (!std.mem.eql(u8, id, "sema_import_cycle")) continue;
+            target = item;
+            break;
+        }
+        if (target != null) break;
+    }
+    const cycle_diag = target orelse return error.MissingExpectedDiagnostic;
+
+    const schemes = try db.quickFix(gpa, cycle_diag);
+    defer freeQuickFix(gpa, schemes);
+    try std.testing.expectEqual(@as(usize, 1), schemes.len);
+    try db.updateFile(cycle_diag.file, schemes[0]);
+
+    for ([_]common.FileId{ app, dep }) |fid| {
+        const after = try db.allDiagnostics(gpa, fid);
+        defer gpa.free(after);
+        for (after) |item| {
+            const id = item.id orelse continue;
+            try std.testing.expect(!std.mem.eql(u8, id, "sema_import_cycle"));
+        }
+    }
+}
+
+test "quickfix：非法输入返回空外层切片" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f() {}\n", .{});
+    const content = try db.fileContent(app);
+
+    const unknown = try db.quickFix(gpa, .{
+        .id = "no_such_rule",
+        .file = app,
+        .range = .{ .start = 0, .end = 0 },
+        .severity = .err,
+        .source = .typeck,
+        .message = "",
+    });
+    defer freeQuickFix(gpa, unknown);
+    try std.testing.expectEqual(@as(usize, 0), unknown.len);
+
+    const invalid_file = try db.quickFix(gpa, .{
+        .id = "sema_undeclared_identifier",
+        .file = common.FileId.invalid,
+        .range = .{ .start = 0, .end = 0 },
+        .severity = .err,
+        .source = .name_res,
+        .message = "",
+    });
+    defer freeQuickFix(gpa, invalid_file);
+    try std.testing.expectEqual(@as(usize, 0), invalid_file.len);
+
+    const reversed = try db.quickFix(gpa, .{
+        .id = "sema_undeclared_identifier",
+        .file = app,
+        .range = .{ .start = 5, .end = 2 },
+        .severity = .err,
+        .source = .name_res,
+        .message = "",
+    });
+    defer freeQuickFix(gpa, reversed);
+    try std.testing.expectEqual(@as(usize, 0), reversed.len);
+
+    const out_of_bounds = try db.quickFix(gpa, .{
+        .id = "sema_undeclared_identifier",
+        .file = app,
+        .range = .{ .start = 0, .end = @intCast(content.len + 10) },
+        .severity = .err,
+        .source = .name_res,
+        .message = "",
+    });
+    defer freeQuickFix(gpa, out_of_bounds);
+    try std.testing.expectEqual(@as(usize, 0), out_of_bounds.len);
+}
+
+/// 在诊断列表里按 `id` 查找第一条诊断（仅用于 quickfix 端到端用例）。
+fn findQuickFixDiag(diags: []const common.Diagnostic, id: []const u8) !common.Diagnostic {
+    for (diags) |item| {
+        const value = item.id orelse continue;
+        if (std.mem.eql(u8, value, id)) return item;
+    }
+    return error.MissingExpectedDiagnostic;
+}
+
+/// 按 `new_text`、方案切片、外层切片的次序逐层释放 quickfix 结果。
+fn freeQuickFix(gpa: std.mem.Allocator, schemes: [][]common.Edit) void {
+    for (schemes) |edits| {
+        for (edits) |edit| gpa.free(edit.new_text);
+        gpa.free(edits);
+    }
+    gpa.free(schemes);
+}
+
 test {
     _ = diag.Specs;
     _ = decl.Check;
     _ = macro_provider;
     _ = macro_expansion;
+    _ = @import("fix/QuickFix.zig");
+    _ = @import("fix/Text.zig");
+    _ = @import("fix/Imports.zig");
+    _ = @import("fix/Schemes.zig");
+    _ = @import("fix/ImportFixes.zig");
+    _ = @import("fix/NameFixes.zig");
+    _ = @import("fix/ImplFixes.zig");
 }

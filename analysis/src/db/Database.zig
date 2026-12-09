@@ -24,6 +24,7 @@ const syntax_node_mod = @import("../view/SyntaxNode.zig");
 const symbol_view_mod = @import("../view/SymbolView.zig");
 const scope_view_mod = @import("../view/ScopeView.zig");
 const queries_mod = @import("../view/Queries.zig");
+const fix_mod = @import("../fix/QuickFix.zig");
 const when_config_mod = @import("../platform/WhenConfig.zig");
 const when_mod = @import("../platform/When.zig");
 const decl_check_mod = @import("../decl/Check.zig");
@@ -1525,6 +1526,19 @@ pub const Database = struct {
         file: common.FileId,
     ) PlatformError![]common.Diagnostic {
         return queries_mod.allDiagnostics(self, alloc, file);
+    }
+
+    /// 按诊断生成可选修复方案集合。
+    ///
+    /// 外层切片是候选方案，每个方案是一组可整批应用的编辑；外层为空表示没有可用方案。
+    /// 返回的外层切片、方案切片与每个 `new_text` 都由 `alloc` 分配，调用者按
+    /// `edit.new_text`、方案切片、外层切片的次序逐层释放。
+    pub fn quickFix(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        diagnostic: common.Diagnostic,
+    ) PlatformError![][]common.Edit {
+        return fix_mod.quickFix(self, alloc, diagnostic);
     }
 };
 
