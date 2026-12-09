@@ -3526,12 +3526,12 @@ pub const ItemChecker = struct {
                                 if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
                                 return TypeInterner.err_ty;
                             }
-                            if (p.segments.len == 2 and try self.isTypeReceiverSymbol(sym0)) {
-                                call_recv_kind = .type_name;
-                            } else if (p.segments.len == 2 and !p.segments[0].name.is_raw and
+                            if (p.segments.len == 2 and !p.segments[0].name.is_raw and
                                 (std.mem.eql(u8, p.segments[0].name.text, "this") or std.mem.eql(u8, p.segments[0].name.text, "super")))
                             {
                                 call_recv_kind = .this_or_super;
+                            } else if (p.segments.len == 2 and try self.isTypeReceiverSymbol(sym0)) {
+                                call_recv_kind = .type_name;
                             } else {
                                 call_recv_kind = .instance;
                                 call_recv_expr = c.callee;
