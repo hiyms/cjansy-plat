@@ -47,6 +47,7 @@ const usage =
     \\  --runtime-lib <路径>        CJ Runtime 动态库
     \\  --worker <路径>             macro-rt worker 可执行文件
     \\  --deny-warnings             存在 warning 时失败
+    \\  --allow-source-diagnostics  源码诊断不阻止生成，仅校验冻结类型
     \\  --allow-unexpanded-macros   允许非内置宏未展开
     \\  --verify                    生成后在新的 Database 中加载并比对符号表
     \\  --verify-only               只校验已有文件，不写输出
@@ -67,6 +68,7 @@ const Options = struct {
     runtime_lib: ?[]const u8 = null,
     worker: ?[]const u8 = null,
     deny_warnings: bool = false,
+    allow_source_diagnostics: bool = false,
     allow_unexpanded_macros: bool = false,
     verify: bool = false,
     verify_only: bool = false,
@@ -90,6 +92,7 @@ const Manifest = struct {
     runtime_lib: ?[]const u8 = null,
     worker: ?[]const u8 = null,
     allow_unexpanded_macros: bool = false,
+    allow_source_diagnostics: bool = false,
     deny_warnings: bool = false,
 };
 
@@ -218,6 +221,8 @@ fn parseArgs(gpa: std.mem.Allocator, args: anytype) !Options {
             opts.worker = try gpa.dupe(u8, args.next() orelse return error.ConfigError);
         } else if (std.mem.eql(u8, arg, "--deny-warnings")) {
             opts.deny_warnings = true;
+        } else if (std.mem.eql(u8, arg, "--allow-source-diagnostics")) {
+            opts.allow_source_diagnostics = true;
         } else if (std.mem.eql(u8, arg, "--allow-unexpanded-macros")) {
             opts.allow_unexpanded_macros = true;
         } else if (std.mem.eql(u8, arg, "--verify")) {
@@ -1001,7 +1006,7 @@ fn generateBundle(
         def_start += @intCast(ps.defs.len);
     }
 
-    try checkDiagnostics(&db, run, target_files.items, opts.deny_warnings);
+    try checkDiagnostics(&db, run, target_files.items, opts.deny_warnings, opts.allow_source_diagnostics);
     try checkMacroAbsence(&db, run, target_files.items, slots, opts.allow_unexpanded_macros, opts.macro_libs.items.len > 0);
     try validateStdCore(&db, slots);
 
@@ -1202,6 +1207,7 @@ fn runTool(run: std.mem.Allocator, io: Io, opts: *const Options) !void {
     }
 
     const deny_warnings = opts.deny_warnings or if (manifest) |m| m.deny_warnings else false;
+    const allow_source_diagnostics = opts.allow_source_diagnostics or if (manifest) |m| m.allow_source_diagnostics else false;
     const allow_unexpanded = opts.allow_unexpanded_macros or if (manifest) |m| m.allow_unexpanded_macros else false;
 
     // 任务共享的命令行选项复制到单个 View。
@@ -1210,6 +1216,7 @@ fn runTool(run: std.mem.Allocator, io: Io, opts: *const Options) !void {
     effective.runtime_lib = runtime_lib;
     effective.worker = worker;
     effective.deny_warnings = deny_warnings;
+    effective.allow_source_diagnostics = allow_source_diagnostics;
     effective.allow_unexpanded_macros = allow_unexpanded;
 
     for (tasks.items) |task| {
@@ -1391,13 +1398,14 @@ fn checkDiagnostics(
     run: std.mem.Allocator,
     files: []const common.FileId,
     deny_warnings: bool,
+    allow_source_diagnostics: bool,
 ) !void {
     var failed = false;
     for (files) |fid| {
         const diags = try analysis.queries.allDiagnostics(db, run, fid);
         for (diags) |diag| {
             if (diag.severity == .err or (deny_warnings and diag.severity == .warning)) {
-                failed = true;
+                if (!allow_source_diagnostics) failed = true;
                 const pos = db.positionOf(fid, diag.range.start) catch null;
                 std.debug.print("诊断: {s}:{d}:{d}: {s}\n", .{
                     db.source.get(fid).?.path orelse "<view>",
@@ -1413,7 +1421,7 @@ fn checkDiagnostics(
         const ps = try db.packageState(pkg);
         for (ps.diagnostics) |diag| {
             if (diag.severity == .err or (deny_warnings and diag.severity == .warning)) {
-                failed = true;
+                if (!allow_source_diagnostics) failed = true;
                 std.debug.print("包诊断: {s}\n", .{diag.message});
             }
         }
@@ -1495,6 +1503,13 @@ fn buildIntermediate(encoder: *Encoder) !void {
         for (ps.defs, 0..) |entry, local_idx| {
             const local: u32 = @intCast(local_idx);
             const global = slot.def_start + local;
+            errdefer {
+                const pkg_name = encoder.db.packageFullName(encoder.gpa, slot.pkg) catch "<unknown>";
+                std.debug.print("编码失败: 包 {s} 声明 {s}\n", .{
+                    pkg_name,
+                    encoder.db.strings.get(entry.name),
+                });
+            }
             switch (entry.kind) {
                 .macro_, .builtin_type => return error.ConfigError,
                 .prop => {
@@ -2497,7 +2512,7 @@ test "有错误的源码拒绝生成" {
     );
     const pkg = try db.packageOfFile(fid);
     _ = try db.packageState(pkg);
-    try std.testing.expectError(error.ConfigError, checkDiagnostics(&db, run, &.{fid}, false));
+    try std.testing.expectError(error.ConfigError, checkDiagnostics(&db, run, &.{fid}, false, false));
 }
 
 test "多包同文件成员索引与跨包定义引用" {
