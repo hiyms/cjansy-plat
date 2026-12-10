@@ -277,6 +277,98 @@ fn singleView(alloc: std.mem.Allocator, view: SymbolView) ![]SymbolView {
     return views;
 }
 
+/// 光标处的词法上下文：代码、字符串（含原始字符串）或注释。
+const LexicalContext = enum { code, string, comment };
+
+/// 扫描到 `offset` 为止的字符，判定是否处于字符串或注释内部。
+fn lexicalContext(content: []const u8, offset: u32) LexicalContext {
+    const limit = @min(@as(usize, offset), content.len);
+    var state: LexicalContext = .code;
+    var block_depth: usize = 0;
+    var raw_hashes: usize = 0;
+    var i: usize = 0;
+    while (i < limit) {
+        const char = content[i];
+        switch (state) {
+            .code => {
+                if (char == '/' and i + 1 < content.len and content[i + 1] == '*') {
+                    state = .comment;
+                    block_depth = 1;
+                    i += 2;
+                    continue;
+                }
+                if (char == '/' and i + 1 < content.len and content[i + 1] == '/') {
+                    state = .comment;
+                    block_depth = 0;
+                    i += 2;
+                    continue;
+                }
+                if (char == '#' and i + 1 < content.len and content[i + 1] == '"') {
+                    raw_hashes = 0;
+                    while (i + raw_hashes < content.len and content[i + raw_hashes] == '#') raw_hashes += 1;
+                    state = .string;
+                    i += raw_hashes + 1;
+                    continue;
+                }
+                if (char == '"' or char == '\'') {
+                    state = .string;
+                    raw_hashes = 0;
+                    i += 1;
+                    continue;
+                }
+            },
+            .string => {
+                if (raw_hashes > 0) {
+                    if (char == '"') {
+                        var matched = true;
+                        for (0..raw_hashes) |k| {
+                            if (i + 1 + k >= content.len or content[i + 1 + k] != '#') {
+                                matched = false;
+                                break;
+                            }
+                        }
+                        if (matched) {
+                            state = .code;
+                            i += 1 + raw_hashes;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+                if (char == '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (char == '"' or char == '\'') {
+                    state = .code;
+                    i += 1;
+                    continue;
+                }
+            },
+            .comment => {
+                if (block_depth > 0) {
+                    if (char == '*' and i + 1 < content.len and content[i + 1] == '/') {
+                        block_depth -= 1;
+                        i += 2;
+                        if (block_depth == 0) state = .code;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if (char == '\n') {
+                    state = .code;
+                    i += 1;
+                    continue;
+                }
+            },
+        }
+        i += 1;
+    }
+    return state;
+}
+
 /// 仓颉关键字表，用于补全；顺序按语言参考的声明与语句顺序排列。
 pub const keywords = [_][]const u8{
     "abstract", "as",        "break",  "case",      "catch",    "class",    "const",   "continue",
@@ -571,6 +663,9 @@ pub fn completionsAt(
     if (db.isPreloadViewFile(file)) return try alloc.alloc(CompletionCandidate, 0);
     const content = try db.fileContent(file);
     const safe_off = @min(offset, @as(u32, @intCast(content.len)));
+
+    // 字符串与注释里不提供补全，避免关键字/注解候选污染文本。
+    if (lexicalContext(content, safe_off) != .code) return try alloc.alloc(CompletionCandidate, 0);
 
     // 探测光标前最近非空白字符是否为 '.'（点分成员或子包补全）
     var cur = safe_off;
@@ -1310,4 +1405,21 @@ test "补全：import 已选包后补全包内符号" {
         }
     }
     try std.testing.expect(found);
+}
+
+test "补全：字符串与注释内部不返回候选" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const text = "main() {\n    let a = \"pri\"\n    // pri\n    /* pri */\n}\n";
+    const fid = try db.addWorkspaceFile("/complete/lexical.cj", text, .{});
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const cases = [_][]const u8{ "\"pri", "// pri", "/* pri" };
+    for (cases) |needle| {
+        const base = std.mem.indexOf(u8, text, needle).?;
+        const offset = @as(u32, @intCast(base + needle.len));
+        const candidates = try completionsAt(&db, arena_state.allocator(), fid, offset);
+        try std.testing.expectEqual(@as(usize, 0), candidates.len);
+    }
 }
