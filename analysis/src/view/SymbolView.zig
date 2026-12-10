@@ -517,6 +517,20 @@ pub fn buildSymbolView(db: *Database, query_file: common.FileId, target: SymbolR
                     },
                     .prop => try db.propTypeOf(def_id),
                     .field, .variable, .constant => try db.varTypeOf(def_id),
+                    .extend_ => blk: {
+                        // `extend` 声明本身没有值类型；悬停应展示被扩展的目标类型而不是 Unit。
+                        const ps = db.packageState(def_id.pkg) catch break :blk TypeInterner.unit_ty;
+                        const ext = ps.findExtend(def_id) orelse break :blk TypeInterner.unit_ty;
+                        const target_view = try buildTypeView(db, query_file, ext.target_ty, null);
+                        fn_sig_view = .{
+                            .type_params = &.{},
+                            .params = &.{},
+                            .ret = target_view,
+                            .is_variadic = false,
+                            .display = try std.fmt.allocPrint(va, "extend {s}", .{target_view.display}),
+                        };
+                        break :blk ext.target_ty;
+                    },
                     else => TypeInterner.unit_ty,
                 };
 
@@ -600,4 +614,18 @@ test "内置目录类型声明的符号视图：std.core 限定名、构造形�
         db.strings.get((try db.getDef(known.cstring_type.?)).doc.?),
         cstring.doc.?,
     );
+}
+
+test "extend 声明的符号视图展示被扩展类型而不是 Unit" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const text = "extend Int64 {\n    func twice(): Int64 {\n        this * 2\n    }\n}\n";
+    const fid = try db.addWorkspaceFile("/extend/view/symbol.cj", text, .{});
+    const view = (try queries_mod.symbolAt(&db, fid, 2)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(SymbolKind.extend_, view.kind);
+    try std.testing.expectEqualStrings("Int64", view.type_view.display);
+    const sig = view.signature_view orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("extend Int64", sig.display);
 }
