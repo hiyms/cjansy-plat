@@ -484,10 +484,25 @@ pub fn completionsAt(
         for (visible) |cand| {
             var scored = cand;
             if (prefix.len > 0) {
-                scored.fuzzy_score = fuzzy.score(prefix, cand.label) orelse continue;
+                if (!fuzzy.matches(prefix, cand.label)) continue;
+                scored.fuzzy_score = fuzzy.score(prefix, cand.label) orelse 1;
             }
             try out.append(alloc, scored);
         }
+    }
+
+    // 为作用域内的符号补上签名与文档（限制数量，避免每次按键构造过多视图）。
+    var filled: usize = 0;
+    for (out.items) |*cand| {
+        if (filled >= 200) break;
+        if (cand.completion_kind != .symbol) continue;
+        if (cand.target != .def) continue;
+        if (cand.detail != null and cand.doc != null) continue;
+        const view = symbol_view_mod.buildSymbolView(db, file, cand.target) catch continue;
+        if (cand.detail == null)
+            cand.detail = if (view.signature_view) |sig| sig.display else view.type_view.display;
+        if (cand.doc == null) cand.doc = view.doc;
+        filled += 1;
     }
 
     // 关键字补全：与符号一起返回，由客户端按输入前缀过滤与排序。
@@ -517,7 +532,8 @@ pub fn completionsAt(
                 defer db.gpa.free(matches);
                 for (matches) |m| {
                     const label = db.strings.get(m.name);
-                    const scored = fuzzy.score(prefix, label) orelse continue;
+                    if (!fuzzy.matches(prefix, label)) continue;
+                    const scored = fuzzy.score(prefix, label) orelse 1;
                     const key = try std.fmt.allocPrint(alloc, "{d}:{s}", .{ m.pkg.index(), label });
                     const gop = try seen.getOrPut(alloc, key);
                     if (gop.found_existing) continue;
