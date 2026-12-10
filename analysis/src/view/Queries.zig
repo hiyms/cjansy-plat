@@ -380,6 +380,87 @@ fn lexicalContext(content: []const u8, offset: u32) LexicalContext {
     return state;
 }
 
+/// 关键字补全的作用域分类。
+const KeywordGroup = enum { none, top_level, member, statement };
+
+/// 顶层关键字：包/导入、类型与函数声明、顶层变量与修饰符。
+const top_level_keywords = [_][]const u8{
+    "import",  "package",   "func",     "class",   "struct", "enum",     "interface",
+    "extend",  "type",      "macro",    "let",     "var",    "const",    "public",
+    "private", "protected", "internal", "foreign", "open",   "abstract", "sealed",
+};
+
+/// 类型体关键字：成员声明与修饰符。
+const member_keywords = [_][]const u8{
+    "func",   "init",    "prop",      "let",      "var",      "const", "mut",
+    "static", "open",    "abstract",  "sealed",   "override", "redef", "operator",
+    "public", "private", "protected", "internal", "foreign",
+};
+
+/// 函数体/语句关键字：局部声明与流程控制。
+const statement_keywords = [_][]const u8{
+    "let",  "var",   "const",   "if",     "else",  "while",    "for",
+    "in",   "match", "case",    "return", "break", "continue", "throw",
+    "try",  "catch", "finally", "spawn",  "sync",  "unsafe",   "func",
+    "this", "super", "true",    "false",  "None",
+};
+
+/// 按作用域取关键字表。
+fn keywordsFor(group: KeywordGroup) []const []const u8 {
+    return switch (group) {
+        .top_level => &top_level_keywords,
+        .member => &member_keywords,
+        .statement => &statement_keywords,
+        .none => &.{},
+    };
+}
+
+/// 判定光标所在作用域对应的关键字分组。
+///
+/// 通过文本定位最近的未闭合 `{`：没有则是顶层；头部是类型/扩展声明则是类型体；
+/// 其余（函数体、流程控制块、lambda）按语句处理；位于未闭合 `(` 内视为参数列表，不提示关键字。
+fn keywordGroupAt(content: []const u8, offset: u32) KeywordGroup {
+    const limit: usize = @min(@as(usize, offset), content.len);
+    var paren_depth: i32 = 0;
+    var brace_depth: i32 = 0;
+    var brace_pos: ?usize = null;
+    var i = limit;
+    while (i > 0) {
+        i -= 1;
+        switch (content[i]) {
+            ')' => paren_depth += 1,
+            '(' => {
+                if (paren_depth == 0) return .none;
+                paren_depth -= 1;
+            },
+            '}' => brace_depth += 1,
+            '{' => {
+                if (brace_depth == 0) {
+                    brace_pos = i;
+                    break;
+                }
+                brace_depth -= 1;
+            },
+            else => {},
+        }
+    }
+    const brace = brace_pos orelse return .top_level;
+
+    var start = brace;
+    var scanned: usize = 0;
+    while (start > 0 and scanned < 400) : (scanned += 1) {
+        const char = content[start - 1];
+        if (char == '{' or char == '}' or char == ';') break;
+        start -= 1;
+    }
+    const header = content[start..brace];
+    const type_keywords = [_][]const u8{ "class", "struct", "enum", "interface", "extend" };
+    for (type_keywords) |keyword| {
+        if (std.mem.indexOf(u8, header, keyword) != null) return .member;
+    }
+    return .statement;
+}
+
 /// 仓颉关键字表，用于补全；顺序按语言参考的声明与语句顺序排列。
 pub const keywords = [_][]const u8{
     "abstract", "as",        "break",  "case",      "catch",    "class",    "const",   "continue",
@@ -897,10 +978,10 @@ pub fn completionsAt(
         filled += 1;
     }
 
-    // 关键字只在语句/声明起始位置提供：行首或紧跟在 `{`、`}`、`;` 之后。
-    // 表达式中间（如 `let x = le`）与类型位置（`let x: In`）不提示关键字。
+    // 关键字只在语句/声明起始位置提供，并按所在作用域过滤：顶层不提示 `for` 等语句关键字。
     if (isStatementStart(content, cur)) {
-        for (keywords) |keyword| {
+        const group = keywordGroupAt(content, cur);
+        for (keywordsFor(group)) |keyword| {
             if (prefix.len > 0 and !std.mem.startsWith(u8, keyword, prefix)) continue;
             try out.append(alloc, .{
                 .target = .{ .prim = .unit },
@@ -1136,6 +1217,8 @@ fn appendMembersOfDef(
         if (seen.contains(m_def)) continue;
         const me = db.getDef(m_def) catch continue;
         if (me.kind == .constructor or me.kind == .finalizer) continue;
+        // 运算符方法只能以运算符形式调用，不出现在 `.` 补全里。
+        if (me.flags.is_operator) continue;
         const label = db.strings.get(me.name);
         if (prefix.len > 0 and !std.mem.startsWith(u8, label, prefix)) continue;
         if (is_ext) {
