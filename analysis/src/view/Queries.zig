@@ -277,6 +277,17 @@ fn singleView(alloc: std.mem.Allocator, view: SymbolView) ![]SymbolView {
     return views;
 }
 
+/// 判定 `offset` 是否处于语句/声明起始位置：当前行前缀为空，或以 `{`、`}`、`;` 结尾。
+fn isStatementStart(content: []const u8, offset: u32) bool {
+    const limit: usize = @min(@as(usize, offset), content.len);
+    var start = limit;
+    while (start > 0 and content[start - 1] != '\n') start -= 1;
+    const line_prefix = std.mem.trimStart(u8, content[start..limit], " \t");
+    if (line_prefix.len == 0) return true;
+    const last = line_prefix[line_prefix.len - 1];
+    return last == '{' or last == '}' or last == ';';
+}
+
 /// 光标处的词法上下文：代码、字符串（含原始字符串）或注释。
 const LexicalContext = enum { code, string, comment };
 
@@ -823,16 +834,19 @@ pub fn completionsAt(
         filled += 1;
     }
 
-    // 关键字补全：与符号一起返回，由客户端按输入前缀过滤与排序。
-    for (keywords) |keyword| {
-        if (prefix.len > 0 and !std.mem.startsWith(u8, keyword, prefix)) continue;
-        try out.append(alloc, .{
-            .target = .{ .prim = .unit },
-            .kind = .variable,
-            .completion_kind = .keyword,
-            .label = keyword,
-            .detail = "关键字",
-        });
+    // 关键字只在语句/声明起始位置提供：行首或紧跟在 `{`、`}`、`;` 之后。
+    // 表达式中间（如 `let x = le`）与类型位置（`let x: In`）不提示关键字。
+    if (isStatementStart(content, cur)) {
+        for (keywords) |keyword| {
+            if (prefix.len > 0 and !std.mem.startsWith(u8, keyword, prefix)) continue;
+            try out.append(alloc, .{
+                .target = .{ .prim = .unit },
+                .kind = .variable,
+                .completion_kind = .keyword,
+                .label = keyword,
+                .detail = "关键字",
+            });
+        }
     }
 
     // 若配置了外部预编译索引且输入了非空前缀，附带可自动导入的标准库符号候选。
@@ -1514,5 +1528,26 @@ test "补全：字符串与注释内部不返回候选" {
         const offset = @as(u32, @intCast(base + needle.len));
         const candidates = try completionsAt(&db, arena_state.allocator(), fid, offset);
         try std.testing.expectEqual(@as(usize, 0), candidates.len);
+    }
+}
+
+test "补全：表达式中间与类型位置不提示关键字" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const cases = [_][]const u8{
+        "main() {\n    let x = le\n}\n",
+        "main() {\n    let x: In\n}\n",
+    };
+    for (cases, 0..) |text, case_index| {
+        const path = try std.fmt.allocPrint(arena_state.allocator(), "/complete/keyword_position_{d}.cj", .{case_index});
+        const fid = try db.addWorkspaceFile(path, text, .{});
+        const offset = @as(u32, @intCast(text.len - 4));
+        const candidates = try completionsAt(&db, arena_state.allocator(), fid, offset);
+        for (candidates) |cand| {
+            try std.testing.expect(cand.completion_kind != .keyword);
+        }
     }
 }
