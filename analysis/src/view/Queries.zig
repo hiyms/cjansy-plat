@@ -18,6 +18,7 @@ const fuzzy = @import("Fuzzy.zig");
 
 const Database = db_mod.Database;
 const DefId = ids.DefId;
+const InternedId = ids.InternedId;
 const PackageId = ids.PackageId;
 const PlatformError = file_state_mod.PlatformError;
 const SymbolKind = ids.SymbolKind;
@@ -352,6 +353,135 @@ fn collectAnnotationCompletions(
     return out.toOwnedSlice(alloc);
 }
 
+/// `import` 上下文补全：优先识别最长包前缀，补全该包的公开符号与子包，同时保留包路径候选。
+fn collectImportCompletions(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    path_prefix: []const u8,
+) PlatformError![]CompletionCandidate {
+    var out: std.ArrayListUnmanaged(CompletionCandidate) = .empty;
+    errdefer out.deinit(alloc);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+
+    // 去掉末尾的空段（`import std.collection.` 的尾点），得到用于查找包前缀的分段。
+    var segments: [64][]const u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, path_prefix, '.');
+    while (it.next()) |segment| {
+        if (segment.len == 0) continue;
+        if (count >= segments.len) break;
+        segments[count] = segment;
+        count += 1;
+    }
+
+    var package: ?PackageId = null;
+    var package_len: usize = 0;
+    var length = count;
+    while (length > 0) : (length -= 1) {
+        const path = try joinSegments(alloc, segments[0..length]);
+        if (try lookupPackage(db, path)) |pkg| {
+            package = pkg;
+            package_len = length;
+            break;
+        }
+    }
+
+    if (package) |pkg| {
+        const symbol_prefix = if (count > package_len)
+            try joinSegments(alloc, segments[package_len..count])
+        else
+            "";
+        const package_path = try db.packageFullName(alloc, pkg);
+
+        // 包内公开顶层符号。
+        if (db.packageState(pkg)) |state| {
+            var exports_it = state.top_exports.iterator();
+            while (exports_it.next()) |entry| {
+                const name = db.strings.get(entry.key_ptr.*);
+                if (symbol_prefix.len > 0 and !fuzzy.matches(symbol_prefix, name)) continue;
+                var chosen_kind: ?SymbolKind = null;
+                for (entry.value_ptr.*) |exp| {
+                    if (exp.vis != .public) continue;
+                    const entry_def = db.getDef(exp.def) catch continue;
+                    chosen_kind = entry_def.kind;
+                    break;
+                }
+                const kind = chosen_kind orelse continue;
+                const gop = try seen.getOrPut(alloc, name);
+                if (gop.found_existing) continue;
+                try out.append(alloc, .{
+                    .target = .{ .pkg = pkg },
+                    .kind = kind,
+                    .completion_kind = .symbol,
+                    .label = name,
+                    .detail = package_path,
+                });
+            }
+        } else |_| {}
+
+        // 子包：与输入路径前缀匹配的完整包路径。
+        if (db.config.preload_provider) |prov| {
+            const children = try prov.vtable.listSubpackages(prov.ptr, db, pkg, db.gpa);
+            defer db.gpa.free(children);
+            for (children) |child| {
+                const name = try db.packageFullName(alloc, child);
+                if (!std.mem.startsWith(u8, name, path_prefix)) continue;
+                const gop = try seen.getOrPut(alloc, name);
+                if (gop.found_existing) continue;
+                try out.append(alloc, .{
+                    .target = .{ .pkg = child },
+                    .kind = .package,
+                    .completion_kind = .package,
+                    .label = name,
+                    .detail = "包",
+                });
+            }
+        }
+    }
+
+    // 其余包路径候选（未识别出包前缀时用于逐段输入）。
+    const paths = try collectPackagePathCompletions(db, alloc, path_prefix);
+    defer alloc.free(paths);
+    for (paths) |cand| {
+        const gop = try seen.getOrPut(alloc, cand.label);
+        if (gop.found_existing) continue;
+        try out.append(alloc, cand);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// 用点号拼接路径分段。
+fn joinSegments(alloc: std.mem.Allocator, segments: []const []const u8) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (segments, 0..) |segment, i| {
+        if (i > 0) try out.append(alloc, '.');
+        try out.appendSlice(alloc, segment);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// 按点分包路径查找包：先查工作区驻留表，再查预编译 Provider。
+fn lookupPackage(db: *Database, path: []const u8) !?PackageId {
+    var interned: [64]InternedId = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, path, '.');
+    while (it.next()) |segment| {
+        if (segment.len == 0) return null;
+        if (count >= interned.len) return null;
+        interned[count] = try db.strings.intern(segment);
+        count += 1;
+    }
+    if (count > 0) {
+        if (db.pkg_interner.lookupPackage(null, interned[0..count])) |pkg| return pkg;
+    }
+    if (db.config.preload_provider) |prov| {
+        if (prov.vtable.lookupPackagePath(prov.ptr, db, path)) |pkg| return pkg;
+    }
+    return null;
+}
+
 /// `import` 上下文补全包路径：工作区包与预编译索引提供的全部子包。
 fn collectPackagePathCompletions(
     db: *Database,
@@ -457,9 +587,9 @@ pub fn completionsAt(
     if (dot_pos > 0 and content[dot_pos - 1] == '@')
         return collectAnnotationCompletions(db, alloc, file, safe_off, prefix);
 
-    // import 上下文：`import std.col` 之后补全包路径。
+    // import 上下文：`import std.col` 补包路径，`import std.collection.` 之后补包内符号。
     if (importPathPrefix(content, safe_off)) |path_prefix|
-        return collectPackagePathCompletions(db, alloc, path_prefix);
+        return collectImportCompletions(db, alloc, path_prefix);
 
     if (dot_pos > 0 and content[dot_pos - 1] == '.') {
         const before_dot = dot_pos - 1;
@@ -1155,4 +1285,29 @@ test "补全：import 上下文返回包路径" {
         if (cand.completion_kind == .package and std.mem.eql(u8, cand.label, "std.core")) has_core = true;
     }
     try std.testing.expect(has_core);
+}
+
+test "补全：import 已选包后补全包内符号" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const dep_text = "package std.collection\n\npublic class ArrayList<T> {}\n";
+    const dep = try db.addWorkspaceFile("/dep/array_list.cj", dep_text, .{});
+    _ = try db.packageState(try db.packageOfFile(dep));
+
+    const text = "import std.collection.Arr\n\nmain() {}\n";
+    const fid = try db.addWorkspaceFile("/complete/import_symbol.cj", text, .{});
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const offset = @as(u32, @intCast(std.mem.indexOf(u8, text, "Arr\n").? + 3));
+    const candidates = try completionsAt(&db, arena_state.allocator(), fid, offset);
+    var found = false;
+    for (candidates) |cand| {
+        if (cand.completion_kind == .symbol and std.mem.eql(u8, cand.label, "ArrayList")) {
+            found = true;
+            try std.testing.expectEqualStrings("std.collection", cand.detail.?);
+        }
+    }
+    try std.testing.expect(found);
 }

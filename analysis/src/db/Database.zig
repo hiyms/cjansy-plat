@@ -1577,6 +1577,7 @@ const MockPreloadProvider = struct {
     /// 预编译加载器虚表。
     const vtable: PackageIndexProvider.VTable = .{
         .hasPackage = hasPackage,
+        .lookupPackagePath = lookupPackagePath,
         .loadPackage = loadPackage,
         .listSubpackages = listSubpackages,
         .searchExportedSymbols = searchExportedSymbols,
@@ -1587,6 +1588,11 @@ const MockPreloadProvider = struct {
     fn isMockPackage(db: *Database, pkg: PackageId) bool {
         const info = db.pkg_interner.getPackage(pkg);
         return info.segments.len == 1 and std.mem.eql(u8, db.strings.get(info.segments[0]), "dep");
+    }
+
+    /// 测试用 Provider 不提供按路径查找。
+    fn lookupPackagePath(_: *anyopaque, _: *Database, _: []const u8) ?PackageId {
+        return null;
     }
 
     /// 查询测试预编译包是否存在（仅 `dep` 为 true，`std.core` 退回内置引导包）。
