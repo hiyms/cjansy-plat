@@ -25,6 +25,7 @@ const symbol_view_mod = @import("../view/SymbolView.zig");
 const scope_view_mod = @import("../view/ScopeView.zig");
 const queries_mod = @import("../view/Queries.zig");
 const fix_mod = @import("../fix/QuickFix.zig");
+const imports_mod = @import("../fix/Imports.zig");
 const when_config_mod = @import("../platform/WhenConfig.zig");
 const when_mod = @import("../platform/When.zig");
 const decl_check_mod = @import("../decl/Check.zig");
@@ -1514,6 +1515,22 @@ pub const Database = struct {
         offset: u32,
     ) PlatformError![]SymbolView {
         return queries_mod.overloadsAt(self, alloc, file, offset);
+    }
+
+    /// 为自动导入生成编辑：把 `pkg` 的顶层符号 `name` 补进 `file` 的导入语句。
+    ///
+    /// 返回切片与其中的 `new_text` 都由 `alloc` 分配，调用者按 arena 生命周期回收。
+    pub fn importEdits(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        file: common.FileId,
+        pkg: PackageId,
+        name: []const u8,
+    ) PlatformError![]common.Edit {
+        var edits: std.ArrayListUnmanaged(common.Edit) = .empty;
+        errdefer edits.deinit(alloc);
+        try imports_mod.appendImportEdits(self, alloc, file, &.{.{ .pkg = pkg, .name = name }}, &edits);
+        return edits.toOwnedSlice(alloc);
     }
 
     /// 收集指定位置的补全候选列表。

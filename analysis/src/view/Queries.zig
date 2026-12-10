@@ -14,6 +14,7 @@ const scope_mod = @import("../resolve/scope.zig");
 const access_mod = @import("../resolve/access.zig");
 const subtype_mod = @import("../typeck/subtype.zig");
 const symbol_view_mod = @import("SymbolView.zig");
+const fuzzy = @import("Fuzzy.zig");
 
 const Database = db_mod.Database;
 const DefId = ids.DefId;
@@ -65,6 +66,8 @@ pub const CompletionCandidate = struct {
     auto_import_pkg: ?PackageId = null,
     /// 自动导入时建议写入 `import` 语句的包完整路径。
     auto_import_path: ?[]const u8 = null,
+    /// 模糊匹配得分；越大越靠前，精确前缀匹配额外加分。
+    fuzzy_score: u32 = 0,
 };
 
 /// 定位单文件字节位置 `offset` 处的符号并返回只读 `SymbolView`（仅按需触发所在单个顶层声明项的 `typeCheckItem`）。
@@ -407,6 +410,26 @@ fn appendPackageCandidate(
     });
 }
 
+/// 为预编译包里的候选补上签名与文档：加载目标包并构造符号视图。
+fn fillPreloadCandidateDetails(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    cand: *CompletionCandidate,
+) !void {
+    _ = alloc;
+    const ps = db.packageState(cand.auto_import_pkg.?) catch return;
+    const name_id = try db.strings.intern(cand.label);
+    for (ps.lookupTop(name_id)) |exp| {
+        const entry = db.getDef(exp.def) catch continue;
+        if (entry.kind != cand.kind) continue;
+        const view = symbol_view_mod.buildSymbolView(db, file, .{ .def = exp.def }) catch continue;
+        cand.detail = if (view.signature_view) |sig| sig.display else view.type_view.display;
+        cand.doc = view.doc;
+        return;
+    }
+}
+
 /// 收集指定位置的补全候选列表（自动区分点分成员补全、包/导入路径补全与无限定作用域补全）。
 /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者释放；条目内文本切片借用自 `StringInterner` 与 `view_arena`。
 pub fn completionsAt(
@@ -459,9 +482,11 @@ pub fn completionsAt(
         const visible = try sv.collectVisibleSymbols(db.gpa, safe_off);
         defer db.gpa.free(visible);
         for (visible) |cand| {
-            if (prefix.len == 0 or std.mem.startsWith(u8, cand.label, prefix)) {
-                try out.append(alloc, cand);
+            var scored = cand;
+            if (prefix.len > 0) {
+                scored.fuzzy_score = fuzzy.score(prefix, cand.label) orelse continue;
             }
+            try out.append(alloc, scored);
         }
     }
 
@@ -477,18 +502,36 @@ pub fn completionsAt(
         });
     }
 
-    // 若配置了外部预编译索引且输入了非空前缀，附带可自动导入的标准库符号候选
+    // 若配置了外部预编译索引且输入了非空前缀，附带可自动导入的标准库符号候选。
+    // 前缀精确检索之外，再用首字符检索一次并做模糊过滤，容忍拼写错误。
     if (prefix.len > 0) {
         if (db.config.preload_provider) |prov| {
-            const matches = try prov.vtable.searchExportedSymbols(prov.ptr, db, prefix, db.gpa);
-            defer db.gpa.free(matches);
-            for (matches) |m| {
-                try out.append(alloc, .{
-                    .target = .{ .pkg = m.pkg },
-                    .kind = m.kind,
-                    .label = db.strings.get(m.name),
-                    .auto_import_pkg = m.pkg,
-                });
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(alloc);
+            const searches: []const []const u8 = if (prefix.len > 1)
+                &.{ prefix, prefix[0..1] }
+            else
+                &.{prefix};
+            for (searches) |search_prefix| {
+                const matches = try prov.vtable.searchExportedSymbols(prov.ptr, db, search_prefix, db.gpa);
+                defer db.gpa.free(matches);
+                for (matches) |m| {
+                    const label = db.strings.get(m.name);
+                    const scored = fuzzy.score(prefix, label) orelse continue;
+                    const key = try std.fmt.allocPrint(alloc, "{d}:{s}", .{ m.pkg.index(), label });
+                    const gop = try seen.getOrPut(alloc, key);
+                    if (gop.found_existing) continue;
+                    var cand = CompletionCandidate{
+                        .target = .{ .pkg = m.pkg },
+                        .kind = m.kind,
+                        .label = label,
+                        .auto_import_pkg = m.pkg,
+                        .auto_import_path = db.packageFullName(alloc, m.pkg) catch null,
+                        .fuzzy_score = scored,
+                    };
+                    try fillPreloadCandidateDetails(db, alloc, file, &cand);
+                    try out.append(alloc, cand);
+                }
             }
         }
     }
