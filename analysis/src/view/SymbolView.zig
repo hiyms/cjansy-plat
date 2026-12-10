@@ -547,7 +547,8 @@ pub fn buildSymbolView(db: *Database, query_file: common.FileId, target: SymbolR
                 .def_location = def_loc,
                 .type_view = tv,
                 .signature_view = fn_sig_view,
-                .doc = doc orelse tv.doc,
+                // `extend` 没有自身类型，回退到目标类型文档会误导（把 Int64 的说明当成 extend 的说明）。
+                .doc = if (entry.kind == .extend_) doc else doc orelse tv.doc,
             };
         },
     }
