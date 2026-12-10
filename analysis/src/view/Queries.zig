@@ -652,6 +652,99 @@ fn fillPreloadCandidateDetails(
     }
 }
 
+/// 收集类型声明的全部构造器视图（用于构造调用的签名帮助）。
+///
+/// 目标不是 class/struct 声明时返回空切片；返回切片由 `alloc` 分配。
+pub fn constructorsAt(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    offset: u32,
+) PlatformError![]SymbolView {
+    const primary = (try symbolAt(db, file, offset)) orelse return alloc.alloc(SymbolView, 0);
+    if (primary.target != .def) return alloc.alloc(SymbolView, 0);
+    return constructorsAtDef(db, alloc, file, primary.target.def);
+}
+
+/// 收集指定类型声明的全部构造器视图；目标不是 class/struct 时返回空切片。
+fn constructorsAtDef(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    def_id: DefId,
+) PlatformError![]SymbolView {
+    const entry = db.getDef(def_id) catch return alloc.alloc(SymbolView, 0);
+    if (entry.kind != .class_ and entry.kind != .struct_) return alloc.alloc(SymbolView, 0);
+
+    var views: std.ArrayListUnmanaged(SymbolView) = .empty;
+    errdefer views.deinit(alloc);
+    for (entry.members) |member| {
+        const member_entry = db.getDef(member) catch continue;
+        if (member_entry.kind != .constructor and member_entry.kind != .primary_ctor) continue;
+        try views.append(alloc, try symbol_view_mod.buildSymbolView(db, file, .{ .def = member }));
+    }
+    return views.toOwnedSlice(alloc);
+}
+
+/// 按名字查找可调用声明（含类型构造器）：先查当前作用域，再查预编译包的公开符号。
+///
+/// 用于签名帮助在代码未写完（解析/类型检查未完成）时仍能按标识符文本找到候选。
+pub fn callablesNamed(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    offset: u32,
+    name: []const u8,
+) PlatformError![]SymbolView {
+    var out: std.ArrayListUnmanaged(SymbolView) = .empty;
+    errdefer out.deinit(alloc);
+    var seen: std.AutoHashMapUnmanaged(DefId, void) = .empty;
+    defer seen.deinit(db.gpa);
+
+    if (try db.scopeAt(file, offset)) |scope| {
+        const visible = try scope.collectVisibleSymbols(db.gpa, offset);
+        defer db.gpa.free(visible);
+        for (visible) |cand| {
+            if (!std.mem.eql(u8, cand.label, name)) continue;
+            if (cand.target != .def) continue;
+            if (seen.contains(cand.target.def)) continue;
+            const entry = db.getDef(cand.target.def) catch continue;
+            if (isCallableKind(entry.kind)) {
+                try seen.put(db.gpa, cand.target.def, {});
+                try out.append(alloc, try symbol_view_mod.buildSymbolView(db, file, cand.target));
+            } else if (entry.kind == .class_ or entry.kind == .struct_) {
+                try seen.put(db.gpa, cand.target.def, {});
+                const ctors = try constructorsAtDef(db, alloc, file, cand.target.def);
+                try out.appendSlice(alloc, ctors);
+            }
+        }
+    }
+    if (out.items.len > 0) return out.toOwnedSlice(alloc);
+
+    if (db.config.preload_provider) |prov| {
+        const matches = try prov.vtable.searchExportedSymbols(prov.ptr, db, name, db.gpa);
+        defer db.gpa.free(matches);
+        for (matches) |m| {
+            if (!std.mem.eql(u8, db.strings.get(m.name), name)) continue;
+            const state = db.packageState(m.pkg) catch continue;
+            for (state.lookupTop(m.name)) |exp| {
+                const entry = db.getDef(exp.def) catch continue;
+                if (entry.effective_vis != .public) continue;
+                if (seen.contains(exp.def)) continue;
+                if (isCallableKind(entry.kind)) {
+                    try seen.put(db.gpa, exp.def, {});
+                    try out.append(alloc, try symbol_view_mod.buildSymbolView(db, file, .{ .def = exp.def }));
+                } else if (entry.kind == .class_ or entry.kind == .struct_) {
+                    try seen.put(db.gpa, exp.def, {});
+                    const ctors = try constructorsAtDef(db, alloc, file, exp.def);
+                    try out.appendSlice(alloc, ctors);
+                }
+            }
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// 收集指定位置的补全候选列表（自动区分点分成员补全、包/导入路径补全与无限定作用域补全）。
 /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者释放；条目内文本切片借用自 `StringInterner` 与 `view_arena`。
 pub fn completionsAt(

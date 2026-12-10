@@ -1504,6 +1504,27 @@ pub const Database = struct {
         return queries_mod.references(self, alloc, target, include_decl);
     }
 
+    /// 按名字查找可调用声明（含类型构造器），用于签名帮助在未完成代码上的回退。
+    pub fn callablesNamed(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        file: common.FileId,
+        offset: u32,
+        name: []const u8,
+    ) PlatformError![]SymbolView {
+        return queries_mod.callablesNamed(self, alloc, file, offset, name);
+    }
+
+    /// 收集类型声明的全部构造器视图（用于构造调用的签名帮助）。
+    pub fn constructorsAt(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        file: common.FileId,
+        offset: u32,
+    ) PlatformError![]SymbolView {
+        return queries_mod.constructorsAt(self, alloc, file, offset);
+    }
+
     /// 收集目标位置所属重载组的全部可调用声明视图。
     ///
     /// 返回切片由 `alloc` 分配，结束后由调用者释放；视图内部字符串借用当前文件 `view_arena`。
