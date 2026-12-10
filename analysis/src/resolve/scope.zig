@@ -268,7 +268,11 @@ pub fn binarySearchOccurrence(
         const item = list[mid];
         if (offset < item.range.start) {
             hi = mid;
-        } else if (offset >= item.range.end and !item.range.isEmpty()) {
+        } else if (item.range.isEmpty()) {
+            // 空区间只在其起点匹配，否则任意后续偏移都会被它吞掉。
+            if (offset == item.range.start) return item;
+            lo = mid + 1;
+        } else if (offset >= item.range.end) {
             lo = mid + 1;
         } else {
             return item;
@@ -287,4 +291,12 @@ test "binarySearchOccurrence 精确定位有序区间" {
     try std.testing.expectEqual(PrimKind.bool_, binarySearchOccurrence(&occs, 7).?.target.prim);
     try std.testing.expect(binarySearchOccurrence(&occs, 4) == null);
     try std.testing.expect(binarySearchOccurrence(&occs, 20) == null);
+
+    const with_empty = [_]ResolvedIdentOccurrence{
+        .{ .range = .{ .start = 0, .end = 0 }, .target = .{ .prim = .unit }, .kind = .read, .owner_def = null },
+        .{ .range = .{ .start = 10, .end = 13 }, .target = .{ .prim = .bool_ }, .kind = .read, .owner_def = null },
+    };
+    try std.testing.expect(binarySearchOccurrence(&with_empty, 0) != null);
+    try std.testing.expect(binarySearchOccurrence(&with_empty, 5) == null);
+    try std.testing.expect(binarySearchOccurrence(&with_empty, 11) != null);
 }

@@ -1504,6 +1504,17 @@ pub const Database = struct {
         return queries_mod.references(self, alloc, target, include_decl);
     }
 
+    /// 按名字查找可见符号视图（含预编译包公开符号），用于悬停回退。
+    pub fn symbolsNamed(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        file: common.FileId,
+        offset: u32,
+        name: []const u8,
+    ) PlatformError![]SymbolView {
+        return queries_mod.symbolsNamed(self, alloc, file, offset, name);
+    }
+
     /// 按名字查找可调用声明（含类型构造器），用于签名帮助在未完成代码上的回退。
     pub fn callablesNamed(
         self: *Database,

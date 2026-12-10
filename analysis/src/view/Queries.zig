@@ -643,6 +643,66 @@ fn appendPackageCandidate(
     });
 }
 
+/// 补全列表里是否已有同名候选（可见符号优先，不再补自动导入项）。
+fn isAlreadyVisible(candidates: []const CompletionCandidate, label: []const u8) bool {
+    for (candidates) |cand| {
+        if (cand.completion_kind == .symbol and std.mem.eql(u8, cand.label, label)) return true;
+    }
+    return false;
+}
+
+/// 目标包是否已通过通配符导入。
+fn isPackageGlobImported(rd: *const @import("../resolve/scope.zig").FileResolveData, pkg: PackageId) bool {
+    for (rd.glob_import_pkgs) |imported| {
+        if (imported.index() == pkg.index()) return true;
+    }
+    return false;
+}
+
+/// 按名字查找可见符号视图（含预编译包公开符号），用于悬停回退。
+pub fn symbolsNamed(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    offset: u32,
+    name: []const u8,
+) PlatformError![]SymbolView {
+    var out: std.ArrayListUnmanaged(SymbolView) = .empty;
+    errdefer out.deinit(alloc);
+    var seen: std.AutoHashMapUnmanaged(DefId, void) = .empty;
+    defer seen.deinit(db.gpa);
+
+    if (try db.scopeAt(file, offset)) |scope| {
+        const visible = try scope.collectVisibleSymbols(db.gpa, offset);
+        defer db.gpa.free(visible);
+        for (visible) |cand| {
+            if (!std.mem.eql(u8, cand.label, name)) continue;
+            if (cand.target != .def) continue;
+            if (seen.contains(cand.target.def)) continue;
+            try seen.put(db.gpa, cand.target.def, {});
+            try out.append(alloc, try symbol_view_mod.buildSymbolView(db, file, cand.target));
+        }
+    }
+    if (out.items.len > 0) return out.toOwnedSlice(alloc);
+
+    if (db.config.preload_provider) |prov| {
+        const matches = try prov.vtable.searchExportedSymbols(prov.ptr, db, name, db.gpa);
+        defer db.gpa.free(matches);
+        for (matches) |m| {
+            if (!std.mem.eql(u8, db.strings.get(m.name), name)) continue;
+            const state = db.packageState(m.pkg) catch continue;
+            for (state.lookupTop(m.name)) |exp| {
+                const entry = db.getDef(exp.def) catch continue;
+                if (entry.effective_vis != .public) continue;
+                if (seen.contains(exp.def)) continue;
+                try seen.put(db.gpa, exp.def, {});
+                try out.append(alloc, try symbol_view_mod.buildSymbolView(db, file, .{ .def = exp.def }));
+            }
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// 为预编译包里的候选补上签名与文档：加载目标包并构造符号视图。
 fn fillPreloadCandidateDetails(
     db: *Database,
@@ -687,12 +747,15 @@ fn constructorsAtDef(
     const entry = db.getDef(def_id) catch return alloc.alloc(SymbolView, 0);
     if (entry.kind != .class_ and entry.kind != .struct_) return alloc.alloc(SymbolView, 0);
 
+    // 预编译包的 `DefEntry.members` 不落盘，按 `owner` 扫描包内声明以同时覆盖源码与预编译包。
     var views: std.ArrayListUnmanaged(SymbolView) = .empty;
     errdefer views.deinit(alloc);
-    for (entry.members) |member| {
-        const member_entry = db.getDef(member) catch continue;
+    const state = db.packageState(def_id.pkg) catch return alloc.alloc(SymbolView, 0);
+    for (state.defs) |member_entry| {
+        const owner = member_entry.owner orelse continue;
+        if (!DefId.eql(owner, def_id)) continue;
         if (member_entry.kind != .constructor and member_entry.kind != .primary_ctor) continue;
-        try views.append(alloc, try symbol_view_mod.buildSymbolView(db, file, .{ .def = member }));
+        try views.append(alloc, try symbol_view_mod.buildSymbolView(db, file, .{ .def = member_entry.id }));
     }
     return views.toOwnedSlice(alloc);
 }
@@ -852,6 +915,7 @@ pub fn completionsAt(
     // 若配置了外部预编译索引且输入了非空前缀，附带可自动导入的标准库符号候选。
     // 前缀精确检索之外，再用首字符检索一次并做模糊过滤，容忍拼写错误。
     if (prefix.len > 0) {
+        const rd = try db.resolve(file);
         if (db.config.preload_provider) |prov| {
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             defer seen.deinit(alloc);
@@ -865,6 +929,10 @@ pub fn completionsAt(
                 for (matches) |m| {
                     const label = db.strings.get(m.name);
                     if (!fuzzy.matches(prefix, label)) continue;
+                    // 已在作用域可见或已导入的符号不再作为自动导入候选，避免重复项与重复 import。
+                    if (isAlreadyVisible(out.items, label)) continue;
+                    if (rd.explicit_imports.contains(m.name)) continue;
+                    if (isPackageGlobImported(rd, m.pkg)) continue;
                     const scored = fuzzy.score(prefix, label) orelse 1;
                     const key = try std.fmt.allocPrint(alloc, "{d}:{s}", .{ m.pkg.index(), label });
                     const gop = try seen.getOrPut(alloc, key);
