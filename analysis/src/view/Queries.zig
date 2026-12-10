@@ -1198,6 +1198,18 @@ fn collectReceiverMemberCompletions(
         else => {},
     }
 
+    // 同一名字可能同时来自自身声明与父类型/接口实现，按名字去重（保留最先加入的自身成员）。
+    var labels: std.StringHashMapUnmanaged(void) = .empty;
+    defer labels.deinit(db.gpa);
+    var write: usize = 0;
+    for (out.items) |cand| {
+        if (labels.contains(cand.label)) continue;
+        try labels.put(db.gpa, cand.label, {});
+        out.items[write] = cand;
+        write += 1;
+    }
+    out.shrinkRetainingCapacity(write);
+
     return out.toOwnedSlice(alloc);
 }
 
