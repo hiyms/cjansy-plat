@@ -62,6 +62,10 @@ pub const PackageIndexProvider = struct {
             pkg: PackageId,
         ) PlatformError!?*PackageState,
 
+        /// 按点分包路径查找预编译包；该路径不由本 Provider 提供时返回 `null`。
+        /// 用于 `import std.collection.` 之后补全包内符号。
+        lookupPackagePath: *const fn (ctx: *anyopaque, db: *Database, path: []const u8) ?PackageId,
+
         /// 列举指定父包下的直接子包列表（`parent == null` 时列举根包，支撑 `import std.` 补全）。
         /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者释放。
         listSubpackages: *const fn (

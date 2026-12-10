@@ -338,9 +338,30 @@ pub const Chain = struct {
         return self.materializeHeaderSource(db, def);
     }
 
+    /// 按点分包路径查找本 Chain 提供的包；未提供时返回 `null`。
+    fn lookupPackagePathCallback(ctx: *anyopaque, db: *Database, path: []const u8) ?PackageId {
+        const self: *Chain = @ptrCast(@alignCast(ctx));
+        if (!self.owners.contains(path)) return null;
+        var segments_buf: [64][]const u8 = undefined;
+        var count: usize = 0;
+        var it = std.mem.splitScalar(u8, path, '.');
+        while (it.next()) |segment| {
+            if (segment.len == 0 or count >= segments_buf.len) return null;
+            segments_buf[count] = segment;
+            count += 1;
+        }
+        if (count == 0) return null;
+        var interned: [64]ids.InternedId = undefined;
+        for (segments_buf[0..count], 0..) |segment, i| {
+            interned[i] = db.strings.intern(segment) catch return null;
+        }
+        return db.pkg_interner.internPackage(null, interned[0..count]) catch null;
+    }
+
     /// Provider 虚表。
     const vtable = PackageIndexProvider.VTable{
         .hasPackage = hasPackageCallback,
+        .lookupPackagePath = lookupPackagePathCallback,
         .loadPackage = loadPackageCallback,
         .listSubpackages = listSubpackagesCallback,
         .searchExportedSymbols = searchExportedSymbolsCallback,
