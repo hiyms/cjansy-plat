@@ -179,6 +179,83 @@ pub fn references(
     return locs.toOwnedSlice(alloc);
 }
 
+/// 收集目标位置所属重载组的全部可调用声明视图。
+///
+/// 悬停函数名或调用点时，LSP 需要列出全部重载；返回切片由 `alloc` 分配，视图内部字符串借用
+/// 当前文件 `view_arena` 与 `StringInterner`。非可调用符号或只有一个候选时返回单元素切片。
+pub fn overloadsAt(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    offset: u32,
+) PlatformError![]SymbolView {
+    const primary = (try symbolAt(db, file, offset)) orelse return alloc.alloc(SymbolView, 0);
+    if (primary.target != .def) return singleView(alloc, primary);
+    const def_id = primary.target.def;
+    const entry = db.getDef(def_id) catch return singleView(alloc, primary);
+    if (!isCallableKind(entry.kind)) return singleView(alloc, primary);
+    const ps = db.packageState(def_id.pkg) catch return singleView(alloc, primary);
+    const query_pkg = db.packageOfFile(file) catch def_id.pkg;
+
+    var group: std.ArrayListUnmanaged(DefId) = .empty;
+    defer group.deinit(db.gpa);
+    if (entry.owner) |owner| {
+        for (ps.defs) |de| {
+            const member_owner = de.owner orelse continue;
+            if (!DefId.eql(member_owner, owner)) continue;
+            if (de.name != entry.name) continue;
+            if (!isCallableKind(de.kind)) continue;
+            if (de.effective_vis == .private and de.id.pkg.index() != query_pkg.index()) continue;
+            try group.append(db.gpa, de.id);
+        }
+    } else {
+        for (ps.lookupTop(entry.name)) |exp| {
+            const de = db.getDef(exp.def) catch continue;
+            if (!isCallableKind(de.kind)) continue;
+            try group.append(db.gpa, exp.def);
+        }
+    }
+
+    std.mem.sort(DefId, group.items, {}, struct {
+        fn lessThan(_: void, a: DefId, b: DefId) bool {
+            if (a.pkg.index() != b.pkg.index()) return a.pkg.index() < b.pkg.index();
+            if (a.pkg_gen != b.pkg_gen) return a.pkg_gen < b.pkg_gen;
+            return a.idx < b.idx;
+        }
+    }.lessThan);
+
+    var write: usize = 0;
+    for (group.items) |id| {
+        if (write > 0 and DefId.eql(group.items[write - 1], id)) continue;
+        group.items[write] = id;
+        write += 1;
+    }
+    group.shrinkRetainingCapacity(write);
+    if (group.items.len <= 1) return singleView(alloc, primary);
+
+    const views = try alloc.alloc(SymbolView, group.items.len);
+    errdefer alloc.free(views);
+    for (group.items, 0..) |id, i| {
+        views[i] = try symbol_view_mod.buildSymbolView(db, file, .{ .def = id });
+    }
+    return views;
+}
+
+/// 可调用声明种类判定（重载组只包含这些声明）。
+fn isCallableKind(kind: SymbolKind) bool {
+    return switch (kind) {
+        .func_, .method, .constructor, .primary_ctor => true,
+        else => false,
+    };
+}
+
+/// 把单个视图包装成调用者持有的切片。
+fn singleView(alloc: std.mem.Allocator, view: SymbolView) ![]SymbolView {
+    const views = try alloc.alloc(SymbolView, 1);
+    views[0] = view;
+    return views;
+}
+
 /// 收集指定位置的补全候选列表（自动区分点分成员补全、包/导入路径补全与无限定作用域补全）。
 /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者释放；条目内文本切片借用自 `StringInterner` 与 `view_arena`。
 pub fn completionsAt(
@@ -780,4 +857,20 @@ test "std.core 逻辑包的成员补全包含内置目录类型名且不重复" 
 /// 判定字节是否属于 ASCII 标识符字符。
 inline fn isIdentChar(ch: u8) bool {
     return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_';
+}
+
+test "重载组查询返回全部同名可调用声明" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const text = "func pick(x: Int64): Int64 { x }\nfunc pick(x: Rune): Rune { x }\n\nmain() {\n    println(pick(1))\n}\n";
+    const fid = try db.addWorkspaceFile("/overload/query/main.cj", text, .{});
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const call_offset = @as(u32, @intCast(std.mem.indexOf(u8, text, "pick(1)").?));
+    const views = try overloadsAt(&db, arena_state.allocator(), fid, call_offset);
+    try std.testing.expectEqual(@as(usize, 2), views.len);
+    try std.testing.expect(std.mem.indexOf(u8, views[0].signature_view.?.display, "Int64") != null);
+    try std.testing.expect(std.mem.indexOf(u8, views[1].signature_view.?.display, "Rune") != null);
 }

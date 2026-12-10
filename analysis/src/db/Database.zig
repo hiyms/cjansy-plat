@@ -1503,6 +1503,19 @@ pub const Database = struct {
         return queries_mod.references(self, alloc, target, include_decl);
     }
 
+    /// 收集目标位置所属重载组的全部可调用声明视图。
+    ///
+    /// 返回切片由 `alloc` 分配，结束后由调用者释放；视图内部字符串借用当前文件 `view_arena`。
+    /// 非可调用符号或只有一个候选时返回长度为 1 的切片，无符号时返回空切片。
+    pub fn overloadsAt(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        file: common.FileId,
+        offset: u32,
+    ) PlatformError![]SymbolView {
+        return queries_mod.overloadsAt(self, alloc, file, offset);
+    }
+
     /// 收集指定位置的补全候选列表。
     /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者释放；条目内文本切片借用自 `StringInterner` 与 `view_arena`。
     pub fn completionsAt(
