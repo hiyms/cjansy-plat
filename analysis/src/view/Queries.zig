@@ -200,6 +200,51 @@ pub fn references(
     return locs.toOwnedSlice(alloc);
 }
 
+/// 类型推断 inlay hint：绑定名之后应展示的推断类型。
+pub const InlayHint = struct {
+    /// 插入位置（绑定名之后）的字节偏移。
+    offset: u32,
+    /// 类型的可读显示文本。
+    display: []const u8,
+    /// 类型自身的文档注释；无文档为 `null`。
+    doc: ?[]const u8 = null,
+};
+
+/// 收集指定字节区间内、未写显式类型标注的 `let`/`var`/`const` 绑定的推断类型。
+///
+/// 返回切片由 `alloc` 分配；`display` 与 `doc` 借用自 `view_arena`/`StringInterner`。
+pub fn inlayHints(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    range: common.TextRange,
+) PlatformError![]InlayHint {
+    if (db.isPreloadViewFile(file)) return alloc.alloc(InlayHint, 0);
+    const rd = try db.resolve(file);
+    var out: std.ArrayListUnmanaged(InlayHint) = .empty;
+    errdefer out.deinit(alloc);
+
+    for (rd.locals) |local| {
+        // 只看 let/var/const 绑定：排除形参、条件模式、资源声明与局部函数。
+        if (local.kind != .variable and local.kind != .constant) continue;
+        if (local.callable_sig_idx != null) continue;
+        if (local.is_block_head_binding) continue;
+        if (local.annotated_ty != null) continue;
+        if (local.is_uninitialized_let) continue;
+        const decl_range = local.name_range;
+        if (decl_range.start < range.start or decl_range.end > range.end) continue;
+
+        const view = (try symbolAt(db, file, decl_range.start)) orelse continue;
+        if (view.type_view.id == ids.TypeId.fromIndex(0)) continue;
+        try out.append(alloc, .{
+            .offset = decl_range.end,
+            .display = view.type_view.display,
+            .doc = view.type_view.doc,
+        });
+    }
+    return out.toOwnedSlice(alloc);
+}
+
 /// 收集目标位置所属重载组的全部可调用声明视图。
 ///
 /// 悬停函数名或调用点时，LSP 需要列出全部重载；返回切片由 `alloc` 分配，视图内部字符串借用
@@ -1713,4 +1758,20 @@ test "补全：表达式中间与类型位置不提示关键字" {
             try std.testing.expect(cand.completion_kind != .keyword);
         }
     }
+}
+
+test "inlay hint 只为未标注类型的 let/var 绑定给出推断类型" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const text = "main() {\n    let x = 1\n    let y: Int64 = 2\n    var s = \"abc\"\n}\n";
+    const fid = try db.addWorkspaceFile("/inlay/hint/main.cj", text, .{});
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const hints = try inlayHints(&db, arena_state.allocator(), fid, .{ .start = 0, .end = @intCast(text.len) });
+    try std.testing.expectEqual(@as(usize, 2), hints.len);
+    try std.testing.expectEqualStrings("Int64", hints[0].display);
+    try std.testing.expectEqualStrings("String", hints[1].display);
+    try std.testing.expectEqualStrings("x", text[hints[0].offset - 1 .. hints[0].offset]);
+    try std.testing.expectEqualStrings("s", text[hints[1].offset - 1 .. hints[1].offset]);
 }

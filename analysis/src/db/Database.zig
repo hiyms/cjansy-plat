@@ -1504,6 +1504,16 @@ pub const Database = struct {
         return queries_mod.references(self, alloc, target, include_decl);
     }
 
+    /// 收集指定区间内未写显式类型标注的绑定的推断类型（inlay hint）。
+    pub fn inlayHints(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        file: common.FileId,
+        range: common.TextRange,
+    ) PlatformError![]queries_mod.InlayHint {
+        return queries_mod.inlayHints(self, alloc, file, range);
+    }
+
     /// 按名字查找可见符号视图（含预编译包公开符号），用于悬停回退。
     pub fn symbolsNamed(
         self: *Database,
