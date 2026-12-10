@@ -60,10 +60,34 @@ fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return true;
 }
 
-/// 是否需要对该候选做模糊匹配：前缀匹配总是保留，拼写错误时用得分兜底。
+/// 是否需要对该候选做模糊匹配。
+///
+/// 判定顺序：短前缀（1-2 个字符）只接受前缀匹配；其余接受前缀、子序列或删去一个字符后的
+/// 子序列（即一处拼写错误）。这样 `ArryList` 能命中 `ArrayList`，而 `le` 不会命中
+/// `CPointerResource` 这类只是散落包含字符的符号。
 pub fn matches(needle: []const u8, haystack: []const u8) bool {
     if (needle.len == 0) return true;
-    return score(needle, haystack) != null;
+    if (needle.len <= 2) return startsWithIgnoreCase(haystack, needle);
+    if (startsWithIgnoreCase(haystack, needle)) return true;
+    if (isSubsequenceIgnoreCase(haystack, needle)) return true;
+    if (needle.len > 64) return false;
+    var buffer: [64]u8 = undefined;
+    for (0..needle.len) |skip| {
+        @memcpy(buffer[0..skip], needle[0..skip]);
+        @memcpy(buffer[skip .. needle.len - 1], needle[skip + 1 ..]);
+        if (isSubsequenceIgnoreCase(haystack, buffer[0 .. needle.len - 1])) return true;
+    }
+    return false;
+}
+
+/// `needle` 是否为 `haystack` 的子序列（大小写不敏感）。
+fn isSubsequenceIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    var index: usize = 0;
+    for (haystack) |char| {
+        if (index >= needle.len) break;
+        if (std.ascii.toLower(char) == std.ascii.toLower(needle[index])) index += 1;
+    }
+    return index == needle.len;
 }
 
 test "模糊匹配容忍拼写错误" {
@@ -71,6 +95,8 @@ test "模糊匹配容忍拼写错误" {
     try std.testing.expect(matches("arraylist", "ArrayList"));
     try std.testing.expect(matches("prntln", "println"));
     try std.testing.expect(!matches("zzzz", "ArrayList"));
+    try std.testing.expect(matches("Ar", "ArrayList"));
+    try std.testing.expect(!matches("le", "CPointerResource"));
 }
 
 test "前缀匹配得分高于散落匹配" {
