@@ -37,10 +37,25 @@ pub const Location = struct {
     }
 };
 
+/// 补全候选的来源分类，供 LSP 映射 `CompletionItemKind` 与排序。
+pub const CompletionKind = enum {
+    /// 普通符号（函数、类型、变量等）。
+    symbol,
+    /// 语言关键字。
+    keyword,
+    /// 内置注解（`@C`、`@When` 等）。
+    annotation,
+    /// 用户声明的宏或注解宏。
+    macro,
+    /// 包路径（`import` 上下文）。
+    package,
+};
+
 /// 补全候选条目（文本切片借用自 `StringInterner` 与 `view_arena`，调用者不得单独释放）。
 pub const CompletionCandidate = struct {
     target: SymbolRef,
     kind: SymbolKind,
+    completion_kind: CompletionKind = .symbol,
     label: []const u8,
     detail: ?[]const u8 = null,
     doc: ?[]const u8 = null,
@@ -48,6 +63,8 @@ pub const CompletionCandidate = struct {
     is_extension_member: bool = false,
     /// 若该符号来自尚未导入的外部包（含预编译 `std` 子包），给出建议补充的包路径。
     auto_import_pkg: ?PackageId = null,
+    /// 自动导入时建议写入 `import` 语句的包完整路径。
+    auto_import_path: ?[]const u8 = null,
 };
 
 /// 定位单文件字节位置 `offset` 处的符号并返回只读 `SymbolView`（仅按需触发所在单个顶层声明项的 `typeCheckItem`）。
@@ -256,6 +273,140 @@ fn singleView(alloc: std.mem.Allocator, view: SymbolView) ![]SymbolView {
     return views;
 }
 
+/// 仓颉关键字表，用于补全；顺序按语言参考的声明与语句顺序排列。
+pub const keywords = [_][]const u8{
+    "abstract", "as",        "break",  "case",      "catch",    "class",    "const",   "continue",
+    "enum",     "extend",    "false",  "finally",   "for",      "foreign",  "func",    "if",
+    "import",   "in",        "init",   "interface", "internal", "is",       "let",     "macro",
+    "match",    "mut",       "None",   "open",      "operator", "override", "package", "private",
+    "prop",     "protected", "public", "redef",     "return",   "sealed",   "spawn",   "static",
+    "struct",   "super",     "sync",   "this",      "throw",    "true",     "try",     "type",
+    "unsafe",   "var",       "where",  "while",
+};
+
+/// 当前行是否处于 `import` 语句中；返回 `import` 之后到光标处的包路径片段。
+fn importPathPrefix(content: []const u8, offset: u32) ?[]const u8 {
+    var line_start: usize = @min(offset, content.len);
+    while (line_start > 0 and content[line_start - 1] != '\n') line_start -= 1;
+    const line = std.mem.trimStart(u8, content[line_start..@min(offset, content.len)], " \t");
+    const prefixes = [_][]const u8{
+        "public import ", "protected import ", "internal import ", "private import ", "import ",
+    };
+    for (prefixes) |prefix| {
+        if (std.mem.startsWith(u8, line, prefix))
+            return std.mem.trimStart(u8, line[prefix.len..], " \t");
+    }
+    return null;
+}
+
+/// 注解上下文补全：内置注解与当前作用域可见的用户宏。
+fn collectAnnotationCompletions(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    offset: u32,
+    prefix: []const u8,
+) PlatformError![]CompletionCandidate {
+    var out: std.ArrayListUnmanaged(CompletionCandidate) = .empty;
+    errdefer out.deinit(alloc);
+
+    for (common.annotation.name_specs) |spec| {
+        if (prefix.len > 0 and !std.mem.startsWith(u8, spec.name, prefix)) continue;
+        if (!common.isBuiltinAnnotationNameWithFeatures(spec.name, db.feature_set)) continue;
+        try out.append(alloc, .{
+            .target = .{ .prim = .unit },
+            .kind = .macro_,
+            .completion_kind = .annotation,
+            .label = spec.name,
+            .detail = "内置注解",
+        });
+    }
+
+    if (try db.scopeAt(file, offset)) |scope| {
+        const visible = try scope.collectVisibleSymbols(db.gpa, offset);
+        defer db.gpa.free(visible);
+        for (visible) |cand| {
+            if (cand.kind != .macro_) continue;
+            if (prefix.len > 0 and !std.mem.startsWith(u8, cand.label, prefix)) continue;
+            var dup = false;
+            for (out.items) |existing| {
+                if (std.mem.eql(u8, existing.label, cand.label)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            try out.append(alloc, .{
+                .target = cand.target,
+                .kind = .macro_,
+                .completion_kind = .macro,
+                .label = cand.label,
+                .detail = "宏",
+                .doc = cand.doc,
+            });
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// `import` 上下文补全包路径：工作区包与预编译索引提供的全部子包。
+fn collectPackagePathCompletions(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    prefix: []const u8,
+) PlatformError![]CompletionCandidate {
+    var out: std.ArrayListUnmanaged(CompletionCandidate) = .empty;
+    errdefer out.deinit(alloc);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+
+    var pkg_it = db.packages.keyIterator();
+    while (pkg_it.next()) |pkg_ptr| {
+        const pkg = pkg_ptr.*;
+        const name = try db.packageFullName(alloc, pkg);
+        try appendPackageCandidate(db, alloc, &out, &seen, pkg, name, prefix);
+    }
+
+    if (db.config.preload_provider) |prov| {
+        var queue: std.ArrayListUnmanaged(PackageId) = .empty;
+        defer queue.deinit(db.gpa);
+        const roots = try prov.vtable.listSubpackages(prov.ptr, db, null, db.gpa);
+        defer db.gpa.free(roots);
+        try queue.appendSlice(db.gpa, roots);
+        while (queue.pop()) |pkg| {
+            const name = try db.packageFullName(alloc, pkg);
+            try appendPackageCandidate(db, alloc, &out, &seen, pkg, name, prefix);
+            const children = try prov.vtable.listSubpackages(prov.ptr, db, pkg, db.gpa);
+            defer db.gpa.free(children);
+            try queue.appendSlice(db.gpa, children);
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// 追加一个包路径候选，按前缀过滤并按包名去重。
+fn appendPackageCandidate(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(CompletionCandidate),
+    seen: *std.StringHashMapUnmanaged(void),
+    pkg: PackageId,
+    name: []const u8,
+    prefix: []const u8,
+) !void {
+    _ = db;
+    if (prefix.len > 0 and !std.mem.startsWith(u8, name, prefix)) return;
+    const gop = try seen.getOrPut(alloc, name);
+    if (gop.found_existing) return;
+    try out.append(alloc, .{
+        .target = .{ .pkg = pkg },
+        .kind = .package,
+        .completion_kind = .package,
+        .label = name,
+        .detail = "包",
+    });
+}
+
 /// 收集指定位置的补全候选列表（自动区分点分成员补全、包/导入路径补全与无限定作用域补全）。
 /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者释放；条目内文本切片借用自 `StringInterner` 与 `view_arena`。
 pub fn completionsAt(
@@ -278,6 +429,14 @@ pub fn completionsAt(
 
     var dot_pos = cur;
     while (dot_pos > 0 and (content[dot_pos - 1] == ' ' or content[dot_pos - 1] == '\t')) dot_pos -= 1;
+
+    // 注解上下文：`@` 之后补全内置注解与用户宏，不再返回普通符号。
+    if (dot_pos > 0 and content[dot_pos - 1] == '@')
+        return collectAnnotationCompletions(db, alloc, file, safe_off, prefix);
+
+    // import 上下文：`import std.col` 之后补全包路径。
+    if (importPathPrefix(content, safe_off)) |path_prefix|
+        return collectPackagePathCompletions(db, alloc, path_prefix);
 
     if (dot_pos > 0 and content[dot_pos - 1] == '.') {
         const before_dot = dot_pos - 1;
@@ -304,6 +463,18 @@ pub fn completionsAt(
                 try out.append(alloc, cand);
             }
         }
+    }
+
+    // 关键字补全：与符号一起返回，由客户端按输入前缀过滤与排序。
+    for (keywords) |keyword| {
+        if (prefix.len > 0 and !std.mem.startsWith(u8, keyword, prefix)) continue;
+        try out.append(alloc, .{
+            .target = .{ .prim = .unit },
+            .kind = .variable,
+            .completion_kind = .keyword,
+            .label = keyword,
+            .detail = "关键字",
+        });
     }
 
     // 若配置了外部预编译索引且输入了非空前缀，附带可自动导入的标准库符号候选
@@ -873,4 +1044,56 @@ test "重载组查询返回全部同名可调用声明" {
     try std.testing.expectEqual(@as(usize, 2), views.len);
     try std.testing.expect(std.mem.indexOf(u8, views[0].signature_view.?.display, "Int64") != null);
     try std.testing.expect(std.mem.indexOf(u8, views[1].signature_view.?.display, "Rune") != null);
+}
+
+test "补全：@ 上下文返回内置注解与宏，不返回普通符号" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const text = "main() {\n    @Fr\n}\n";
+    const fid = try db.addWorkspaceFile("/complete/annotation.cj", text, .{});
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const offset = @as(u32, @intCast(std.mem.indexOf(u8, text, "@Fr").? + 3));
+    const candidates = try completionsAt(&db, arena_state.allocator(), fid, offset);
+    var has_frozen = false;
+    for (candidates) |cand| {
+        try std.testing.expect(cand.completion_kind == .annotation or cand.completion_kind == .macro);
+        if (std.mem.eql(u8, cand.label, "Frozen")) has_frozen = true;
+    }
+    try std.testing.expect(has_frozen);
+}
+
+test "补全：无限定作用域包含关键字" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const text = "main() {\n    le\n}\n";
+    const fid = try db.addWorkspaceFile("/complete/keyword.cj", text, .{});
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const offset = @as(u32, @intCast(std.mem.indexOf(u8, text, "le\n").? + 2));
+    const candidates = try completionsAt(&db, arena_state.allocator(), fid, offset);
+    var has_let = false;
+    for (candidates) |cand| {
+        if (cand.completion_kind == .keyword and std.mem.eql(u8, cand.label, "let")) has_let = true;
+    }
+    try std.testing.expect(has_let);
+}
+
+test "补全：import 上下文返回包路径" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const text = "import std.c\n\nmain() {}\n";
+    const fid = try db.addWorkspaceFile("/complete/import.cj", text, .{});
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const offset = @as(u32, @intCast(std.mem.indexOf(u8, text, "std.c").? + "std.c".len));
+    const candidates = try completionsAt(&db, arena_state.allocator(), fid, offset);
+    var has_core = false;
+    for (candidates) |cand| {
+        if (cand.completion_kind == .package and std.mem.eql(u8, cand.label, "std.core")) has_core = true;
+    }
+    try std.testing.expect(has_core);
 }
