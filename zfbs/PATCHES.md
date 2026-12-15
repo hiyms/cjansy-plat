@@ -41,6 +41,15 @@ pub const AnyExpr = union(enum(u8)) {
 
 上游的块来自 `alignedAlloc` 且不清零，`alignBackward` 留下的对齐空洞处于 `write()` 的输出区间内，会以未初始化堆内容进入序列化结果。现在块在分配时清零，结构体向量与结构体字段的临时缓冲在 `resize` 后清零（结构体内的 padding 不会被 `writeStruct` 写入）。
 
+## 联合体扩展成员与开放枚举（`src/types.zig`、`src/parse.zig`、`src/generate.zig`、`src/flatbuffers.zig`）
+
+仓颉编译器 `CjoFormat.fbs` 包含两类上游 `v0.4.0` 不支持的形态：
+
+- 联合成员可以是 `string` 或内联 `struct`（`ConstValue` 含 `StringValue:string` 与 `CompositeValue:CompositeValueIndex`）。`types.Union.Option` 增加可选的 `kind` 与 `struct_ref` 字段（`null` 表示 table，兼容既有 zon）；`parse.zig` 按反射的 `base_type` 记录成员种类，`generate.zig` 生成对应的 `flatbuffers.String` 或结构体成员，`decodeUnionField` 按成员类型构造值，校验器按成员种类分派字符串、结构体与表校验。
+- 联合向量（`[ConstValue]` 等）在 FlatBuffers 中编码为两个连续字段（标签向量与偏移向量）。`types.Vector.Element` 增加联合分支；`parse.zig` 合并两个字段并生成 `u32` 偏移向量访问器，校验器新增 `validateUnionVector` 逐元素按标签校验成员，表字段位计数把联合向量按两个字段位处理。
+
+`CjoFormat.fbs` 通过 FlatBuffers 自定义属性 `(open)` 标记追加兼容的枚举（`DeclKind`、`TypeKind`、`ExprKind`、`PackageKind`）。`types.Enum` 增加可选的 `open` 字段：`parse.zig` 读取 `(open)` 属性，`generate.zig` 为非开放枚举保持原输出、为开放枚举追加 `_`，`validateEnumValue` 对开放枚举接受未登记取值。
+
 ## 测试
 
 `zig build test` 覆盖上述改动，不需要 `flatc`：

@@ -10,6 +10,9 @@
         .frontend = .{
             .path = "../frontend",
         },
+        .cjo = .{
+            .path = "../cjo",
+        },
         .macro_rt = .{
             .path = "../macro-rt",
         },

@@ -76,6 +76,18 @@ pub const preload = struct {
     pub const View = @import("preload/View.zig");
 };
 
+const cjo_pkg = @import("cjo");
+const cjo_provider_mod = @import("cjo/Provider.zig");
+
+/// `.cjo` 格式解码、包集合与 Provider 接入子模块。
+pub const cjo = struct {
+    pub const Format = cjo_pkg.Format;
+    pub const File = cjo_pkg.File;
+    pub const Set = cjo_pkg.Set;
+    pub const DeclRef = cjo_pkg.DeclRef;
+    pub const Provider = cjo_provider_mod.Provider;
+};
+
 // 顶层高频类型重导出
 pub const InternedId = ids.InternedId;
 pub const ModuleId = ids.ModuleId;
@@ -5243,6 +5255,7 @@ test {
     _ = decl.Check;
     _ = macro_provider;
     _ = macro_expansion;
+    _ = @import("cjo/Provider.zig");
     _ = @import("fix/QuickFix.zig");
     _ = @import("fix/Text.zig");
     _ = @import("fix/Imports.zig");

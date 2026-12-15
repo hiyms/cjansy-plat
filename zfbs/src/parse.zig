@@ -89,17 +89,24 @@ pub const Parser = struct {
 
                     const t = enum_val.union_type() orelse
                         return error.InvalidUnion;
-                    if (t.base_type() != .Obj)
-                        return error.InvalidUnion;
-
-                    const object = try self.getObject(t.index());
-                    if (object.is_struct())
-                        return error.InvalidUnion;
 
                     option.* = .{
                         .name = try copyName(arena_allocator, enum_val.name()),
-                        .table = .{ .name = try copyName(arena_allocator, object.name()) },
                     };
+                    switch (t.base_type()) {
+                        .String => option.kind = .string,
+                        .Obj => {
+                            const object = try self.getObject(t.index());
+                            const member_name = try copyName(arena_allocator, object.name());
+                            if (object.is_struct()) {
+                                option.kind = .@"struct";
+                                option.struct_ref = .{ .name = member_name };
+                            } else {
+                                option.table = .{ .name = member_name };
+                            }
+                        },
+                        else => return error.InvalidUnion,
+                    }
 
                     if (enum_val.documentation()) |documentation|
                         option.documentation = try copyDocumentation(arena_allocator, documentation);
@@ -177,6 +184,11 @@ pub const Parser = struct {
                     .backing_integer = backing_integer,
                     .values = values,
                 };
+
+                if (enum_ref.attributes()) |attributes| {
+                    if (findAttribute(attributes, "open") != null)
+                        enum_t.open = true;
+                }
 
                 if (enum_ref.documentation()) |documentation|
                     enum_t.documentation = try copyDocumentation(arena_allocator, documentation);
@@ -329,6 +341,30 @@ pub const Parser = struct {
                             if (prev_field_type.base_type() != .UType)
                                 return error.InvalidTable;
                         },
+                        .Vector => switch (field_type.element()) {
+                            .UType => {
+                                if (field_id >= object_fields_len - 1)
+                                    return error.InvalidTable;
+                                const next_field = object_fields.get(field_map[field_id + 1]);
+                                const next_field_type = next_field.type();
+                                if (next_field_type.base_type() != .Vector or
+                                    next_field_type.element() != .Union or
+                                    next_field_type.index() != field_type.index())
+                                    return error.InvalidTable;
+                                union_field_count += 1;
+                            },
+                            .Union => {
+                                if (field_id == 0)
+                                    return error.InvalidTable;
+                                const prev_field = object_fields.get(field_map[field_id - 1]);
+                                const prev_field_type = prev_field.type();
+                                if (prev_field_type.base_type() != .Vector or
+                                    prev_field_type.element() != .UType or
+                                    prev_field_type.index() != field_type.index())
+                                    return error.InvalidTable;
+                            },
+                            else => {},
+                        },
                         else => {},
                     }
                 }
@@ -345,6 +381,10 @@ pub const Parser = struct {
                     const field_type = field_ref.type();
                     const field_name = field_ref.name();
                     const field_base_type = field_type.base_type();
+                    if (field_base_type == .Union)
+                        continue;
+                    if (field_base_type == .Vector and field_type.element() == .Union)
+                        continue;
                     switch (field_base_type) {
                         .Union => continue,
                         .UType => {
@@ -421,6 +461,11 @@ pub const Parser = struct {
                             const element = field_type.element();
 
                             const element_type: types.Vector.Element, const minalign: u16 = get_element: switch (element) {
+                                .UType => {
+                                    const enum_ref = try self.getEnum(field_type.index());
+                                    const union_ref_name = try copyName(arena_allocator, enum_ref.name());
+                                    break :get_element .{ .{ .@"union" = .{ .name = union_ref_name } }, @sizeOf(u32) };
+                                },
                                 .Bool => .{ .bool, @sizeOf(bool) },
                                 .Byte, .UByte, .Short, .UShort, .Int, .UInt, .Long, .ULong => {
                                     const int = try getInteger(element);
@@ -450,12 +495,12 @@ pub const Parser = struct {
                                         break :get_element .{ .{ .table = .{ .name = element_ref_name } }, @sizeOf(u32) };
                                     }
                                 },
-                                .None, .UType, .Union, .Array, .Vector, .Vector64, .MaxBaseType => {
+                                .None, .Union, .Array, .Vector, .Vector64, .MaxBaseType => {
                                     return error.InvalidVectorElement;
                                 },
                             };
 
-                            const element_size = field_type.element_size();
+                            const element_size = if (element == .UType) @as(u32, @sizeOf(u32)) else field_type.element_size();
                             if (element_size > std.math.maxInt(u16))
                                 return error.InvalidVectorElement;
 

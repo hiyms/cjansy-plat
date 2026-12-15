@@ -29,6 +29,15 @@ inline fn esc(name: []const u8) Escape {
     return .{ .name = name };
 }
 
+/// union 与 union 向量在 vtable 中占用两个连续字段位。
+fn fieldSlotCount(field_type: types.Table.Field.Type) u16 {
+    return switch (field_type) {
+        .@"union" => 2,
+        .vector => |vector| if (vector.element == .@"union") 2 else 1,
+        else => 1,
+    };
+}
+
 pub fn writeEnum(self: types.Enum, index: usize, writer: *std.Io.Writer) !void {
     if (self.documentation) |documentation|
         for (documentation) |line|
@@ -52,6 +61,9 @@ pub fn writeEnum(self: types.Enum, index: usize, writer: *std.Io.Writer) !void {
             \\
         , .{ value.name, value.value });
     }
+
+    if (self.open orelse false)
+        try writer.writeAll("    _,\n");
 
     try writer.writeAll("};\n\n");
 }
@@ -78,10 +90,20 @@ pub fn writeUnion(self: types.Union, index: usize, writer: *std.Io.Writer) !void
         if (option.documentation) |documentation|
             for (documentation) |line|
                 try writer.print("    ///{s}\n", .{line});
-        try writer.print(
-            \\    @"{s}": {f} = {d},
-            \\
-        , .{ option.name, esc(option.table.name), value });
+        switch (option.kind orelse .table) {
+            .table => try writer.print(
+                \\    @"{s}": {f} = {d},
+                \\
+            , .{ option.name, esc(option.table.name), value }),
+            .@"struct" => try writer.print(
+                \\    @"{s}": {f} = {d},
+                \\
+            , .{ option.name, esc(option.struct_ref.?.name), value }),
+            .string => try writer.print(
+                \\    @"{s}": flatbuffers.String = {d},
+                \\
+            , .{ option.name, value }),
+        }
     }
 
     try writer.writeAll("};\n\n");
@@ -135,6 +157,7 @@ const TableConstructor = struct {
                         .@"struct" => |struct_ref| try esc(struct_ref.name).format(writer),
                         .bit_flags => |bit_flags_ref| try esc(bit_flags_ref.name).format(writer),
                         .table => |table_ref| try esc(table_ref.name).format(writer),
+                        .@"union" => try writer.writeAll("u32"),
                         .string => try writer.writeAll("[]const u8"),
                     }
                     if (!field.required)
@@ -174,10 +197,7 @@ pub fn writeTable(self: types.Table, index: usize, writer: *std.Io.Writer) !void
 
     var field_id: u16 = 0;
     for (self.fields) |field| {
-        defer switch (field.type) {
-            .@"union" => field_id +|= 2,
-            else => field_id +|= 1,
-        };
+        defer field_id +|= fieldSlotCount(field.type);
 
         if (field.deprecated)
             continue;
@@ -231,18 +251,35 @@ pub fn writeTable(self: types.Table, index: usize, writer: *std.Io.Writer) !void
                 , .{field_id});
             },
             .vector => |vector| if (field.required) {
-                try writer.print(
-                    \\ flatbuffers.Vector({f}) {{
-                    \\        return flatbuffers.decodeVectorField({f}, {d}, @"#self".@"#ref") orelse
-                    \\            @panic("missing {s}.{s} field");
-                    \\    }}
-                , .{ vector.element, vector.element, field_id, self.name, field.name });
+                if (vector.element == .@"union") {
+                    try writer.print(
+                        \\ flatbuffers.Vector(u32) {{
+                        \\        return flatbuffers.decodeVectorField(u32, {d}, @"#self".@"#ref") orelse
+                        \\            @panic("missing {s}.{s} field");
+                        \\    }}
+                    , .{ field_id + 1, self.name, field.name });
+                } else {
+                    try writer.print(
+                        \\ flatbuffers.Vector({f}) {{
+                        \\        return flatbuffers.decodeVectorField({f}, {d}, @"#self".@"#ref") orelse
+                        \\            @panic("missing {s}.{s} field");
+                        \\    }}
+                    , .{ vector.element, vector.element, field_id, self.name, field.name });
+                }
             } else {
-                try writer.print(
-                    \\ ?flatbuffers.Vector({f}) {{
-                    \\        return flatbuffers.decodeVectorField({f}, {d}, @"#self".@"#ref");
-                    \\    }}
-                , .{ vector.element, vector.element, field_id });
+                if (vector.element == .@"union") {
+                    try writer.print(
+                        \\ ?flatbuffers.Vector(u32) {{
+                        \\        return flatbuffers.decodeVectorField(u32, {d}, @"#self".@"#ref");
+                        \\    }}
+                    , .{field_id + 1});
+                } else {
+                    try writer.print(
+                        \\ ?flatbuffers.Vector({f}) {{
+                        \\        return flatbuffers.decodeVectorField({f}, {d}, @"#self".@"#ref");
+                        \\    }}
+                    , .{ vector.element, vector.element, field_id });
+                }
             },
             .table => |table_ref| if (field.required) {
                 try writer.print(
@@ -533,4 +570,47 @@ test "writeUnion 用 schema 里的成员名生成 tag" {
     const output = writer.buffered();
     try std.testing.expect(std.mem.indexOf(u8, output, "@\"BINARY_EXPR\": @\"ASTFormat\".@\"BinaryExpr\" = 1,") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "@\"BLOCK\": @\"ASTFormat\".@\"Block\" = 2,") != null);
+}
+
+test "writeUnion 支持 string 与 struct 成员" {
+    const options = [_]types.Union.Option{
+        .{ .name = "TEXT", .kind = .string },
+        .{ .name = "POINT", .kind = .@"struct", .struct_ref = .{ .name = "Demo.Point" } },
+    };
+    const union_t: types.Union = .{ .name = "Demo.Value", .options = &options };
+
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeUnion(union_t, 0, &writer);
+
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "@\"TEXT\": flatbuffers.String = 1,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "@\"POINT\": @\"Demo\".@\"Point\" = 2,") != null);
+}
+
+test "writeEnum 为开放枚举生成非穷举标记" {
+    const values = [_]types.Enum.Value{
+        .{ .name = "A", .value = 0 },
+        .{ .name = "B", .value = 1 },
+    };
+    const enum_open: types.Enum = .{
+        .name = "Demo.Kind",
+        .backing_integer = .u16,
+        .values = &values,
+        .open = true,
+    };
+
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeEnum(enum_open, 0, &writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "    _,\n") != null);
+
+    var plain_buffer: [1024]u8 = undefined;
+    var plain_writer = std.Io.Writer.fixed(&plain_buffer);
+    try writeEnum(.{
+        .name = "Demo.Kind",
+        .backing_integer = .u16,
+        .values = &values,
+    }, 0, &plain_writer);
+    try std.testing.expect(std.mem.indexOf(u8, plain_writer.buffered(), "    _,\n") == null);
 }

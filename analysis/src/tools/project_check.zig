@@ -26,6 +26,8 @@ const usage =
     \\  --compile-macro                   宏包编译模式（跳过宏调用展开与 main 检查）
     \\  --cfg <key=value>                 @When 条件编译自定义键，可重复
     \\  --precompiled <文件>              预编译索引文件，作为只读 Provider 挂载，可重复
+    \\  --cjo <文件>                     .cjo 依赖文件，作为只读 Provider 挂载，可重复
+    \\  --cjo-dir <目录>                 递归收集目录下的 .cjo 依赖文件，可重复
     \\  --macro-lib <名称=路径>           宏包全名到动态库的映射，可重复
     \\  --runtime-lib <路径>              CJ Runtime 动态库
     \\  --worker <路径>                   macro-rt-worker 可执行文件
@@ -52,6 +54,8 @@ const Options = struct {
     compile_macro: bool = false,
     cfgs: std.ArrayListUnmanaged(analysis.platform.when_config.CustomKey) = .empty,
     precompiled: std.ArrayListUnmanaged([]const u8) = .empty,
+    cjo_files: std.ArrayListUnmanaged([]const u8) = .empty,
+    cjo_dirs: std.ArrayListUnmanaged([]const u8) = .empty,
     macro_libs: std.ArrayListUnmanaged(native.MacroLibEntry) = .empty,
     runtime_lib: ?[]const u8 = null,
     worker: ?[]const u8 = null,
@@ -116,7 +120,40 @@ fn collectSources(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) ![]const
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.basename, ".cj")) continue;
         const full = try std.fs.path.resolveAlloc(gpa, &.{ dir_path, entry.path });
-        try out.append(gpa, full);
+        out.append(gpa, full) catch |err| {
+            gpa.free(full);
+            return err;
+        };
+    }
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+    return out.toOwnedSlice(gpa);
+}
+
+/// 收集 `dir_path` 下全部 `.cjo` 文件的绝对路径。
+fn collectCjoFiles(gpa: std.mem.Allocator, io: Io, dir_path: []const u8) ![]const []const u8 {
+    var dir = try Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+
+    var walker = try dir.walk(gpa);
+    defer walker.deinit();
+
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (out.items) |item| gpa.free(item);
+        out.deinit(gpa);
+    }
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.basename, ".cjo")) continue;
+        const full = try std.fs.path.resolveAlloc(gpa, &.{ dir_path, entry.path });
+        out.append(gpa, full) catch |err| {
+            gpa.free(full);
+            return err;
+        };
     }
     std.mem.sort([]const u8, out.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
@@ -233,6 +270,16 @@ fn parseArgs(gpa: std.mem.Allocator, io: Io, args: anytype) !Options {
         } else if (std.mem.eql(u8, arg, "--precompiled")) {
             const value = args.next() orelse return error.MissingValue;
             try opts.precompiled.append(gpa, try gpa.dupe(u8, value));
+        } else if (std.mem.eql(u8, arg, "--cjo")) {
+            const value = args.next() orelse return error.MissingValue;
+            try opts.cjo_files.append(gpa, try gpa.dupe(u8, value));
+        } else if (optEqValue(arg, "--cjo=")) |value| {
+            try opts.cjo_files.append(gpa, try gpa.dupe(u8, value));
+        } else if (std.mem.eql(u8, arg, "--cjo-dir")) {
+            const value = args.next() orelse return error.MissingValue;
+            try opts.cjo_dirs.append(gpa, try gpa.dupe(u8, value));
+        } else if (optEqValue(arg, "--cjo-dir=")) |value| {
+            try opts.cjo_dirs.append(gpa, try gpa.dupe(u8, value));
         } else if (std.mem.eql(u8, arg, "--macro-lib")) {
             const value = args.next() orelse return error.MissingValue;
             try opts.macro_libs.append(gpa, try parseMacroLib(gpa, value));
@@ -383,6 +430,32 @@ pub fn main(init: std.process.Init) !u8 {
         db_config.preload_provider = chain.provider();
     }
     defer if (preload_chain) |chain| chain.deinit();
+
+    // `.cjo` 依赖必须先于 Database 构造；Provider 与 Set 的生命周期覆盖 Database 全程。
+    var cjo_set: ?*analysis.cjo.Set = null;
+    var cjo_provider: ?*analysis.cjo.Provider = null;
+    defer if (cjo_set) |set| set.deinit();
+    defer if (cjo_provider) |provider| provider.deinit();
+    if (opts.cjo_files.items.len > 0 or opts.cjo_dirs.items.len > 0) {
+        var paths: std.ArrayListUnmanaged([]const u8) = .empty;
+        for (opts.cjo_files.items) |path| try paths.append(run, try run.dupe(u8, path));
+        for (opts.cjo_dirs.items) |raw_dir| {
+            const dir_path = try absoluteDir(run, io, raw_dir);
+            const found = try collectCjoFiles(run, io, dir_path);
+            for (found) |path| try paths.append(run, path);
+        }
+        const bytes = try run.alloc([]const u8, paths.items.len);
+        for (paths.items, 0..) |path, i| {
+            bytes[i] = try Io.Dir.cwd().readFileAlloc(io, path, run, .limited(std.math.maxInt(u32)));
+        }
+        const set = try run.create(analysis.cjo.Set);
+        const provider = try run.create(analysis.cjo.Provider);
+        set.* = try analysis.cjo.Set.init(run, bytes, .{ .experimental = opts.experimental });
+        provider.* = analysis.cjo.Provider.init(gpa, set, if (preload_chain) |chain| chain.provider() else null);
+        cjo_set = set;
+        cjo_provider = provider;
+        db_config.preload_provider = provider.provider();
+    }
 
     var db = try analysis.Database.init(gpa, db_config);
     defer db.deinit();

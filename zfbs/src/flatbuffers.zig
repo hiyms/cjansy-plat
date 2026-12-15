@@ -204,7 +204,17 @@ pub inline fn decodeUnionField(comptime T: type, comptime tag_id: u16, comptime 
 
     inline for (tag_info.field_names, tag_info.field_values) |tag_name, tag_field_value| {
         if (tag_field_value > 0 and tag_field_value == tag_value) {
-            return @unionInit(T, tag_name, .{ .@"#ref" = ref_ref });
+            const FieldT = @FieldType(T, tag_name);
+            const value: FieldT = switch (@typeInfo(FieldT)) {
+                .pointer => decodeString(ref_field_ref),
+                .@"struct" => blk: {
+                    if (@hasDecl(FieldT, "#kind") and FieldT.@"#kind" == Kind.Struct)
+                        break :blk decodeStruct(FieldT, ref_ref);
+                    break :blk .{ .@"#ref" = ref_ref };
+                },
+                else => @compileError("unsupported union member type"),
+            };
+            return @unionInit(T, tag_name, value);
         }
     }
 
@@ -579,13 +589,43 @@ fn validateTableRef(self: *Validator, table_t: *const types.Table, ref: Ref) Val
                     return error.InvalidUnionTag;
 
                 const option = union_t.options[tag_value - 1];
-                const option_t = try self.schema.getTable(option.table);
-
                 const field_ref = try vtable.getFieldRef(field_id + 1) orelse
                     return error.InvalidUnion;
 
-                const field_table_ref = try validateUOffset(field_ref);
-                try validateTableRef(self, option_t, field_table_ref);
+                switch (option.kind orelse .table) {
+                    .table => {
+                        const option_t = try self.schema.getTable(option.table);
+                        const field_table_ref = try validateUOffset(field_ref);
+                        try validateTableRef(self, option_t, field_table_ref);
+                    },
+                    .@"struct" => {
+                        const option_t = try self.schema.getStruct(option.struct_ref.?);
+                        const field_struct_ref = try validateUOffset(field_ref);
+                        try validateStruct(self, option_t, field_struct_ref);
+                    },
+                    .string => try validateString(self, field_ref),
+                }
+            },
+            .vector => |vector_t| {
+                if (vector_t.element == .@"union") {
+                    defer field_id += 2;
+                    const union_t = try self.schema.getUnion(vector_t.element.@"union");
+
+                    const tag_field_ref = try vtable.getFieldRef(field_id);
+                    const values_field_ref = try vtable.getFieldRef(field_id + 1);
+                    if (tag_field_ref == null and values_field_ref == null) continue;
+                    const tags = tag_field_ref orelse return error.InvalidUnion;
+                    const values = values_field_ref orelse return error.InvalidUnion;
+                    try validateUnionVector(self, union_t, tags, values);
+                    continue;
+                }
+
+                defer field_id += 1;
+                const field_ref = try vtable.getFieldRef(field_id) orelse
+                    if (field.required) {
+                        return error.Required;
+                    } else continue;
+                try validateVector(self, vector_t, field_ref);
             },
             else => {
                 defer field_id += 1;
@@ -639,6 +679,9 @@ fn validateEnum(enum_t: *const types.Enum, ref: Ref) ValidationError!void {
 }
 
 fn validateEnumValue(enum_t: *const types.Enum, value: i64) !void {
+    if (enum_t.open orelse false)
+        return;
+
     for (enum_t.values) |enum_value|
         if (enum_value.value == value)
             return;
@@ -785,7 +828,61 @@ fn validateVector(self: *Validator, vector_t: types.Vector, ref: Ref) Validation
                 const element_table_ref = try validateUOffset(element_ref);
                 try validateTableRef(self, field_t, element_table_ref);
             },
+            .@"union" => return error.InvalidUnion,
             .string => try validateString(self, element_ref),
+        }
+    }
+}
+
+/// 校验 union 向量：标签向量与偏移向量长度相同，逐元素按标签分派到 table、struct 或 string。
+fn validateUnionVector(
+    self: *Validator,
+    union_t: *const types.Union,
+    tag_field_ref: Ref,
+    values_field_ref: Ref,
+) ValidationError!void {
+    try self.spend();
+
+    const tags_ref = try validateUOffset(tag_field_ref);
+    try validateScalar(@sizeOf(u32), tags_ref);
+    const count: usize = tags_ref.decodeScalar(u32);
+    if (count > tags_ref.len - @as(usize, tags_ref.offset) - @sizeOf(u32))
+        return error.VectorLengthInvalid;
+
+    const vals_ref = try validateUOffset(values_field_ref);
+    try validateScalar(@sizeOf(u32), vals_ref);
+    const val_count: usize = vals_ref.decodeScalar(u32);
+    if (val_count != count)
+        return error.InvalidUnion;
+    const val_bytes = std.math.mul(usize, @sizeOf(u32), count) catch
+        return error.VectorLengthInvalid;
+    if (val_bytes > vals_ref.len - @as(usize, vals_ref.offset) - @sizeOf(u32))
+        return error.VectorLengthInvalid;
+
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        try self.spend();
+        const tag_slot = try tryAdd(tags_ref, @sizeOf(u32) + i);
+        const tag = tag_slot.decodeScalar(u8);
+        if (tag == 0)
+            continue;
+        if (tag > union_t.options.len)
+            return error.InvalidUnionTag;
+
+        const option = union_t.options[tag - 1];
+        const val_slot = try tryAdd(vals_ref, @sizeOf(u32) + @sizeOf(u32) * i);
+        switch (option.kind orelse .table) {
+            .table => {
+                const option_t = try self.schema.getTable(option.table);
+                const value_ref = try validateUOffset(val_slot);
+                try validateTableRef(self, option_t, value_ref);
+            },
+            .@"struct" => {
+                const option_t = try self.schema.getStruct(option.struct_ref.?);
+                const value_ref = try validateUOffset(val_slot);
+                try validateStruct(self, option_t, value_ref);
+            },
+            .string => try validateString(self, val_slot),
         }
     }
 }
@@ -1072,6 +1169,7 @@ pub const Builder = struct {
         for (t.fields) |field| {
             switch (field.type) {
                 .@"union" => field_id += 2,
+                .vector => |vector| field_id += if (vector.element == .@"union") 2 else 1,
                 else => field_id += 1,
             }
         }
@@ -1086,6 +1184,7 @@ pub const Builder = struct {
         inline for (t.fields) |field| {
             defer switch (field.type) {
                 .@"union" => field_id += 2,
+                .vector => |vector| field_id += if (vector.element == .@"union") 2 else 1,
                 else => field_id += 1,
             };
 
@@ -1098,7 +1197,7 @@ pub const Builder = struct {
                         const vector_len: u32 = @truncate(vector_t.element_size * value.len);
 
                         switch (vector_t.element) {
-                            .bool, .int, .float, .@"enum", .bit_flags => {
+                            .bool, .int, .float, .@"enum", .bit_flags, .@"union" => {
                                 self.offset = std.mem.alignBackward(i64, self.offset - vector_len, vector_t.minalign);
                                 while (self.capacity() + self.offset < 0)
                                     try self.prepend();
@@ -1175,6 +1274,7 @@ pub const Builder = struct {
         inline for (t.fields) |field| {
             defer switch (field.type) {
                 .@"union" => field_id += 2,
+                .vector => |vector| field_id += if (vector.element == .@"union") 2 else 1,
                 else => field_id += 1,
             };
 

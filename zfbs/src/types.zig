@@ -49,6 +49,8 @@ pub const Enum = struct {
     backing_integer: Integer,
     values: []const Enum.Value,
     documentation: ?[]const []const u8 = null,
+    /// FlatBuffers `(open)` 属性：生成的 Zig 枚举追加 `_` 并接受未知取值。
+    open: ?bool = null,
 
     pub fn format(self: Enum, writer: *std.Io.Writer) !void {
         try std.zon.stringify.serialize(self, .{
@@ -59,10 +61,21 @@ pub const Enum = struct {
 
 pub const Union = struct {
     pub const Option = struct {
+        pub const Kind = enum {
+            table,
+            @"struct",
+            string,
+        };
+
         /// union 声明里的成员名（如 `BINARY_EXPR`），不一定等于成员表名。
         name: []const u8,
         documentation: ?[]const []const u8 = null,
-        table: TableRef,
+        /// table 成员的目标类型；非 table 成员保留空表名。
+        table: TableRef = .{ .name = "" },
+        /// 成员种类；`null` 表示 table（兼容既有 zon 文件）。
+        kind: ?Kind = null,
+        /// struct 成员的目标类型。
+        struct_ref: ?StructRef = null,
     };
 
     name: []const u8,
@@ -131,6 +144,7 @@ pub const Vector = struct {
         @"struct": StructRef,
         bit_flags: BitFlagsRef,
         table: TableRef,
+        @"union": UnionRef,
         string,
 
         pub fn format(self: Element, writer: *std.Io.Writer) !void {
@@ -142,6 +156,7 @@ pub const Vector = struct {
                 .@"struct" => |t| try esc(t.name).format(writer),
                 .bit_flags => |t| try esc(t.name).format(writer),
                 .table => |t| try esc(t.name).format(writer),
+                .@"union" => |t| try esc(t.name).format(writer),
                 .string => try writer.writeAll("flatbuffers.String"),
             }
         }

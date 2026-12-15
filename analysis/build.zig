@@ -19,6 +19,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const cjo_dep = b.dependency("cjo", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const cjo_mod = cjo_dep.module("cjo");
+
     const mod = b.addModule("analysis", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -26,6 +32,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "common", .module = common_dep.module("common") },
             .{ .name = "frontend", .module = frontend_dep.module("frontend") },
+            .{ .name = "cjo", .module = cjo_mod },
         },
     });
 
