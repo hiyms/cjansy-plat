@@ -74,6 +74,8 @@ const MacroCallNode = struct {
     start: u32,
     /// 片段文本中的终点。
     end: u32,
+    /// 片段内最近的声明作用域。
+    scope: wire.CallScope = .unknown,
     /// 由语法树还原的调用点。
     site: wire.CallSite,
 };
@@ -83,6 +85,8 @@ const Resolved = struct {
     tokens: []const wire.WireToken,
     parse: ?fragment.Result = null,
     failed: bool = false,
+    /// 被转义 `@` 在 `tokens` 中的下标。
+    escaped: []const usize = &.{},
 };
 
 /// 一次调用的产物。
@@ -91,6 +95,8 @@ const Product = struct {
     ok: bool,
     reason: []const u8 = "",
     parse: ?fragment.Result = null,
+    /// 产物中被转义 `@` 在 `tokens` 中的下标（由输入转义位置沿用）。
+    escaped: []const usize = &.{},
 };
 
 /// 一次宏体调用的堆上上下文单元。
@@ -131,6 +137,10 @@ pub const Session = struct {
     session_id: u64 = 0,
     /// 当前会话的源文件标识。
     file_id: u32 = 0,
+    /// 调用点文件所属包全名（嵌套内置宏 `@sourcePackage`）。
+    builtin_package: []const u8 = "",
+    /// 调用点文件路径（嵌套内置宏 `@sourceFile`）。
+    builtin_file: []const u8 = "",
 
     /// 创建会话驱动。`macro_libs` 与 `runtime` 必须在驱动存活期间保持有效。
     pub fn init(
@@ -171,6 +181,8 @@ pub const Session = struct {
         self.diagnostics = .empty;
         self.session_id = session_id;
         self.file_id = request.file_id;
+        self.builtin_package = request.source_package;
+        self.builtin_file = request.source_file;
         self.bindings = request.bindings;
 
         // 对应编译器 `ResetForNextEval()` 清空 `usedMacroPkgs`：每个会话重跑一次宏包的
@@ -178,7 +190,7 @@ pub const Session = struct {
         var packages = self.packages.iterator();
         while (packages.next()) |entry| entry.value_ptr.*.initialized = false;
 
-        const product = try self.expandCall(&request.root, request.root.parents, null);
+        const product = try self.expandCall(&request.root, request.root.parents, null, true);
         return .{
             .root_tokens = product.tokens,
             .product_text = try self.renderText(product.tokens),
@@ -201,6 +213,7 @@ pub const Session = struct {
         site: *const wire.CallSite,
         parents: []const []const u8,
         parent_ctx: ?*hooks.MacroContext,
+        is_root: bool,
     ) Error!Product {
         const unit = try self.createUnit(site, parents);
         var owned = true;
@@ -208,14 +221,18 @@ pub const Session = struct {
         const ctx = &unit.ctx;
 
         // 1. 先展开输入里的子调用：调用看到的输入必须已经包含全部子调用的产物。
-        const resolved = try self.resolveChildren(site, parents, ctx, site.input_tokens);
+        const resolved = try self.resolveChildren(site, parents, ctx, site.input_tokens, .input, is_root, false, &.{});
         if (resolved.failed) {
             try self.recordCall(site, .failed, "child macro expansion failed");
             return .{ .tokens = resolved.tokens, .ok = false, .reason = "child macro expansion failed" };
         }
 
         // 2. 调用宏体。超时后 cjthread 仍在运行并引用 `unit`，因此不能回收它。
-        const body = self.invoke(unit, site, resolved.tokens) catch |err| {
+        var escaped_input: std.ArrayListUnmanaged(wire.WireToken) = .empty;
+        for (resolved.escaped) |index| {
+            if (index < resolved.tokens.len) escaped_input.append(self.arena, resolved.tokens[index]) catch return error.OutOfMemory;
+        }
+        const body = self.invoke(unit, site, resolved.tokens, escaped_input.items) catch |err| {
             if (err == error.Timeout) {
                 @atomicStore(bool, &ctx.aborted, true, .release);
                 owned = false;
@@ -229,8 +246,8 @@ pub const Session = struct {
             return .{ .tokens = site.input_tokens, .ok = false, .reason = body.reason };
         }
 
-        // 3. 产物内部同样按 post-order 展开。
-        const expanded = try self.resolveChildren(site, parents, ctx, body.tokens);
+        // 3. 产物内部同样按 post-order 展开（仅展开产物中的内置宏；普通残留宏调用留给诊断）。
+        const expanded = try self.resolveChildren(site, parents, ctx, body.tokens, .product, false, !is_root, body.escaped);
         if (expanded.failed) {
             try self.recordCall(site, .failed, "child macro expansion in product failed");
             return .{ .tokens = body.tokens, .ok = false, .reason = "child macro expansion in product failed" };
@@ -244,18 +261,23 @@ pub const Session = struct {
     /// 任一子调用失败即失败：参考实现 `IsMacroCallReadyForEval` 在子调用 `FAIL` 时把父调用置为
     /// `FAIL`（`MacroEvaluation.cpp:436-449`），父宏体不再执行，失败子调用的输入也不会被当成产物
     /// 替换回父调用。
+    const Phase = enum { input, product };
+
     fn resolveChildren(
         self: *Session,
         site: *const wire.CallSite,
         parents: []const []const u8,
         ctx: *hooks.MacroContext,
         initial: []const wire.WireToken,
+        phase: Phase,
+        is_root: bool,
+        lenient: bool,
+        initial_escaped: []const usize,
     ) Error!Resolved {
-        const kind = fragmentKindOf(site);
         var current: []const wire.WireToken = initial;
         // 被转义 `@` 在当前 token 流里的下标。转义 `\` 在预处理时已删除，标记必须跨轮保留，
         // 否则后续轮次会把转义 `@` 当成真正的宏调用。
-        var escaped: []usize = &.{};
+        var escaped: []usize = @constCast(initial_escaped);
 
         var rounds: usize = 0;
         while (rounds < max_expansion_rounds) : (rounds += 1) {
@@ -267,39 +289,257 @@ pub const Session = struct {
             current = preprocessed.tokens;
             escaped = preprocessed.escaped;
 
+            const kind: fragment.Kind = if (phase == .input and !site.has_paren_input)
+                inputKindOf(site)
+            else if (phase == .product and site.adaptive_product)
+                adaptiveProductKind(site, current)
+            else
+                fragmentKindOf(site);
             const layout = fragment.layoutText(self.arena, current) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.NotConverging,
             };
             const escaped_at = try escapedOffsets(self.arena, escaped, layout.spans);
             var err_text: []const u8 = "";
-            const parsed = fragment.parse(self.arena, self.arena, kind, layout.text, current, self.options.features, self.file_id, &err_text) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                // 输入不构成合法片段时无法定位子调用，原样交给宏体。
-                else => return .{ .tokens = current, .parse = null },
-            };
+            var parse_errors: std.ArrayListUnmanaged(common.ParseError) = .empty;
+            const parsed = if (phase == .product)
+                fragment.parseProductWithErrors(self.arena, self.arena, kind, layout.text, current, self.options.features, self.file_id, &err_text, &parse_errors) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ParseFailed => {
+                        if (lenient) return .{ .tokens = current, .parse = null };
+                        for (parse_errors.items) |perr| {
+                            const diag = common.parse_error.parseErrorToDiagnostic(
+                                self.arena,
+                                .{ .index = self.file_id, .generation = 0 },
+                                layout.text,
+                                perr,
+                            ) catch return error.OutOfMemory;
+                            try self.recordDiagnostic(site, diag.message);
+                        }
+                        return .{ .tokens = current, .parse = null, .failed = true };
+                    },
+                    else => return .{ .tokens = current, .parse = null, .failed = true },
+                }
+            else
+                fragment.parseWithErrors(self.arena, self.arena, kind, layout.text, current, self.options.features, self.file_id, &err_text, &parse_errors) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ParseFailed => {
+                        // 输入是一段原始 token 流，编译器只在 `@` 处按 `ParseDecl` 尝试子宏调用，
+                        // 不会把整段输入当表达式/声明校验（`@M(var a = 1)` 合法）。整段解析
+                        // 失败时退回 token 级扫描，逐个 `@` 解析并展开子调用，不产生解析诊断。
+                        if (phase == .input and (is_root or site.has_paren_input)) {
+                            return try self.resolveInputByTokens(site, parents, ctx, current, escaped);
+                        }
+                        if (phase == .product and lenient) {
+                            return .{ .tokens = current, .parse = null };
+                        }
+                        for (parse_errors.items) |perr| {
+                            const diag = common.parse_error.parseErrorToDiagnostic(
+                                self.arena,
+                                .{ .index = self.file_id, .generation = 0 },
+                                layout.text,
+                                perr,
+                            ) catch return error.OutOfMemory;
+                            try self.recordDiagnostic(site, diag.message);
+                        }
+                        return .{ .tokens = current, .parse = null, .failed = true };
+                    },
+                    else => return .{ .tokens = current, .parse = null, .failed = true },
+                };
+            if (phase == .product and !lenient and isDeclFragmentKind(kind) and escaped.len != 0) {
+                // 转义 `@` 保留在产物中：cjc 以 `EnableCustomAnno` 重解析产物，把 `@name`
+                // 当作注解；注解之后不是合法声明起始时报 `expected declaration, found ...`。
+                for (escaped) |index| {
+                    if (index >= current.len or !isAtToken(current[index])) continue;
+                    const next = annotationEndIndex(current, index);
+                    if (next >= current.len) continue;
+                    if (canStartDeclToken(current[next].tag)) continue;
+                    const msg = std.fmt.allocPrint(self.arena, "expected declaration, found `{s}`", .{current[next].value}) catch return error.OutOfMemory;
+                    try self.recordDiagnostic(site, msg);
+                    return .{ .tokens = current, .parse = parsed, .failed = true };
+                }
+            }
+            if (phase == .product and kind == .expr and !lenient) {
+                // 表达式位置产物必须恰好是一个表达式：解析器只消费首表达式时剩余
+                // `,`/`:` 等 token（`1,2`、`10:2`）按 cjc 报产物表达式数量/尾随 token 错误。
+                var trailing: ?[]const u8 = null;
+                for (current[parsed.processed_tokens..]) |tok| {
+                    switch (tok.tag) {
+                        .nl, .semi, .comment => continue,
+                        else => {
+                            trailing = tok.value;
+                            break;
+                        },
+                    }
+                }
+                if (trailing) |tok_text| {
+                    const msg = if (std.mem.eql(u8, tok_text, ":"))
+                        "expected operator or end of expression"
+                    else
+                        "expected one expr, but found exprs or other node";
+                    try self.recordDiagnostic(site, msg);
+                    return .{ .tokens = current, .parse = parsed, .failed = true };
+                }
+            }
             const calls = try self.collectCalls(&parsed, current, site, escaped_at);
-            if (calls.len == 0) return .{ .tokens = current, .parse = parsed };
+            if (calls.len == 0) return .{ .tokens = current, .parse = parsed, .escaped = escaped };
 
             var spliced: []const wire.WireToken = current;
             var index = calls.len;
+            var expanded_any = false;
             while (index > 0) {
                 index -= 1;
                 const call = calls[index];
                 var child_site = call.site;
                 child_site.parents = try self.childParents(parents, site.name);
-                const product = try self.expandCall(&child_site, child_site.parents, ctx);
-                // 子调用失败：父调用直接失败，停止本轮剩余的拼接与递归。
-                if (!product.ok) return .{ .tokens = current, .parse = parsed, .failed = true };
+                var child_product: Product = undefined;
+                if (builtinKindOf(child_site.name)) |builtin| {
+                    child_product = try expandBuiltinChild(self, &child_site, builtin);
+                    if (!child_product.ok) return .{ .tokens = current, .parse = parsed, .failed = true };
+                } else if (child_site.package.len == 0 and !child_site.has_paren_input) {
+                    // 未绑定宏定义且无括号：编译器按自定义注解处理，规范化注解头 token 后保留
+                    // 被修饰声明；带括号的未绑定调用仍按宏调用失败。
+                    var covered = parsed.tokenRangeOf(call.start, call.end);
+                    // `tokenRangeOf` 可能把前导换行并入区间；注解头从 `@` 开始，前导词法单元留在原位。
+                    while (covered.start < covered.end and
+                        current[covered.start].tag != .at and current[covered.start].tag != .at_excl)
+                    {
+                        covered.start += 1;
+                    }
+                    if (covered.start >= covered.end) continue;
+                    const annotation_tokens = try annotationCallTokens(self.arena, current[covered.start..covered.end]);
+                    const before = current[covered.start..covered.end];
+                    var unchanged = annotation_tokens.len == before.len;
+                    if (unchanged) {
+                        for (annotation_tokens, before) |a, b| {
+                            if (a.tag != b.tag or !std.mem.eql(u8, a.value, b.value)) {
+                                unchanged = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (unchanged) continue;
+                    expanded_any = true;
+                    escaped = shiftEscaped(escaped, covered.start, covered.end, annotation_tokens.len);
+                    spliced = try self.splice(spliced, covered.start, covered.end, annotation_tokens);
+                    continue;
+                } else {
+                    // 产物里的残留宏调用按编译器 `ReEvalAfterEvalMacroCalls` 继续递归展开；
+                    // 只有展开后仍残留（绑定缺失/递归不收敛）才由 analysis 报残留诊断。
+                    child_product = try self.expandCall(&child_site, child_site.parents, ctx, false);
+                    if (!child_product.ok) return .{ .tokens = current, .parse = parsed, .failed = true };
+                }
                 const covered = parsed.tokenRangeOf(call.start, call.end);
                 if (covered.start >= covered.end) continue;
+                expanded_any = true;
                 // 拼接改变了 token 下标，被转义 `@` 的标记随之修正。
-                escaped = shiftEscaped(escaped, covered.start, covered.end, product.tokens.len);
-                spliced = try self.splice(spliced, covered.start, covered.end, product.tokens);
+                escaped = shiftEscaped(escaped, covered.start, covered.end, child_product.tokens.len);
+                spliced = try self.splice(spliced, covered.start, covered.end, child_product.tokens);
             }
+            if (!expanded_any) return .{ .tokens = current, .parse = parsed, .escaped = escaped };
             current = spliced;
         }
         return error.NotConverging;
+    }
+
+    /// 输入片段整段解析失败时的 token 级子调用扫描与展开。
+    ///
+    /// 对应编译器 `MacroEvaluation::CreateChildMacroCall`：按出现顺序扫描未转义的 `@`，
+    /// 从该位置起按 `ParseDecl` 解析一个声明；解析结果若是宏调用节点则展开并替换回 token
+    /// 流，否则跳过该 `@` 继续扫描。子调用解析产生的语法诊断照常回送（`invoke011` 一类
+    /// 输入内嵌畸形声明由子解析报错）。
+    fn resolveInputByTokens(
+        self: *Session,
+        site: *const wire.CallSite,
+        parents: []const []const u8,
+        ctx: *hooks.MacroContext,
+        initial: []const wire.WireToken,
+        initial_escaped: []usize,
+    ) Error!Resolved {
+        var current = initial;
+        var escaped = initial_escaped;
+        var rounds: usize = 0;
+        while (rounds < max_expansion_rounds) : (rounds += 1) {
+            const found = switch (try self.scanFirstInputCall(site, current, escaped)) {
+                .none => return .{ .tokens = current, .parse = null, .escaped = escaped },
+                .failed => return .{ .tokens = current, .parse = null, .failed = true, .escaped = escaped },
+                .call => |call| call,
+            };
+            var child_site = found.node.site;
+            child_site.parents = try self.childParents(parents, site.name);
+            var child_product: Product = undefined;
+            if (builtinKindOf(child_site.name)) |builtin| {
+                child_product = try expandBuiltinChild(self, &child_site, builtin);
+                if (!child_product.ok) return .{ .tokens = current, .parse = null, .failed = true };
+            } else {
+                child_product = try self.expandCall(&child_site, child_site.parents, ctx, false);
+                if (!child_product.ok) return .{ .tokens = current, .parse = null, .failed = true };
+            }
+            if (found.start >= found.end or found.end > current.len) return .{ .tokens = current, .parse = null, .escaped = escaped };
+            escaped = shiftEscaped(escaped, found.start, found.end, child_product.tokens.len);
+            current = try self.splice(current, found.start, found.end, child_product.tokens);
+        }
+        return error.NotConverging;
+    }
+
+    /// 单次 token 级扫描结果。
+    const InputScan = union(enum) {
+        none,
+        failed,
+        call: struct { node: MacroCallNode, start: usize, end: usize },
+    };
+
+    /// 扫描当前 token 流中最靠左的子宏调用并解析出调用点。
+    fn scanFirstInputCall(
+        self: *Session,
+        site: *const wire.CallSite,
+        tokens: []const wire.WireToken,
+        escaped: []const usize,
+    ) Error!InputScan {
+        var i: usize = 0;
+        while (i < tokens.len) : (i += 1) {
+            const tok = tokens[i];
+            if (!isAtToken(tok)) continue;
+            if (containsIndex(escaped, i)) continue;
+            if (i + 1 >= tokens.len) continue;
+            const next = tokens[i + 1];
+            if (next.tag != .identifier and next.tag != .package_identifier) continue;
+            if (std.mem.eql(u8, next.value, "When")) continue;
+            const sub_tokens = tokens[i..];
+            const layout = fragment.layoutText(self.arena, sub_tokens) catch return error.OutOfMemory;
+            var err_text: []const u8 = "";
+            var parse_errors: std.ArrayListUnmanaged(common.ParseError) = .empty;
+            const parsed = fragment.parseWithErrors(self.arena, self.arena, .decl, layout.text, sub_tokens, self.options.features, self.file_id, &err_text, &parse_errors) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ParseFailed => {
+                    for (parse_errors.items) |perr| {
+                        const diag = common.parse_error.parseErrorToDiagnostic(
+                            self.arena,
+                            .{ .index = self.file_id, .generation = 0 },
+                            layout.text,
+                            perr,
+                        ) catch return error.OutOfMemory;
+                        try self.recordDiagnostic(site, diag.message);
+                    }
+                    return .failed;
+                },
+                else => continue,
+            };
+            var nodes: std.ArrayListUnmanaged(MacroCallNode) = .empty;
+            try collectCallNodes(self.arena, &nodes, parsed.root, parsed.root_start, &.{}, site.scope);
+            if (nodes.items.len == 0) continue;
+            const node = nodes.items[0];
+            const covered = parsed.tokenRangeOf(node.start, node.end);
+            if (covered.start >= covered.end) continue;
+            var out_node = node;
+            out_node.site = try callSiteOf(self.arena, node, &parsed, sub_tokens, site, self.bindings);
+            return .{ .call = .{
+                .node = out_node,
+                .start = i + covered.start,
+                .end = i + covered.end,
+            } };
+        }
+        return .none;
     }
 
     /// 在堆上创建一次调用的上下文单元。
@@ -328,6 +568,7 @@ pub const Session = struct {
         unit: *CallUnit,
         site: *const wire.CallSite,
         input: []const wire.WireToken,
+        escaped_input: []const wire.WireToken,
     ) Error!Product {
         const ctx = &unit.ctx;
         const found = try self.lookupMacroFunction(site);
@@ -369,6 +610,20 @@ pub const Session = struct {
         if (macroExpandFailed(decoded)) {
             return .{ .tokens = input, .ok = false, .reason = "macro body reported an expansion error" };
         }
+        // 输入中被转义 `@` 的转义标记随 token 位置跨宏体保留：产物里仍落在同一位置的 `@`
+        // 不参与后续子调用扫描（cjc `PreprocessTokens`/`escapePosVec` 语义）。
+        var product_escaped: std.ArrayListUnmanaged(usize) = .empty;
+        if (escaped_input.len != 0) {
+            for (decoded, 0..) |tok, index| {
+                if (!isAtToken(tok)) continue;
+                for (escaped_input) |escaped_tok| {
+                    if (tok.file_id == escaped_tok.file_id and tok.line == escaped_tok.line and tok.column == escaped_tok.column) {
+                        product_escaped.append(self.arena, index) catch return error.OutOfMemory;
+                        break;
+                    }
+                }
+            }
+        }
         // 产物位置统一改写到调用点起点，宏体内部对位置的读取与区间校验因此稳定。
         for (decoded) |*tok| {
             tok.file_id = ctx.begin.file_id;
@@ -376,7 +631,7 @@ pub const Session = struct {
             tok.column = ctx.begin.column;
         }
         ctx.product = decoded;
-        return .{ .tokens = decoded, .ok = true };
+        return .{ .tokens = decoded, .ok = true, .escaped = product_escaped.items };
     }
 
     /// 一次符号查找的结果。
@@ -409,7 +664,8 @@ pub const Session = struct {
             },
             else => return err,
         };
-        const func = try self.lookupSymbol(package, site.name, site.package, site.has_attr);
+        const symbol_name = if (site.symbol_name.len != 0) site.symbol_name else site.name;
+        const func = try self.lookupSymbol(package, symbol_name, site.package, site.has_attr);
         return .{
             .package = site.package,
             .func = func,
@@ -543,6 +799,62 @@ pub const Session = struct {
             return null;
         }
         return preprocessed.tokens;
+    }
+
+    /// 把未绑定宏定义的无括号 `@名称[...]` 调用规范化为自定义注解 token 序列。
+    ///
+    /// 与编译器 `RefreshMacroCallArgs` 的 `ANNOTATION` 分支一致：属性为空时省略 `[]`，
+    /// 并在注解头与后续被修饰声明之间补一个换行（原 token 流已有换行时不重复补）。
+    fn annotationCallTokens(
+        arena: std.mem.Allocator,
+        tokens: []const wire.WireToken,
+    ) std.mem.Allocator.Error![]wire.WireToken {
+        var out: std.ArrayListUnmanaged(wire.WireToken) = .empty;
+        if (tokens.len == 0) return out.toOwnedSlice(arena);
+        var at_idx: usize = 0;
+        while (at_idx < tokens.len and tokens[at_idx].tag != .at and tokens[at_idx].tag != .at_excl) : (at_idx += 1) {}
+        if (at_idx >= tokens.len) {
+            try out.appendSlice(arena, tokens);
+            return out.toOwnedSlice(arena);
+        }
+        // 保留宏调用节点区间内、`@` 之前的前导词法单元（如换行）。
+        try out.appendSlice(arena, tokens[0..at_idx]);
+        var i: usize = at_idx;
+        // `@`/`@!` 与宏名（含点分路径）。
+        try out.append(arena, tokens[i]);
+        i += 1;
+        while (i < tokens.len) : (i += 1) {
+            const tag = tokens[i].tag;
+            if (tag == .identifier or tag == .package_identifier or tag == .dot) {
+                try out.append(arena, tokens[i]);
+                continue;
+            }
+            break;
+        }
+        // `[...]` 属性列表：空列表按编译器行为省略。
+        if (i < tokens.len and tokens[i].tag == .l_square) {
+            var j = i + 1;
+            var depth: usize = 1;
+            while (j < tokens.len and depth > 0) : (j += 1) {
+                if (tokens[j].tag == .l_square) depth += 1 else if (tokens[j].tag == .r_square) depth -= 1;
+            }
+            if (j == i + 2 and i + 1 < tokens.len and tokens[i + 1].tag == .r_square) {
+                i = j;
+            } else {
+                try out.appendSlice(arena, tokens[i..j]);
+                i = j;
+            }
+        }
+        // 注解头后补换行，使被修饰声明与注解分离。
+        if (i < tokens.len and tokens[i].tag != .nl) {
+            var nl = tokens[i - 1];
+            nl.tag = .nl;
+            nl.value = "\n";
+            nl.column += @intCast(tokens[i - 1].value.len);
+            try out.append(arena, nl);
+        }
+        try out.appendSlice(arena, tokens[i..]);
+        return out.toOwnedSlice(arena);
     }
 
     /// 由语法树还原片段内的全部宏调用，按出现顺序返回且不深入已收集的调用。
@@ -771,6 +1083,127 @@ fn shiftEscaped(escaped: []usize, start: usize, end: usize, insert_len: usize) [
     return escaped[0..kept];
 }
 
+/// 判定片段类别是否属于声明类解析。
+fn isDeclFragmentKind(kind: fragment.Kind) bool {
+    return switch (kind) {
+        .decl, .prop_member, .primary_ctor, .enum_variant, .class_body_decl, .struct_body_decl, .interface_body_decl, .enum_body_decl, .extend_body_decl, .local_body_decl, .top_level => true,
+        else => false,
+    };
+}
+
+/// 跳过 `@` 注解头（`@`/`@!` + 点分名 + 可选 `[...]` 属性），返回注解之后首个 token 下标。
+fn annotationEndIndex(tokens: []const wire.WireToken, at_index: usize) usize {
+    var i = at_index + 1;
+    while (i < tokens.len and (tokens[i].tag == .identifier or tokens[i].tag == .package_identifier or tokens[i].tag == .dot)) : (i += 1) {}
+    if (i < tokens.len and tokens[i].tag == .l_square) {
+        var depth: usize = 0;
+        while (i < tokens.len) : (i += 1) {
+            if (tokens[i].tag == .l_square) depth += 1 else if (tokens[i].tag == .r_square) {
+                depth -= 1;
+                if (depth == 0) {
+                    i += 1;
+                    break;
+                }
+            }
+        }
+    }
+    return i;
+}
+
+/// 判定 token 标签能否作为声明起始（用于转义 `@` 注解后接声明的判定）。
+fn canStartDeclToken(tag: common.TokenTag) bool {
+    return switch (tag) {
+        .identifier, .package_identifier, .at, .at_excl, .kw_public, .kw_private, .kw_protected, .kw_internal, .kw_static, .kw_open, .kw_abstract, .kw_sealed, .kw_override, .kw_operator, .kw_const, .kw_var, .kw_let, .kw_func, .kw_class, .kw_struct, .kw_enum, .kw_interface, .kw_extend, .kw_type, .kw_prop, .kw_init, .kw_main, .kw_macro, .kw_foreign => true,
+        else => false,
+    };
+}
+
+/// 自适应产物解析：语句位置表达式宏与输入内嵌套声明的子调用按首个有效 token 选择
+/// 声明或表达式片段（对应编译器 `ParseNodes` 在 `ScopeKind` 下先判 `CheckIfSeeingDecl`）。
+fn adaptiveProductKind(site: *const wire.CallSite, tokens: []const wire.WireToken) fragment.Kind {
+    for (tokens) |tok| {
+        switch (tok.tag) {
+            .nl, .comment => continue,
+            .kw_var, .kw_let, .kw_const, .kw_func, .kw_class, .kw_struct, .kw_enum, .kw_interface, .kw_extend, .kw_type, .kw_prop, .kw_init, .kw_main, .kw_macro, .kw_foreign, .kw_public, .kw_private, .kw_internal, .kw_protected, .kw_static, .kw_abstract, .kw_open, .kw_sealed, .kw_override, .kw_operator, .at, .at_excl => return declKindForScope(site.scope),
+            else => return .expr,
+        }
+    }
+    return .expr;
+}
+
+/// 无括号宏调用的输入片段类别：表达式/声明位置输入按声明解析，形参按模式。
+fn inputKindOf(site: *const wire.CallSite) fragment.Kind {
+    return switch (site.position) {
+        .expr, .decl => declKindForScope(site.scope),
+        .param => .pattern,
+        else => fragmentKindOf(site),
+    };
+}
+
+/// 声明作用域对应的片段入口：类/结构体/接口/枚举/扩展体与函数块各自使用对应声明作用域，
+/// 使主构造器、成员声明等上下文敏感语法按 cjc `ParseDecl(scopeKind)` 解析。
+fn declKindForScope(scope: wire.CallScope) fragment.Kind {
+    return switch (scope) {
+        .top_level => .top_level,
+        .class_body => .class_body_decl,
+        .struct_body => .struct_body_decl,
+        .interface_body => .interface_body_decl,
+        .enum_body => .enum_body_decl,
+        .extend_body => .extend_body_decl,
+        .func_body => .local_body_decl,
+        .prop_member => .prop_member,
+        .primary_ctor => .primary_ctor,
+        .unknown => .decl,
+    };
+}
+
+/// 内置宏名称判定；仅接受未限定的三个内置名。
+const BuiltinChild = enum { source_package, source_file, source_line };
+fn builtinKindOf(name: []const u8) ?BuiltinChild {
+    if (std.mem.eql(u8, name, "sourcePackage")) return .source_package;
+    if (std.mem.eql(u8, name, "sourceFile")) return .source_file;
+    if (std.mem.eql(u8, name, "sourceLine")) return .source_line;
+    return null;
+}
+
+/// 展开嵌套内置宏为单个字面量 token。
+fn expandBuiltinChild(self: *Session, site: *const wire.CallSite, builtin: BuiltinChild) Error!Product {
+    if (site.has_attr) try self.recordDiagnostic(site, "built-in macro does not accept attributes");
+    if (site.has_paren_input and site.input_tokens.len != 0) try self.recordDiagnostic(site, "built-in macro does not accept parameters");
+    const line_num: i32 = if (site.begin.line > 0) site.begin.line else 1;
+    const value = switch (builtin) {
+        .source_package => try cangjieStringLiteral(self.arena, self.builtin_package),
+        .source_file => try cangjieStringLiteral(self.arena, self.builtin_file),
+        .source_line => try std.fmt.allocPrint(self.arena, "{d}", .{line_num}),
+    };
+    const out = try self.arena.alloc(wire.WireToken, 1);
+    out[0] = .{
+        .tag = switch (builtin) {
+            .source_line => .integer_literal,
+            else => .string_literal,
+        },
+        .value = value,
+        .file_id = self.file_id,
+        .line = site.begin.line,
+        .column = site.begin.column,
+    };
+    return .{ .tokens = out, .ok = true };
+}
+
+/// 把文本转义成仓颉单行字符串字面量的正文（不含首尾引号，由 token 渲染补回）。
+fn cangjieStringLiteral(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    for (text) |c| switch (c) {
+        '\\' => try out.appendSlice(alloc, "\\\\"),
+        '"' => try out.appendSlice(alloc, "\\\""),
+        '\n' => try out.appendSlice(alloc, "\\n"),
+        '\r' => try out.appendSlice(alloc, "\\r"),
+        '\t' => try out.appendSlice(alloc, "\\t"),
+        else => try out.append(alloc, c),
+    };
+    return out.toOwnedSlice(alloc);
+}
+
 /// 调用位置类别对应的片段入口。
 ///
 /// 与 `DESIGN.md` 5.2 的「按调用位置选择片段解析入口」一致：表达式、声明、形参、注解实参与
@@ -780,13 +1213,8 @@ fn fragmentKindOf(site: *const wire.CallSite) fragment.Kind {
         .expr => .expr,
         .annotation => .annotation_args,
         .param => .pattern,
-        .variant => .primary_ctor,
-        .decl => switch (site.scope) {
-            .top_level => .top_level,
-            .prop_member => .prop_member,
-            .primary_ctor => .primary_ctor,
-            else => .decl,
-        },
+        .variant => .enum_variant,
+        .decl => declKindForScope(site.scope),
     };
 }
 
@@ -845,23 +1273,33 @@ fn collectCallsIn(
     escaped_at: []const u32,
 ) std.mem.Allocator.Error![]MacroCallNode {
     var nodes: std.ArrayListUnmanaged(MacroCallNode) = .empty;
-    try collectCallNodes(arena, &nodes, parsed.root, parsed.root_start, escaped_at);
+    try collectCallNodes(arena, &nodes, parsed.root, parsed.root_start, escaped_at, parent.scope);
     const out = try arena.alloc(MacroCallNode, nodes.items.len);
     for (nodes.items, 0..) |node, index| {
         out[index] = .{
             .node = node.node,
             .start = node.start,
             .end = node.end,
+            .scope = node.scope,
             .site = try callSiteOf(arena, node, parsed, tokens, parent, bindings),
         };
     }
     return out;
 }
 
-/// 按宏全名查客户端下发的绑定；没有绑定时返回 `null`。
-fn bindingOf(bindings: []const wire.MacroBinding, name: []const u8) ?*const wire.MacroBinding {
+/// 按宏全名与形参数（1/2）选择客户端下发的绑定；无匹配返回 `null`。
+///
+/// 同一可见名可同时存在普通宏与属性宏两个定义，按调用是否带 `[...]` 选择对应形参数；
+/// 同形参多个候选时取首个（客户端按可见顺序下发）。
+fn bindingOf(bindings: []const wire.MacroBinding, name: []const u8, want_params: u8) ?*const wire.MacroBinding {
     for (bindings) |*binding| {
-        if (std.mem.eql(u8, binding.name, name)) return binding;
+        if (std.mem.eql(u8, binding.name, name) and binding.parameter_count == want_params) return binding;
+    }
+    // 手工构造的绑定未填写形参数（兼容旧请求）：按名称回退，默认普通宏。
+    if (want_params == 1) {
+        for (bindings) |*binding| {
+            if (std.mem.eql(u8, binding.name, name) and binding.parameter_count == 0) return binding;
+        }
     }
     return null;
 }
@@ -957,7 +1395,7 @@ fn callSiteOf(
         }
     }
 
-    const binding = bindingOf(bindings, name.items);
+    const binding = bindingOf(bindings, name.items, if (has_attr) 2 else 1);
     const range: common.TextRange = .{ .start = node.start, .end = node.end };
     const span = spanPositions(parsed, tokens, range);
     return .{
@@ -976,10 +1414,13 @@ fn callSiteOf(
             .macro_expand_expr => .expr,
             else => parent.position,
         },
-        .scope = parent.scope,
+        .scope = node.scope,
         .begin = span.begin,
         .end = span.end,
         .lib_path = if (binding) |b| b.lib_path else "",
+        .symbol_name = if (binding) |b| b.symbol_name else "",
+        .adaptive_product = parent.has_paren_input or parent.adaptive_product or
+            (node.node.kind == .macro_expand_decl and parent.adaptive_product),
     };
 }
 
@@ -1017,6 +1458,7 @@ fn collectCallNodes(
     node: *const common.GreenNode,
     start: u32,
     escaped_at: []const u32,
+    scope: wire.CallScope,
 ) std.mem.Allocator.Error!void {
     switch (node.kind) {
         .macro_expand_expr, .macro_expand_decl, .macro_expand_param => {
@@ -1025,6 +1467,7 @@ fn collectCallNodes(
                     .node = node,
                     .start = start,
                     .end = start + node.text_len,
+                    .scope = scope,
                     .site = undefined,
                 });
                 return;
@@ -1034,9 +1477,23 @@ fn collectCallNodes(
     }
     var cursor = start;
     for (node.children()) |child| {
-        try collectCallNodes(arena, out, child, cursor, escaped_at);
+        const child_scope = scopeForBody(child.kind) orelse scope;
+        try collectCallNodes(arena, out, child, cursor, escaped_at, child_scope);
         cursor += child.text_len;
     }
+}
+
+/// 语法树体节点对应的声明作用域；非作用域载体返回 `null`。
+fn scopeForBody(kind: common.SyntaxKind) ?wire.CallScope {
+    return switch (kind) {
+        .class_body => .class_body,
+        .struct_body => .struct_body,
+        .interface_body => .interface_body,
+        .enum_body => .enum_body,
+        .extend_body => .extend_body,
+        .block => .func_body,
+        else => null,
+    };
 }
 
 test "子调用位置取片段 token 的行列，宏包取绑定表" {
@@ -1416,7 +1873,7 @@ test "子调用失败使父调用直接失败并保留未展开的输入" {
     var ctx = session.newContext(&root, &.{});
     defer ctx.deinit();
 
-    const resolved = try session.resolveChildren(&root, &.{}, &ctx, &tokens);
+    const resolved = try session.resolveChildren(&root, &.{}, &ctx, &tokens, .input, false, false, &.{});
     try std.testing.expect(resolved.failed);
     // 失败子调用没有被替换成括号内的输入，父调用拿到的是本轮未展开的输入。
     try std.testing.expectEqual(tokens.len, resolved.tokens.len);
@@ -1496,4 +1953,21 @@ test "属性里的裸 `@` 非法，转义后合法" {
         "macro attributes end with a dangling escape `\\`",
         session.diagnostics.items[1].message,
     );
+}
+
+test "转义 `@` 注解后接非法声明起始的判定" {
+    const tokens = [_]wire.WireToken{
+        .{ .tag = .at, .value = "@" },
+        .{ .tag = .identifier, .value = "compile" },
+        .{ .tag = .l_paren, .value = "(" },
+        .{ .tag = .identifier, .value = "var" },
+        .{ .tag = .r_paren, .value = ")" },
+    };
+    const end = annotationEndIndex(&tokens, 0);
+    try std.testing.expectEqual(@as(usize, 2), end);
+    try std.testing.expect(!canStartDeclToken(tokens[end].tag));
+    try std.testing.expect(canStartDeclToken(.kw_var));
+    try std.testing.expect(canStartDeclToken(.identifier));
+    try std.testing.expect(isDeclFragmentKind(.class_body_decl));
+    try std.testing.expect(!isDeclFragmentKind(.expr));
 }

@@ -115,7 +115,7 @@ const token_min_bytes: usize = 20;
 const event_min_bytes: usize = 1;
 const call_min_bytes: usize = 14;
 const diagnostic_min_bytes: usize = 29;
-const binding_min_bytes: usize = 12;
+const binding_min_bytes: usize = 13;
 const parent_min_bytes: usize = 4;
 
 /// 帧编码器。先写入帧头，再追加消息体，最后回填长度。
@@ -246,6 +246,8 @@ pub const FrameEncoder = struct {
         try self.putPosition(site.begin);
         try self.putPosition(site.end);
         try self.putStr(site.lib_path);
+        try self.putStr(site.symbol_name);
+        try self.putBool(site.adaptive_product);
     }
 
     fn rawInt(self: *FrameEncoder, comptime T: type, v: T) WireError!void {
@@ -380,6 +382,8 @@ pub const Decoder = struct {
         const begin = try self.getPosition();
         const end = try self.getPosition();
         const lib_path = try self.getStr(alloc);
+        const symbol_name = try self.getStr(alloc);
+        const adaptive_product = try self.getBool();
         return .{
             .name = name,
             .package = package,
@@ -396,6 +400,8 @@ pub const Decoder = struct {
             .begin = begin,
             .end = end,
             .lib_path = lib_path,
+            .symbol_name = symbol_name,
+            .adaptive_product = adaptive_product,
         };
     }
 
@@ -449,6 +455,8 @@ pub fn encodeSession(enc: *FrameEncoder, session_id: u64, request: SessionReques
     try enc.begin(.session);
     try enc.putU64(session_id);
     try enc.putU32(request.file_id);
+    try enc.putStr(request.source_package);
+    try enc.putStr(request.source_file);
     try enc.putCallSite(request.root);
     if (request.bindings.len > std.math.maxInt(u32)) return error.TooLarge;
     try enc.putU32(@intCast(request.bindings.len));
@@ -456,6 +464,8 @@ pub fn encodeSession(enc: *FrameEncoder, session_id: u64, request: SessionReques
         try enc.putStr(binding.name);
         try enc.putStr(binding.package);
         try enc.putStr(binding.lib_path);
+        try enc.putStr(binding.symbol_name);
+        try enc.putU8(binding.parameter_count);
     }
 }
 
@@ -464,6 +474,8 @@ pub fn decodeSession(alloc: std.mem.Allocator, body: []const u8) WireError!struc
     var dec = Decoder.init(body);
     const session_id = try dec.getU64();
     const file_id = try dec.getU32();
+    const source_package = try dec.getStr(alloc);
+    const source_file = try dec.getStr(alloc);
     const root = try dec.getCallSite(alloc);
     const binding_count = try dec.getU32();
     try dec.checkCount(binding_count, binding_min_bytes);
@@ -472,10 +484,14 @@ pub fn decodeSession(alloc: std.mem.Allocator, body: []const u8) WireError!struc
         binding.name = try dec.getStr(alloc);
         binding.package = try dec.getStr(alloc);
         binding.lib_path = try dec.getStr(alloc);
+        binding.symbol_name = try dec.getStr(alloc);
+        binding.parameter_count = try dec.getU8();
     }
     try dec.finish();
     return .{ .session_id = session_id, .request = .{
         .file_id = file_id,
+        .source_package = source_package,
+        .source_file = source_file,
         .root = root,
         .bindings = bindings,
     } };

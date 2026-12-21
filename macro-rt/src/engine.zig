@@ -522,13 +522,15 @@ pub const Engine = struct {
         child: *?process.Child,
         encoder: *wire.FrameEncoder,
     ) void {
-        defer self.releaseDispatched(session);
         var attempt: u8 = 0;
         while (true) {
             attempt += 1;
             session.attempts = attempt;
             // 派发之后、拉起 worker 之前就被取消：不再为它启动进程。
-            if (session.state.load(.acquire) == .cancelled) return;
+            if (session.state.load(.acquire) == .cancelled) {
+                _ = self.completeDispatched(session, null, null, false);
+                return;
+            }
 
             if (child.* == null) {
                 const spawned = process.spawn(self.gpa, .{
@@ -565,6 +567,7 @@ pub const Engine = struct {
                 return;
             };
             child.*.?.writeAll(request_frame, self.config.session_timeout_ms) catch |err| {
+                if (err == error.ChannelClosed and self.completeCleanExit(index, session, child)) return;
                 if (self.retryOrFail(index, session, child, attempt, @errorName(err))) continue;
                 return;
             };
@@ -572,6 +575,7 @@ pub const Engine = struct {
                 self.config.max_message_bytes,
                 self.config.session_timeout_ms,
             ) catch |err| {
+                if (err == error.ChannelClosed and self.completeCleanExit(index, session, child)) return;
                 if (self.retryOrFail(index, session, child, attempt, @errorName(err))) continue;
                 return;
             };
@@ -599,6 +603,23 @@ pub const Engine = struct {
             self.finishResult(session, result, false);
             return;
         }
+    }
+
+    /// 通道关闭后检查 worker 是否以退出码 0 主动结束。宏体执行 `Process.current.exit(0)`
+    /// （例如 `Assert.pass()`）会直接结束 worker 进程；按编译器进程内执行语义，整次编译随之
+    /// 成功结束，不再重试也不生成失败诊断。返回 `true` 时会话已完成为 clean-exit 错误。
+    fn completeCleanExit(
+        self: *Engine,
+        index: usize,
+        session: *Session,
+        child: *?process.Child,
+    ) bool {
+        const worker = if (child.*) |*w| w else return false;
+        worker.reap(200);
+        if (!worker.exited_cleanly) return false;
+        self.finishError(session, error.WorkerExitedCleanly);
+        self.dropWorker(index, child);
+        return true;
     }
 
     /// 握手结果。
@@ -655,7 +676,10 @@ pub const Engine = struct {
         var tail_buffer: [process.stderr_tail_capacity]u8 = undefined;
         const cancelled = session.state.load(.acquire) == .cancelled;
         const tail = self.closeWorker(index, child, &tail_buffer);
-        if (cancelled) return false;
+        if (cancelled) {
+            _ = self.completeDispatched(session, null, null, false);
+            return false;
+        }
         if (attempt == 1) {
             self.noteSessionRetried();
             return true;
@@ -710,40 +734,56 @@ pub const Engine = struct {
         return tail_buffer[0..0];
     }
 
-    /// 保存会话结果，并按 `failed` 计入完成或失败统计（两者不重复计数）。
+    /// 驱动线程完成一次已派发会话的唯一出口。
     ///
-    /// 会话已被取消时不交付结果：结果内存立即释放，会话本身由 `perform` 返回前的
-    /// `releaseDispatched` 销毁。
-    fn finishResult(self: *Engine, session: *Session, result: SessionResult, failed: bool) void {
+    /// 取消分支在锁内摘除票据并广播，解锁后释放传入结果并销毁会话；返回后调用方不得再触碰
+    /// `session`。完成分支置 `.done` 并广播，此后 `wait`/`tryTake` 独占会话，驱动线程同样
+    /// 不再触碰它。
+    const Completion = enum { published, cancelled_destroyed };
+
+    fn completeDispatched(
+        self: *Engine,
+        session: *Session,
+        result: ?SessionResult,
+        fatal: ?Error,
+        failed: bool,
+    ) Completion {
         const io_instance = sync.io();
         self.mutex.lockUncancelable(io_instance);
         if (session.state.load(.acquire) == .cancelled) {
+            if (self.tickets.get(session.id)) |mapped| {
+                if (mapped == session) _ = self.tickets.remove(session.id);
+            }
+            self.cond.broadcast(io_instance);
             self.mutex.unlock(io_instance);
-            freeResult(session.alloc, result);
-            return;
+            if (result) |res| freeResult(session.alloc, res);
+            self.destroySession(session, false);
+            return .cancelled_destroyed;
         }
         session.state.store(.done, .release);
         session.result = result;
+        session.fatal = fatal;
         session.worker_index = null;
-        if (failed) {
+        if (fatal != null) {
+            // 会话级错误不计入完成/失败统计，与旧 finishError 一致。
+        } else if (failed) {
             self.sessions_failed += 1;
         } else {
             self.sessions_done += 1;
         }
         self.cond.broadcast(io_instance);
         self.mutex.unlock(io_instance);
+        return .published;
+    }
+
+    /// 保存会话结果，并按 `failed` 计入完成或失败统计（两者不重复计数）。
+    fn finishResult(self: *Engine, session: *Session, result: SessionResult, failed: bool) void {
+        _ = self.completeDispatched(session, result, null, failed);
     }
 
     /// 保存会话级错误。
     fn finishError(self: *Engine, session: *Session, err: Error) void {
-        const io_instance = sync.io();
-        self.mutex.lockUncancelable(io_instance);
-        defer self.mutex.unlock(io_instance);
-        if (session.state.load(.acquire) == .cancelled) return;
-        session.state.store(.done, .release);
-        session.fatal = err;
-        session.worker_index = null;
-        self.cond.broadcast(io_instance);
+        _ = self.completeDispatched(session, null, err, false);
     }
 
     /// 构造会话失败结果：根调用标记为失败，原因与附加信息放进诊断，并计入失败统计。
@@ -753,23 +793,6 @@ pub const Engine = struct {
             return;
         };
         self.finishResult(session, result, true);
-    }
-
-    /// 驱动线程归还已派发会话。
-    ///
-    /// 只有被取消的会话需要在这里移除票据并销毁：其余会话在 `finishResult`/`finishError`
-    /// 之后处于 `.done`，由消费票据的 `wait`/`tryTake` 或 `deinit` 销毁。广播唤醒等票据消失
-    /// 的 `wait` 调用方。
-    fn releaseDispatched(self: *Engine, session: *Session) void {
-        const io_instance = sync.io();
-        self.mutex.lockUncancelable(io_instance);
-        defer self.mutex.unlock(io_instance);
-        if (session.state.load(.acquire) != .cancelled) return;
-        if (self.tickets.get(session.id)) |mapped| {
-            if (mapped == session) _ = self.tickets.remove(session.id);
-        }
-        self.destroySession(session, true);
-        self.cond.broadcast(io_instance);
     }
 
     /// 记录一次会话重试。
@@ -827,6 +850,8 @@ fn mapProcessError(err: process.Error) Error {
 fn copyRequest(alloc: std.mem.Allocator, request: SessionRequest) Error!SessionRequest {
     return .{
         .file_id = request.file_id,
+        .source_package = try alloc.dupe(u8, request.source_package),
+        .source_file = try alloc.dupe(u8, request.source_file),
         .root = try copyCallSite(alloc, request.root),
         .bindings = try copyBindings(alloc, request.bindings),
     };
@@ -841,6 +866,7 @@ fn copyBindings(alloc: std.mem.Allocator, bindings: []const MacroBinding) Error!
             alloc.free(binding.name);
             alloc.free(binding.package);
             alloc.free(binding.lib_path);
+            alloc.free(binding.symbol_name);
         }
         alloc.free(out);
     }
@@ -849,6 +875,8 @@ fn copyBindings(alloc: std.mem.Allocator, bindings: []const MacroBinding) Error!
             .name = try alloc.dupe(u8, binding.name),
             .package = try alloc.dupe(u8, binding.package),
             .lib_path = try alloc.dupe(u8, binding.lib_path),
+            .symbol_name = try alloc.dupe(u8, binding.symbol_name),
+            .parameter_count = binding.parameter_count,
         };
         filled = index + 1;
     }
@@ -873,6 +901,8 @@ fn copyCallSite(alloc: std.mem.Allocator, site: types.CallSite) Error!types.Call
         .begin = site.begin,
         .end = site.end,
         .lib_path = try alloc.dupe(u8, site.lib_path),
+        .symbol_name = try alloc.dupe(u8, site.symbol_name),
+        .adaptive_product = site.adaptive_product,
     };
     out.attr_tokens = try copyTokens(alloc, site.attr_tokens);
     out.input_tokens = try copyTokens(alloc, site.input_tokens);

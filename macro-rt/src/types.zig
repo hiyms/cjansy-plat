@@ -20,6 +20,9 @@ pub const Error = error{
     ProtocolError,
     /// worker 进程异常退出。
     WorkerCrashed,
+    /// 宏体主动以退出码 0 结束 worker 进程（例如 `Process.current.exit(0)`），
+    /// 编译器语义为编译过程随之成功结束。
+    WorkerExitedCleanly,
     /// 配置中缺少宏包动态库。
     MacroLibMissing,
     /// 宏包链接的 `macro-shim` 与 worker 的钩子表版本不匹配。
@@ -162,6 +165,10 @@ pub const CallSite = struct {
     end: SourcePosition = .{ .line = 0, .column = 0 },
     /// 宏包动态库路径；空串表示由 worker 按 `Config.macro_libs` 查找。
     lib_path: []const u8 = "",
+    /// 宏定义声明原名的末段（别名调用时用于拼 `macroCall_*` 符号）；空串回退 `name`。
+    symbol_name: []const u8 = "",
+    /// 产物按声明或表达式自适应重解析。
+    adaptive_product: bool = false,
 };
 
 /// 客户端解析好的「宏全名 → 宏包 → 动态库」绑定。
@@ -175,12 +182,20 @@ pub const MacroBinding = struct {
     package: []const u8,
     /// 宏包动态库路径；空串表示由 worker 按 `Config.macro_libs` 查找。
     lib_path: []const u8 = "",
+    /// 宏定义声明原名的末段（别名/重导出可见名与定义名不同）。
+    symbol_name: []const u8 = "",
+    /// 宏定义形参数（1 = 普通宏，2 = 属性宏）；用于按调用是否带 `[...]` 选择候选。
+    parameter_count: u8 = 1,
 };
 
 /// 会话请求。
 pub const SessionRequest = struct {
     /// 调用点文件标识。
     file_id: u32,
+    /// 调用点文件所属包全名，供嵌套内置宏 `@sourcePackage`。
+    source_package: []const u8 = "",
+    /// 调用点文件路径，供嵌套内置宏 `@sourceFile`。
+    source_file: []const u8 = "",
     /// 根调用点。
     root: CallSite,
     /// 同一顶层项内全部调用的宏包绑定，按 `MacroBinding.name` 查表。

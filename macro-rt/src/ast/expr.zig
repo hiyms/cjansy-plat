@@ -257,6 +257,7 @@ pub fn encodeFuncArg(ctx: *Ctx, sig: Sig, comma: ?ast.Position) ctx_mod.Error!as
     const colon = ctx.findSig(sig.node, sig.start, .colon);
     const value = firstExprSig(ctx, sig) orelse return error.MalformedNode;
     const is_named = ident != null and colon != null;
+    const with_inout = ctx.findSig(sig.node, sig.start, .kw_inout) != null;
 
     const value_expr = try encodeExpr(ctx, value);
     const base = try encode_mod.encodeNodeBase(ctx, "func_arg", sig.start, sig.end());
@@ -267,6 +268,7 @@ pub fn encodeFuncArg(ctx: *Ctx, sig: Sig, comma: ?ast.Position) ctx_mod.Error!as
         .colon_pos = if (is_named) try ctx.pos(colon.?.start) else null,
         .expr = value_expr,
         .comma_pos = comma,
+        .withInout = with_inout,
     });
 }
 
@@ -1160,9 +1162,11 @@ fn encodeSpawn(ctx: *Ctx, sig: Sig) ctx_mod.Error!ast.Expr {
     var arg: ?Sig = null;
     var cursor = sig.start;
     for (sig.node.children()) |child| {
-        if (isExprKind(child.kind)) {
-            const child_sig: Sig = .{ .node = child, .start = cursor, .index = 0 };
-            if (task == null) task = child_sig else if (arg == null) arg = child_sig;
+        if (child.kind == .lambda_expr) {
+            task = .{ .node = child, .start = cursor, .index = 0 };
+        } else if (isExprKind(child.kind) and arg == null) {
+            // `spawn (ctx) { ... }`：`lambda_expr` 是任务体，括号内的表达式是线程上下文实参。
+            arg = .{ .node = child, .start = cursor, .index = 0 };
         }
         cursor += child.text_len;
     }

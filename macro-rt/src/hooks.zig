@@ -308,7 +308,10 @@ fn parseFragment(
     const layout = fragment.layoutText(alloc, tokens) catch return null;
 
     var err_text: []const u8 = "";
-    const result = fragment.parse(alloc, alloc, kind, layout.text, tokens, active_features, file_id, &err_text) catch |err| switch (err) {
+    const result = (if (kind == .decl)
+        fragment.parseWithCustomAnnotations(alloc, alloc, kind, layout.text, tokens, active_features, file_id, &err_text)
+    else
+        fragment.parse(alloc, alloc, kind, layout.text, tokens, active_features, file_id, &err_text)) catch |err| switch (err) {
         error.OutOfMemory => return null,
         error.ParseFailed => return failureRes(err_text),
         else => return failureRes(@errorName(err)),
