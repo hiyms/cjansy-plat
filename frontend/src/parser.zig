@@ -124,6 +124,10 @@ pub const Parser = struct {
     errors: std.ArrayList(ParseError) = .empty,
     /// 当前递归嵌套深度。
     depth: u32 = 0,
+    /// 是否正在解析无括号宏调用的声明输入（用于对齐 cjc `ParseVarDecl` 的缺类型/初始化诊断）。
+    in_macro_call_input: bool = false,
+    /// 是否按自定义注解解析非内置 `@名称`（对应 cjc 宏展开产物重解析时的 `enableCustomAnno`）。
+    parse_custom_annotations: bool = false,
     /// 当前语法上下文限制标志。
     restrictions: Restrictions = .{},
     /// 是否处于语句块内部；此时文档注释按普通块注释处理，不产生 `dangling_doc_comment` 诊断。
@@ -533,10 +537,22 @@ pub const Parser = struct {
     /// 在指定全局字节区间记录一条语法错误诊断，同时存入 `errors` 成员与事件流。
     pub fn emitErrorAt(self: *Parser, code: ParseErrorCode, range: common.TextRange) std.mem.Allocator.Error!void {
         @branchHint(.cold);
-        const err_item: ParseError = .{ .code = code, .range = range };
+        try self.emitErrorDetailAt(code, range, null);
+    }
+
+    /// 在指定全局字节区间记录一条带动态上下文词的语法错误（如 increment/decrement）。
+    pub fn emitErrorDetailAt(self: *Parser, code: ParseErrorCode, range: common.TextRange, detail: ?[]const u8) std.mem.Allocator.Error!void {
+        @branchHint(.cold);
+        const err_item: ParseError = .{ .code = code, .range = range, .detail = detail };
         try self.errors.append(self.allocator, err_item);
         errdefer _ = self.errors.pop();
         try self.appendEvent(.{ .parse_error = err_item });
+    }
+
+    /// 在当前有效词法单元位置记录一条带动态上下文词的语法错误。
+    pub fn emitErrorDetail(self: *Parser, code: ParseErrorCode, detail: ?[]const u8) std.mem.Allocator.Error!void {
+        @branchHint(.cold);
+        try self.emitErrorDetailAt(code, self.currentErrorRange(), detail);
     }
 
     /// 发射单个 CST 叶子事件，自动补发前导水平空白并钳制区间维持单调不回退与无重复字节。
@@ -820,10 +836,18 @@ pub const Parser = struct {
     pub fn expectPackageIdent(self: *Parser) std.mem.Allocator.Error!bool {
         const tag = self.sig_tag;
         if (tag == .package_identifier) {
+            try self.emitErrorAt(.package_name_has_backtick, self.currentErrorRange());
             try self.bump();
             return true;
         }
         if (tag.isIdentLike()) {
+            if (self.sig_idx < self.tokens.len) {
+                const tok = self.tokens[self.sig_idx];
+                const text = self.tokenText(tok);
+                if (text.len >= 2 and text[0] == '`') {
+                    try self.emitErrorAt(.package_name_has_backtick, self.currentErrorRange());
+                }
+            }
             try self.bumpAs(.identifier);
             return true;
         }
@@ -928,8 +952,48 @@ pub const Parser = struct {
     }
 
     /// 只读判断当前位置是否跨行到达了一条新声明的明确起始边界（用于 LSP 编辑态防止前一行未写完的表达式/类型/点号吞并下一行声明）。
+    ///
+    /// 前一个有效词法单元是二元/赋值运算符、逗号、冒号或左括号时，当前位置仍处于待补全的
+    /// 表达式上下文（例如 `var x =\n@M func f(){}`），不按新声明边界处理。
     pub inline fn isNewlineDeclBoundary(self: *const Parser) bool {
         if (!self.hasNewlineBefore()) return false;
+        if (self.sig_tag != .at and self.sig_tag != .at_excl) return self.isNewlineDeclBoundarySlow();
+        var idx = self.sig_idx;
+        while (idx > 0) {
+            idx -= 1;
+            switch (self.tokens[idx].tag) {
+                .comment, .nl => continue,
+                .assign,
+                .add,
+                .sub,
+                .mul,
+                .div,
+                .mod,
+                .exp,
+                .bit_and,
+                .bit_or,
+                .bit_xor,
+                .lshift,
+                .logical_and,
+                .logical_or,
+                .equal,
+                .not_equal,
+                .less,
+                .greater,
+                .less_equal,
+                .range_op,
+                .closed_range_op,
+                .arrow,
+                .backarrow,
+                .comma,
+                .colon,
+                .l_paren,
+                .l_square,
+                .quest,
+                => return false,
+                else => break,
+            }
+        }
         return self.isNewlineDeclBoundarySlow();
     }
 
@@ -1378,7 +1442,8 @@ test "源文件头部特性、包声明与多种导入无损解析" {
     var res = try parseAndVerify(gpa, src);
     defer res.deinit(gpa);
 
-    try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
+    // 包名中的反引号段（`c-d`）按编译器语义报 `package_name_has_backtick`。
+    try std.testing.expectEqual(@as(usize, 1), res.errors.items.len);
     try std.testing.expect(res.root.hasKind(.features_directive));
     try std.testing.expect(res.root.hasKind(.features_set));
     try std.testing.expect(res.root.hasKind(.feature_id));
@@ -3083,7 +3148,8 @@ test "类型体内不允许的成员声明包裹在 error_node 内" {
     var res = try parseAndVerify(gpa, src);
     defer res.deinit(gpa);
 
-    try std.testing.expectEqual(@as(usize, 10), res.errors.items.len);
+    // 成员宏声明除非法位置外还缺 `public`（`parse_expected_public_before_macro_decl`）。
+    try std.testing.expectEqual(@as(usize, 11), res.errors.items.len);
     try std.testing.expectEqual(@as(usize, 9), res.root.countKind(.error_node));
     // 错误节点内部保留正常解析得到的声明节点
     try std.testing.expectEqual(@as(usize, 2), res.root.countKind(.class_decl));
@@ -3321,7 +3387,7 @@ test "数量与形态约束：枚举、导入分组、模式、类型、扩展�
         .{ .src = "let a: Array<Int64,> = []\n", .errors = 1 },
         .{ .src = "let a: Foo<Int64>.Bar = x\n", .errors = 1 },
         .{ .src = "extend (Int64, Int64) {}\n", .errors = 1 },
-        .{ .src = "extend ?Int64 {}\n", .errors = 1 },
+        .{ .src = "extend ?Int64 {}\n", .errors = 0 },
         .{ .src = "extend VArray<Int64, $2> {}\n", .errors = 1 },
         .{ .src = "extend This {}\n", .errors = 1 },
         .{ .src = "func f() { let g = { x!: Int64 => x } }\n", .errors = 1 },
@@ -3361,4 +3427,43 @@ test "数量与形态约束：枚举、导入分组、模式、类型、扩展�
         defer res.deinit(gpa);
         try std.testing.expectEqual(@as(usize, 0), res.errors.items.len);
     }
+}
+
+test "换行后初始化器、语句宏调用与泛型实参内逗号的括号判定" {
+    const gpa = std.testing.allocator;
+
+    // `var x =` 换行后接无括号宏调用（声明输入）仍属于初始化表达式。
+    var init_res = try parseAndVerify(gpa,
+        \\var x =
+        \\@M
+        \\func f() {}
+        \\
+    );
+    defer init_res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), init_res.errors.items.len);
+    try std.testing.expect(init_res.root.hasKind(.macro_expand_expr));
+
+    // 语句位置非内置宏按表达式解析，但无括号声明输入缺类型/初始化时仍报解析错误。
+    var var_res = try parseAndVerify(gpa,
+        \\main() {
+        \\    @X[0] var a
+        \\}
+        \\
+    );
+    defer var_res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), var_res.errors.items.len);
+    try std.testing.expectEqual(common.parse_error.ParseErrorCode.expected_one_of_type_or_initializer, var_res.errors.items[0].code);
+
+    // 条件括号内泛型实参里的逗号不是元组顶层逗号；`??` 右侧元组正常解析。
+    var coalesce_res = try parseAndVerify(gpa,
+        \\main() {
+        \\    if ((f<Int64, Int64>((Some((1, 1)))) ?? (0, 0)) == (1, 1)) {
+        \\        return 0
+        \\    }
+        \\}
+        \\
+    );
+    defer coalesce_res.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), coalesce_res.errors.items.len);
+    try std.testing.expect(coalesce_res.root.hasKind(.binary_expr));
 }

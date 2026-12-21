@@ -245,7 +245,7 @@ pub const Lowerer = struct {
         green: ?*const GreenNode,
     ) std.mem.Allocator.Error!void {
         std.debug.assert(node.id() == id);
-        self.nodes_buf.items[id.index() - self.hir_id_base] = node;
+        self.nodes_buf.items[self.nodeSlot(id)] = node;
         if (green) |g| {
             try self.mapGreen(g, id);
         }
@@ -257,9 +257,15 @@ pub const Lowerer = struct {
     fn dupeItemsAndSyncNodes(self: *Lowerer, items: []const HirItem) std.mem.Allocator.Error![]const HirItem {
         const slice = try self.arena.dupe(HirItem, items);
         for (slice) |*it| {
-            self.nodes_buf.items[it.id().index() - self.hir_id_base] = .{ .item = it };
+            self.nodes_buf.items[self.nodeSlot(it.id())] = .{ .item = it };
         }
         return slice;
+    }
+
+    /// 将带 `hir_id_base` 偏移的 `HirId` 换算为 `nodes_buf` 槽位下标。
+    inline fn nodeSlot(self: *const Lowerer, id: HirId) usize {
+        std.debug.assert(id.index() >= self.hir_id_base);
+        return id.index() - self.hir_id_base;
     }
 
     /// 在 `arena` 中复制 `HirStmt` 切片，并同步更新 `nodes_buf` 中对应 `HirId` 的节点指针指向新切片元素。
@@ -268,7 +274,7 @@ pub const Lowerer = struct {
     fn dupeStmtsAndSyncNodes(self: *Lowerer, stmts: []const HirStmt) std.mem.Allocator.Error![]const HirStmt {
         const slice = try self.arena.dupe(HirStmt, stmts);
         for (slice) |*st| {
-            self.nodes_buf.items[st.id().index()] = .{ .stmt = st };
+            self.nodes_buf.items[self.nodeSlot(st.id())] = .{ .stmt = st };
         }
         return slice;
     }
@@ -279,7 +285,7 @@ pub const Lowerer = struct {
     fn dupeParamsAndSyncNodes(self: *Lowerer, params: []const Param) std.mem.Allocator.Error![]const Param {
         const slice = try self.arena.dupe(Param, params);
         for (slice) |*p| {
-            self.nodes_buf.items[p.id().index()] = .{ .param = p };
+            self.nodes_buf.items[self.nodeSlot(p.id())] = .{ .param = p };
         }
         return slice;
     }
@@ -290,7 +296,7 @@ pub const Lowerer = struct {
     fn dupeVariantsAndSyncNodes(self: *Lowerer, variants: []const EnumVariant) std.mem.Allocator.Error![]const EnumVariant {
         const slice = try self.arena.dupe(EnumVariant, variants);
         for (slice) |*v| {
-            self.nodes_buf.items[v.id().index()] = .{ .variant = v };
+            self.nodes_buf.items[self.nodeSlot(v.id())] = .{ .variant = v };
         }
         return slice;
     }
@@ -301,7 +307,7 @@ pub const Lowerer = struct {
     fn dupeAccessorsAndSyncNodes(self: *Lowerer, accessors: []const PropAccessor) std.mem.Allocator.Error![]const PropAccessor {
         const slice = try self.arena.dupe(PropAccessor, accessors);
         for (slice) |*acc| {
-            self.nodes_buf.items[acc.id.index()] = .{ .prop_accessor = acc };
+            self.nodes_buf.items[self.nodeSlot(acc.id)] = .{ .prop_accessor = acc };
         }
         return slice;
     }
@@ -312,7 +318,7 @@ pub const Lowerer = struct {
     fn dupeResourcesAndSyncNodes(self: *Lowerer, resources: []const Resource) std.mem.Allocator.Error![]const Resource {
         const slice = try self.arena.dupe(Resource, resources);
         for (slice) |*res| {
-            self.nodes_buf.items[res.id.index()] = .{ .resource = res };
+            self.nodes_buf.items[self.nodeSlot(res.id)] = .{ .resource = res };
         }
         return slice;
     }
@@ -323,7 +329,7 @@ pub const Lowerer = struct {
     fn dupeTypesAndSyncNodes(self: *Lowerer, types: []const HirType) std.mem.Allocator.Error![]const HirType {
         const slice = try self.arena.dupe(HirType, types);
         for (slice) |*ty| {
-            self.nodes_buf.items[ty.id().index()] = .{ .ty = ty };
+            self.nodes_buf.items[self.nodeSlot(ty.id())] = .{ .ty = ty };
         }
         return slice;
     }
@@ -334,7 +340,7 @@ pub const Lowerer = struct {
     fn dupePatternsAndSyncNodes(self: *Lowerer, pats: []const HirPattern) std.mem.Allocator.Error![]const HirPattern {
         const slice = try self.arena.dupe(HirPattern, pats);
         for (slice) |*pat| {
-            self.nodes_buf.items[pat.id().index()] = .{ .pattern = pat };
+            self.nodes_buf.items[self.nodeSlot(pat.id())] = .{ .pattern = pat };
         }
         return slice;
     }
@@ -345,7 +351,7 @@ pub const Lowerer = struct {
     fn dupeExprsAndSyncNodes(self: *Lowerer, exprs: []const HirExpr) std.mem.Allocator.Error![]const HirExpr {
         const slice = try self.arena.dupe(HirExpr, exprs);
         for (slice) |*ex| {
-            self.nodes_buf.items[ex.id().index()] = .{ .expr = ex };
+            self.nodes_buf.items[self.nodeSlot(ex.id())] = .{ .expr = ex };
         }
         return slice;
     }
@@ -1379,11 +1385,15 @@ pub const Lowerer = struct {
             var attr_range: ?TextRange = null;
             var scan: MacroCallScan = .{};
             var inner_ctor: ?*const EnumVariant = null;
+            var content_start: ?u32 = null;
 
             var offset = start_offset;
             for (green.children()) |child| {
                 const c_start = offset;
                 offset +|= child.text_len;
+                if (content_start == null and !isTriviaKind(child.kind) and child.kind != .bit_or) {
+                    content_start = c_start;
+                }
                 if (child.kind == .annotation) {
                     try annos.append(self.gpa, try self.lowerAnnotation(child, c_start));
                 } else if (child.kind == .at_excl) {
@@ -1399,7 +1409,10 @@ pub const Lowerer = struct {
                     scan.recordWrapped(child, c_start);
                 }
             }
-            const r = trimmedRange(green, start_offset);
+            const trimmed = trimmedRange(green, start_offset);
+            // 枚举成员的前置 `|` 属于枚举构造器分隔符，不属于宏调用替换区间；否则替换产物
+            // 会吞掉 `|` 导致合成源缺分隔符（`Year | @M Month`）。
+            const r: TextRange = .{ .start = content_start orelse trimmed.start, .end = trimmed.end };
             if (call_path.items.len == 0) {
                 try call_path.append(self.gpa, emptyNameAt(r.start));
             }
@@ -2042,6 +2055,7 @@ pub const Lowerer = struct {
 
         var has_bang = false;
         var attr_range: ?TextRange = null;
+        var header_start: ?u32 = null;
         var scan: MacroCallScan = .{};
         var wrapped: ?*const HirItem = null;
 
@@ -2051,8 +2065,9 @@ pub const Lowerer = struct {
             offset +|= child.text_len;
             if (child.kind == .annotation) {
                 try annos.append(self.gpa, try self.lowerAnnotation(child, c_start));
-            } else if (child.kind == .at_excl) {
-                has_bang = true;
+            } else if (child.kind == .at or child.kind == .at_excl) {
+                if (header_start == null) header_start = c_start;
+                if (child.kind == .at_excl) has_bang = true;
             } else if (isNameTokenKind(child.kind)) {
                 try call_path.append(self.gpa, extractNameFromLeaf(child, c_start));
             } else if (child.kind == .macro_attributes) {
@@ -2065,7 +2080,8 @@ pub const Lowerer = struct {
             }
         }
 
-        const r = trimmedRange(green, start_offset);
+        const full = trimmedRange(green, start_offset);
+        const r: TextRange = if (header_start) |hs| .{ .start = hs, .end = full.end } else full;
         if (call_path.items.len == 0) {
             try call_path.append(self.gpa, emptyNameAt(r.start));
         }
@@ -3011,6 +3027,15 @@ pub const Lowerer = struct {
                 offset +|= child.text_len;
                 if (isExprSyntaxKind(child.kind)) {
                     const inner = try self.lowerExprNode(child, c_start);
+                    // 括号包裹的 `as` 表达式需要保留括号元数据；复制到新 arena 节点避免修改共享节点。
+                    if (inner.* == .as_expr and !inner.as_expr.parenthesized) {
+                        var copy = inner.as_expr;
+                        copy.parenthesized = true;
+                        const wrapper = try self.arena.create(HirExpr);
+                        wrapper.* = .{ .as_expr = copy };
+                        try self.mapGreen(green, wrapper.id());
+                        return wrapper;
+                    }
                     try self.mapGreen(green, inner.id());
                     return inner;
                 }
@@ -4555,6 +4580,7 @@ pub const Lowerer = struct {
         var attr_range: ?TextRange = null;
         var scan: MacroCallScan = .{};
         var inner: ?*const HirExpr = null;
+        var wrapped_range: ?TextRange = null;
 
         var offset = start_offset;
         for (green.children()) |child| {
@@ -4571,6 +4597,12 @@ pub const Lowerer = struct {
             } else if (child.kind == .macro_expand_expr) {
                 inner = try self.lowerExprNode(child, c_start);
                 scan.recordWrapped(child, c_start);
+                wrapped_range = trimmedRange(child, c_start);
+            } else if (isDeclOrWrappedDecl(child)) {
+                // 无括号宏调用在表达式位置按 `ParseMacroCallDeclInput` 解析出声明输入；
+                // 输入只以文本区间进入 `MacroCall.input`，不降级成表达式 inner。
+                scan.recordWrapped(child, c_start);
+                wrapped_range = trimmedRange(child, c_start);
             }
         }
 
@@ -4578,7 +4610,7 @@ pub const Lowerer = struct {
         if (call_path.items.len == 0) {
             try call_path.append(self.gpa, emptyNameAt(r.start));
         }
-        const input = scan.finish(if (inner) |expr| expr.range() else null);
+        const input = scan.finish(wrapped_range);
         return .{
             .id = id,
             .call = .{
@@ -6743,4 +6775,21 @@ test "parseAndLowerAnnotationArgs 解析自定义注解位置与命名实参" {
     );
     try std.testing.expect(!empty_res.has_parse_error);
     try std.testing.expectEqual(@as(usize, 0), empty_res.args.len);
+
+    // 非零 hir_id_base 下的元组字面量实参：所有节点同步写入都必须扣除基址，不得越界。
+    const tuple_src = "@Marked[(1, 2)]\npublic func h() {}\n";
+    const tuple_start: u32 = @intCast(std.mem.indexOfScalar(u8, tuple_src, '[').?);
+    const tuple_end: u32 = @intCast(std.mem.indexOfScalar(u8, tuple_src, ']').? + 1);
+    const tuple_res = try parseAndLowerAnnotationArgs(
+        gpa,
+        alloc,
+        .{ .index = 0, .generation = 0 },
+        tuple_src,
+        .{ .start = tuple_start, .end = tuple_end },
+        common.features.default_set,
+        10,
+    );
+    try std.testing.expect(!tuple_res.has_parse_error);
+    try std.testing.expectEqual(@as(usize, 1), tuple_res.args.len);
+    try std.testing.expect(tuple_res.next_hir_index > 10);
 }

@@ -722,6 +722,8 @@ pub const AsExpr = struct {
     ty: *const HirType,
     /// 节点在源文件中的左闭右开字节区间。
     range: TextRange,
+    /// 该 `as` 表达式是否被括号包裹（用于 `if-let` 条件括号检查）。
+    parenthesized: bool = false,
 };
 
 /// 内置类型转换表达式载荷，例如 `Int64(x)`、`Rune(65)`。

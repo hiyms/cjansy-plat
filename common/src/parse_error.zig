@@ -37,12 +37,23 @@ pub const ParseErrorCode = enum(u8) {
     dangling_doc_comment,
     trailing_closure_only_follow_name,
     invalid_declaration_position,
+    package_name_has_backtick,
+    expected_public_before_macro_decl,
+    illegal_macro_expand_input_args_without_paren,
+    illegal_macro_expand_input_args,
+    illegal_macro_expand_attr_args,
+    invalid_incre_expr,
+    expected_decl,
+    expected_operator_or_end,
+    expected_one_of_type_or_initializer,
 };
 
 /// 语法分析错误，携带错误码与源码字节区间。
 pub const ParseError = struct {
     code: ParseErrorCode,
     range: TextRange,
+    /// 动态上下文词（如自增/自减方向），用于拼入固定文案；`null` 表示无附加词。
+    detail: ?[]const u8 = null,
 
     /// 将当前 `ParseError` 转换为平台统一的 `Diagnostic`。
     ///
@@ -110,6 +121,30 @@ pub fn parseErrorToDiagnostic(
         .invalid_interpolation => "invalid string interpolation",
         .dangling_doc_comment => "dangling doc comment has no target declaration",
         .trailing_closure_only_follow_name => "trailing closure can only follow a name, call, array literal, or macro expand expression",
+        .package_name_has_backtick => "cannot using '`' in package name",
+        .expected_public_before_macro_decl => "macro declaration must be modified with 'public'",
+        .illegal_macro_expand_input_args_without_paren => "unexpected parameters for macro invocation here",
+        .illegal_macro_expand_input_args => if (extractSnippet(source, err.range)) |s|
+            try std.fmt.allocPrint(allocator, "illegal macro expand input arguments near `{s}`", .{s})
+        else
+            "illegal macro expand input arguments",
+        .illegal_macro_expand_attr_args => if (extractSnippet(source, err.range)) |s|
+            try std.fmt.allocPrint(allocator, "illegal macro expand attr arguments near `{s}`", .{s})
+        else
+            "illegal macro expand attr arguments",
+        .expected_one_of_type_or_initializer => "variable declaration needs either type or initializer",
+        .invalid_incre_expr => if (err.detail) |detail|
+            try std.fmt.allocPrint(allocator, "cannot {s} a un-assignable expression", .{detail})
+        else
+            "cannot increment a un-assignable expression",
+        .expected_decl => if (extractSnippet(source, err.range)) |s|
+            try std.fmt.allocPrint(allocator, "expected declaration, found `{s}`", .{s})
+        else
+            "expected declaration",
+        .expected_operator_or_end => if (extractSnippet(source, err.range)) |s|
+            try std.fmt.allocPrint(allocator, "expected operator or end of expression, found `{s}`", .{s})
+        else
+            "expected operator or end of expression",
 
         // 存在有效源码片段时动态格式化，否则直接返回编译期静态字符串（零分配）
         .expected_expression => if (extractSnippet(source, err.range)) |s|
@@ -175,6 +210,9 @@ test "ParseError.toDiagnostic 编译期消息不分配堆内存" {
     const file_id: FileId = .{ .index = 3, .generation = 1 };
     const static_codes = [_]ParseErrorCode{
         .recursive_depth_limit,
+        .package_name_has_backtick,
+        .expected_public_before_macro_decl,
+        .illegal_macro_expand_input_args_without_paren,
         .non_associative_comparison,
         .non_associative_assignment,
         .non_associative_operator,
@@ -183,6 +221,7 @@ test "ParseError.toDiagnostic 编译期消息不分配堆内存" {
         .invalid_interpolation,
         .dangling_doc_comment,
         .trailing_closure_only_follow_name,
+        .expected_one_of_type_or_initializer,
     };
     for (static_codes) |code| {
         const err_item: ParseError = .{ .code = code, .range = .{ .start = 0, .end = 3 } };
@@ -204,6 +243,10 @@ test "ParseError.toDiagnostic 无效区间退化为静态消息" {
         .expected_expression,
         .expected_token,
         .expected_item,
+        .illegal_macro_expand_input_args,
+        .illegal_macro_expand_attr_args,
+        .expected_decl,
+        .expected_operator_or_end,
         .invalid_literal,
         .expected_type,
         .expected_pattern,
@@ -235,6 +278,10 @@ test "ParseError.toDiagnostic 源码片段按 UTF-8 码点边界截断" {
         .expected_expression,
         .expected_token,
         .expected_item,
+        .illegal_macro_expand_input_args,
+        .illegal_macro_expand_attr_args,
+        .expected_decl,
+        .expected_operator_or_end,
         .invalid_literal,
         .expected_type,
         .expected_pattern,

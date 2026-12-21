@@ -215,10 +215,28 @@ fn lastExprRange(p: *const Parser) ?common.TextRange {
 /// `call_expr` 由 `wrapNode` 构造，被包裹的 callee 节点位于 wrap 事件之前。
 fn calleeIsCallableName(p: *const Parser, start: usize) bool {
     return switch (p.nodeKindAt(start) orelse return false) {
-        .path_expr => pathEndsWithIdentifier(p, start),
+        // `this(...)` / `super(...)` 是合法的构造器委托调用 base（`CheckBaseOfTrailingClosureExpr`）。
+        .path_expr => pathEndsWithIdentifier(p, start) or pathStartsThisOrSuper(p, start),
         .optional_expr => true,
         else => false,
     };
+}
+
+/// 只读判断路径节点首段是否为 `this` 或 `super`。
+fn pathStartsThisOrSuper(p: *const Parser, start: usize) bool {
+    var idx = start + 1;
+    while (idx < p.events.items.len) : (idx += 1) {
+        switch (p.events.items[idx]) {
+            .token => |tok| switch (tok.kind) {
+                .whitespace, .newline, .line_comment, .block_comment, .doc_comment => continue,
+                .kw_this, .kw_super => return true,
+                else => return false,
+            },
+            .start_node, .wrap_node => continue,
+            else => return false,
+        }
+    }
+    return false;
 }
 
 /// 只读判断最后一个完整节点是否可以接受尾随闭包。
@@ -245,8 +263,21 @@ fn isAssignableNode(p: *const Parser, start: usize, allow_wildcard: bool) bool {
     return switch (p.nodeKindAt(start) orelse return false) {
         .path_expr => pathEndsWithIdentifier(p, start),
         .subscript_expr => true,
+        .optional_expr => true,
         .tuple_lit => tupleIsAssignable(p, start, allow_wildcard),
         .wildcard_expr => allow_wildcard,
+        else => false,
+    };
+}
+
+/// 只读判断节点是否可作为 `++`/`--` 目标。
+///
+/// 与编译器 `ParseExpr.cpp:ParseIncOrDec` 的 `validSuffix` 一致：只接受 `REF_EXPR`
+/// （路径/成员访问）与 `SUBSCRIPT_EXPR`；元组、宏展开、字面量、调用与括号表达式均不可自增自减。
+fn isIncrementalTarget(p: *const Parser, start: usize) bool {
+    return switch (p.nodeKindAt(start) orelse return false) {
+        .path_expr => pathEndsWithIdentifier(p, start),
+        .subscript_expr => true,
         else => false,
     };
 }
@@ -375,12 +406,14 @@ fn parseExprBp(p: *Parser, min_prec: u8) std.mem.Allocator.Error!LhsKind {
 
     var lhs = try parsePrefixExpr(p);
     if (lhs == .missing) return .missing;
-    if (lhs == .statement) return .statement;
 
     var last_non_assoc_prec: u8 = 0;
 
     while (true) {
         const info = peekInfixOp(p) orelse break;
+        // 循环/条件等语句型表达式后允许 `is T` / `as T` 续接（如 `Assert.isTrue(for (...) {...} is Unit)`）；
+        // 其余二元/赋值运算符仍保持语句语义，遇到即结束表达式。
+        if (lhs == .statement and info.kind != .is_type and info.kind != .as_type) break;
 
         if (info.non_assoc and last_non_assoc_prec == info.prec) {
             const err_code: parser_mod.ParseErrorCode = switch (info.kind) {
@@ -664,6 +697,11 @@ fn parseIncDecExpr(p: *Parser) std.mem.Allocator.Error!LhsKind {
 
     const next_no_nl = p.peekNoNl();
     if (next_no_nl == .incr or next_no_nl == .decr) {
+        const lhs_start = p.lastNodeStart();
+        const target_ok = if (lhs_start) |start| isIncrementalTarget(p, start) else !lastExprIsLiteralToken(p);
+        if (!target_ok) {
+            try p.emitErrorDetail(.invalid_incre_expr, if (next_no_nl == .incr) "increment" else "decrement");
+        }
         try p.wrapNode(.inc_or_dec_expr);
         try p.bumpNoNl();
         try p.finishNode();
@@ -1155,6 +1193,14 @@ fn scanTopCommaInParenFrom(p: *const Parser, start_idx: usize) bool {
         if (paren_depth == 0 and square_depth == 0 and curl_depth == 0) {
             if (tag == .r_paren) return false;
             if (tag == .comma) return true;
+            if (tag == .less) {
+                // 跳过泛型实参表里的逗号（如 `f<Int64, Int64>(...)`）；找不到配对 `>` 时
+                // 按普通比较运算符处理，保留元组顶层的逗号判定。
+                if (matchingGreaterInParen(p, idx)) |greater_idx| {
+                    idx = greater_idx;
+                    continue;
+                }
+            }
         }
         switch (tag) {
             .l_paren => paren_depth += 1,
@@ -1173,6 +1219,44 @@ fn scanTopCommaInParenFrom(p: *const Parser, start_idx: usize) bool {
         }
     }
     return false;
+}
+
+/// 从 `less_idx` 处的 `<` 起寻找同一括号层级内配对的 `>`；不存在时返回 `null`。
+fn matchingGreaterInParen(p: *const Parser, less_idx: usize) ?usize {
+    var angle_depth: u32 = 1;
+    var paren_depth: u32 = 0;
+    var square_depth: u32 = 0;
+    var curl_depth: u32 = 0;
+    var idx = less_idx + 1;
+    while (idx < p.tokens.len) : (idx += 1) {
+        const tag = p.tokens[idx].tag;
+        if (tag == .comment or tag == .nl) continue;
+        switch (tag) {
+            .l_paren => paren_depth += 1,
+            .r_paren => {
+                if (paren_depth == 0 and square_depth == 0 and curl_depth == 0) return null;
+                if (paren_depth > 0) paren_depth -= 1;
+            },
+            .l_square => square_depth += 1,
+            .r_square => if (square_depth > 0) {
+                square_depth -= 1;
+            },
+            .l_curl => curl_depth += 1,
+            .r_curl => if (curl_depth > 0) {
+                curl_depth -= 1;
+            },
+            .less => if (paren_depth == 0 and square_depth == 0 and curl_depth == 0) {
+                angle_depth += 1;
+            },
+            .greater => if (paren_depth == 0 and square_depth == 0 and curl_depth == 0) {
+                angle_depth -= 1;
+                if (angle_depth == 0) return idx;
+            },
+            .semi => return null,
+            else => {},
+        }
+    }
+    return null;
 }
 
 /// 只读探测当前 `(` 括号表达式内是否存在顶层逗号，用于 `allow_let_condition` 场景下区分 `paren_expr` 与 `tuple_lit`。
@@ -1900,6 +1984,7 @@ fn parseMacroExpandExpr(p: *Parser) std.mem.Allocator.Error!void {
     if (!try p.enterDepth()) return;
     defer p.leaveDepth();
 
+    const at_sig_idx = p.sig_idx;
     try p.startNode(.macro_expand_expr);
     try p.emitLeadingTrivia(false);
     try decl.parseMacroHeader(p, false);
@@ -1907,11 +1992,39 @@ fn parseMacroExpandExpr(p: *Parser) std.mem.Allocator.Error!void {
     if (p.at(.l_paren)) {
         try decl.parseMacroInputParens(p);
     } else if (p.at(.at) and !isIfAvailableStart(p) and !decl.isBuiltinAnnotation(p)) {
+        // 链式宏调用 `@D[0] @X[0](...)` 保持内层嵌套表达式形态；输入文本仍按声明解析。
         try parseMacroExpandExpr(p);
+    } else if (!p.isAtEof() and !p.at(.r_paren) and !p.at(.r_square) and
+        !p.at(.r_curl) and !p.at(.comma) and !p.at(.semi))
+    {
+        // 无括号宏调用不能作为二元运算符的右操作数（cjc 在表达式输入中报
+        // `expected expression ... found declaration`）；独立初始化器/语句位置仍合法。
+        if (previousTokenIsBinaryOperator(p, at_sig_idx)) {
+            try p.emitError(.expected_expression);
+        }
+        // 无括号宏调用在表达式位置同样按编译器 `ParseMacroCallDeclInput` 解析声明输入
+        // （`@M func f(){}`、`@M var a = ...` 等）。
+        try decl.parseMacroCallDeclInput(p, .unknown);
     } else {
         try p.emitError(.expected_token);
     }
     try p.finishNode();
+}
+
+/// 判定当前有效词法单元之前的非 Trivia 词法单元是否为二元运算符。
+fn previousTokenIsBinaryOperator(p: *const Parser, at_idx: usize) bool {
+    if (at_idx == 0) return false;
+    var idx = at_idx;
+    while (idx > 0) {
+        idx -= 1;
+        const tag = p.tokens[idx].tag;
+        switch (tag) {
+            .nl, .comment => continue,
+            .add, .sub, .mul, .mod, .exp, .div, .bit_and, .bit_or, .bit_xor, .lshift, .greater, .less, .less_equal, .equal, .not_equal, .logical_and, .logical_or, .range_op, .closed_range_op, .arrow => return true,
+            else => return false,
+        }
+    }
+    return false;
 }
 
 /// 解析 `quote(...)` 表达式，严格遵循 `cangjie_spec` 转义、括号配对与插值规则：

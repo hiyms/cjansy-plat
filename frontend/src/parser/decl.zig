@@ -298,7 +298,16 @@ pub fn isBuiltinAnnotationAtIndex(p: *const Parser, at_idx: usize) bool {
     if (after < p.tokens.len and p.tokens[after].tag == .dot) return false;
     const name = p.tokenText(p.tokens[name_idx]);
     if (at_tag == .at_excl) return std.mem.eql(u8, name, "Annotation");
-    return common.annotation.isBuiltinAnnotationNameWithFeatures(name, p.features);
+    if (common.annotation.isBuiltinAnnotationNameWithFeatures(name, p.features)) return true;
+    if (!p.parse_custom_annotations) return false;
+    // 自定义注解：`@a.b.Name`（可带 `[...]` 参数）；带 `(...)` 的仍按宏调用处理。
+    var cur = p.nextSignificantIndex(name_idx + 1, true);
+    while (cur < p.tokens.len and p.tokens[cur].tag == .dot) {
+        const next = p.nextSignificantIndex(cur + 1, true);
+        if (next >= p.tokens.len or !p.tokens[next].tag.isIdentLike()) return false;
+        cur = p.nextSignificantIndex(next + 1, true);
+    }
+    return !(cur < p.tokens.len and p.tokens[cur].tag == .l_paren);
 }
 
 /// 只读判断当前位置是否位于内置注解起始处。
@@ -347,6 +356,14 @@ fn skipMacroOrAnnotationHeaderIndex(p: *const Parser, start_idx: usize) usize {
         idx = skipBracketedIndex(p, idx);
     }
     return idx;
+}
+
+/// 只读判定 `start_idx` 处的无括号宏调用是否链接到下一个 `@`/`@!` 宏调用（`@A @B(...)`）。
+fn isMacroCallChainAtIndex(p: *const Parser, start_idx: usize) bool {
+    const after = skipMacroOrAnnotationHeaderIndex(p, start_idx);
+    if (after >= p.tokens.len) return false;
+    const tag = p.tokens[after].tag;
+    return tag == .at or tag == .at_excl;
 }
 
 /// 只读判断当前是否位于 `import` 导入声明（允许前置内置注解如 `@When[...]` 与访问修饰符）。
@@ -923,7 +940,10 @@ pub fn peekLocalDeclKind(p: *const Parser) ?SyntaxKind {
         if (isBuiltinAnnotationAtIndex(p, p.sig_idx)) {
             const after_anno = skipLeadingBuiltinAnnotationsIndex(p, p.sig_idx);
             if (after_anno < p.tokens.len and p.tokens[after_anno].tag == .l_curl) return null;
-        } else if (!isMacroWithoutParensAtIndex(p, p.sig_idx)) {
+        } else if (!isMacroWithoutParensAtIndex(p, p.sig_idx) or isMacroCallChainAtIndex(p, p.sig_idx)) {
+            // 语句位置带括号或链到下一个 `@` 宏调用的非内置宏调用按表达式解析；
+            // 无括号且直接修饰声明的宏调用按声明解析（对应编译器 `ParseExprOrDecl`
+            // 在 `enableCustomAnno` 下直接走 `ParseDecl`，链式调用则按表达式续接后缀）。
             return null;
         }
     }
@@ -1262,6 +1282,15 @@ fn parseEnumConstructorOrMacro(p: *Parser, has_leading_bar: bool) std.mem.Alloca
     try parseEnumConstructor(p, has_leading_bar);
 }
 
+/// 解析宏产物里的枚举构造器或带前置宏修饰的枚举构造器。
+///
+/// 对应编译器 `ParseNodes` 在 `ScopeKind::ENUM_CONSTRUCTOR` 下解析单个枚举成员：允许
+/// `[|] Ident [(Type, ...)]`，也允许前置 `@M` 宏修饰链。供 `macro-rt` 的枚举构造器位置
+/// 产物重解析复用。
+pub fn parseEnumVariant(p: *Parser) std.mem.Allocator.Error!void {
+    try parseEnumConstructorOrMacro(p, false);
+}
+
 /// 解析单个枚举构造器 `[|] Ident [( Type, ... )]`。
 fn parseEnumConstructor(p: *Parser, has_leading_bar: bool) std.mem.Allocator.Error!void {
     try p.startNode(.enum_constructor);
@@ -1303,7 +1332,7 @@ fn parseEnumConstructor(p: *Parser, has_leading_bar: bool) std.mem.Allocator.Err
 /// 元组、可选、函数、`VArray` 与 `This` 均不是合法形态。
 fn canStartExtendType(p: *const Parser) bool {
     const tag = p.peek();
-    return tag.isIdentLike() or tag.isPrimitiveType();
+    return tag.isIdentLike() or tag.isPrimitiveType() or tag == .quest;
 }
 
 /// 解析 `extend` 扩展声明（支持前置泛型参数表、基础类型或复合类型及接口实现列表）。
@@ -1441,11 +1470,27 @@ fn parseMainDecl(p: *Parser) std.mem.Allocator.Error!void {
 }
 
 /// 解析宏定义 `public [late] macro Name(params) [: RetType] (= expr | { ... })`。
+///
+/// 宏定义必须带 `public` 修饰符；缺失时在 `macro` 关键字位置发射
+/// `expected_public_before_macro_decl`（对应编译器 `ParseMacro.cpp:ParseMacroDecl`）。
 fn parseMacroDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.macro_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
+    const modifiers_start = p.sig_idx;
     try parseDeclModifiers(p, .top_level);
+    var has_public = false;
+    if (modifiers_start <= p.sig_idx and p.sig_idx <= p.tokens.len) {
+        for (p.tokens[modifiers_start..p.sig_idx]) |tok| {
+            if (tok.tag == .kw_public) {
+                has_public = true;
+                break;
+            }
+        }
+    }
+    if (!has_public) {
+        try p.emitErrorAt(.expected_public_before_macro_decl, p.currentErrorRange());
+    }
     _ = try p.expect(.kw_macro);
     _ = try p.expectIdent();
     try parseFuncParamList(p, false);
@@ -1475,11 +1520,18 @@ fn parseVarDecl(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
     }
 
     try pattern.parseMaybeIrrefutablePattern(p, false);
+    var has_type = false;
+    var has_init = false;
     if (try p.eat(.colon)) {
+        has_type = true;
         try type_parser.parseType(p);
     }
     if (try p.eat(.assign)) {
+        has_init = true;
         try expr.parseExpr(p);
+    }
+    if (p.in_macro_call_input and !has_type and !has_init and scope != .top_level) {
+        try p.emitErrorAt(.expected_one_of_type_or_initializer, p.currentErrorRange());
     }
     try p.finishNode();
 }
@@ -1842,6 +1894,23 @@ pub fn isMacroWithoutParensAtIndex(p: *const Parser, start_idx: usize) bool {
     return p.tokens[after_header].tag != .l_paren;
 }
 
+/// 解析无括号宏调用的声明输入（对应编译器 `ParseMacro.cpp:ParseMacroCallDeclInput`）。
+///
+/// `ParseMacroCallDeclInput` 使用 `UNKNOWN_SCOPE` 解析被修饰声明；`macro` 声明不在合法输入列表中，
+/// 遇到时记录 `illegal_macro_expand_input_args_without_paren`，随后仍交由 `parseDecl` 解析以便
+/// 一并得到宏声明自身的错误（如缺少 `public`）。
+pub fn parseMacroCallDeclInput(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
+    if (peekDeclKind(p, scope)) |kind| {
+        if (kind == .macro_decl) {
+            try p.emitErrorAt(.illegal_macro_expand_input_args_without_paren, p.currentErrorRange());
+        }
+    }
+    const saved = p.in_macro_call_input;
+    p.in_macro_call_input = true;
+    defer p.in_macro_call_input = saved;
+    try parseDecl(p, scope);
+}
+
 /// 解析声明位置的宏调用或自定义注解（`@M[attr](input)`、`@!M[attr] decl`）。
 fn parseMacroExpandDecl(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
     if (!try p.enterDepth()) return;
@@ -1855,7 +1924,7 @@ fn parseMacroExpandDecl(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!vo
     if (p.at(.l_paren)) {
         try parseMacroInputParens(p);
     } else if (!p.isAtEof() and !p.at(.r_curl)) {
-        try parseDecl(p, scope);
+        try parseMacroCallDeclInput(p, scope);
     }
 
     try p.finishNode();
@@ -1945,6 +2014,7 @@ fn parseMacroAttributes(p: *Parser) std.mem.Allocator.Error!void {
             try p.bumpAllowDoc();
             if (depth == 0) break;
         } else {
+            if (tok.tag == .illegal) try p.emitError(.illegal_token);
             if (p.combinedOpAt(sig_idx)) |comb| {
                 try p.bumpCombinedAllowDoc(comb, true);
             } else {
@@ -1991,6 +2061,7 @@ pub fn parseMacroInputParens(p: *Parser) std.mem.Allocator.Error!void {
             try p.bumpAllowDoc();
             if (depth == 0) break;
         } else {
+            if (tok.tag == .illegal) try p.emitError(.illegal_token);
             if (p.combinedOpAt(sig_idx)) |comb| {
                 try p.bumpCombinedAllowDoc(comb, true);
             } else {

@@ -248,6 +248,26 @@ const max_interpolation_depth: u32 = 128;
 /// 使用方式：通过 `new` 或 `newWithFeatures` 创建实例后循环调用 `gen`，直至返回 `TokenTag.end`。
 /// 词法非法片段产出 `TokenTag.illegal` 并继续推进游标；超出 `u32` 长度上限、游标越界
 /// 或插值嵌套超出深度上限时返回 `Error`。
+/// 词法诊断种类。
+pub const LexDiagnosticCode = enum {
+    /// 裸 `#` 之后既不是 `#` 也不是引号，非原始字符串前缀。
+    expected_quote_in_raw_string,
+};
+
+/// 一条词法诊断。
+pub const LexDiagnostic = struct {
+    /// 诊断种类。
+    code: LexDiagnosticCode,
+    /// 出错字节区间。
+    span: common.Span,
+    /// 后继字符（EOF 为 `null`），用于诊断消息展示。
+    found: ?u8 = null,
+};
+
+/// 单个 Lexer 最多保存的词法诊断条数。
+pub const max_lex_diagnostics: usize = 64;
+
+/// 仓颉源码词法分析器。
 pub const Lexer = struct {
     /// 无法表示为单个词法单元（包括 `TokenTag.illegal`）的结构性错误。
     pub const Error = error{
@@ -267,6 +287,10 @@ pub const Lexer = struct {
     plain_hash_end: u32 = 0,
     /// 本实例使用的 lexer 部分启用表，决定 Rune 字面量与代数效应关键字的识别。
     feature_table: common.features.PartTable = common.features.default_lexer_table,
+    /// 词法诊断（如裸 `#` 未起原始字符串）的环形缓冲计数；Token 标签保持既有形态。
+    lex_diag_count: u16 = 0,
+    /// 词法诊断数组，最多保留 `max_lex_diagnostics` 条。
+    lex_diags: [max_lex_diagnostics]LexDiagnostic = undefined,
 
     fn validateSourceLen(len: usize) Error!void {
         if (len > std.math.maxInt(u32)) return error.SourceTooLarge;
@@ -294,6 +318,19 @@ pub const Lexer = struct {
         std.debug.assert(table.part == .lexer);
         try validateSourceLen(source.len);
         return .{ .raw = source, .index = 0, .feature_table = table };
+    }
+
+    /// 返回本词法分析器记录的全部词法诊断。
+    pub fn lexDiagnostics(self: *const @This()) []const LexDiagnostic {
+        const count: usize = @min(@as(usize, self.lex_diag_count), max_lex_diagnostics);
+        return self.lex_diags[0..count];
+    }
+
+    /// 追加一条词法诊断；缓冲满时丢弃后续条目，避免影响 Token 流推进。
+    fn addLexDiagnostic(self: *@This(), code: LexDiagnosticCode, span: common.Span, found: ?u8) void {
+        if (self.lex_diag_count >= max_lex_diagnostics) return;
+        self.lex_diags[self.lex_diag_count] = .{ .code = code, .span = span, .found = found };
+        self.lex_diag_count += 1;
     }
 
     inline fn peekAt(self: *const @This(), offset: usize) ?u8 {
@@ -992,72 +1029,100 @@ pub const Lexer = struct {
                 if (self.hasDotDigit(isDecDigit)) return self.scanDotFloat();
                 return self.take(1, .dot);
             },
-            '*' => {
-                if (self.peekAt(1) == '*') {
-                    return if (self.peekAt(2) == '=') self.take(3, .exp_assign) else self.take(2, .exp);
-                }
-                return if (self.peekAt(1) == '=') self.take(2, .mul_assign) else self.take(1, .mul);
-            },
-            '%' => if (self.peekAt(1) == '=') self.take(2, .mod_assign) else self.take(1, .mod),
             '/' => {
                 if (self.peekAt(1) == '/') return self.scanLineComment();
                 if (self.peekAt(1) == '*') return self.scanBlockComment(true);
-                return if (self.peekAt(1) == '=') self.take(2, .div_assign) else self.take(1, .div);
+                return self.scanOperator('/');
             },
-            '+' => {
-                if (self.peekAt(1) == '+') return self.take(2, .incr);
-                return if (self.peekAt(1) == '=') self.take(2, .add_assign) else self.take(1, .add);
+            '*', '%', '+', '-', '&', '|', '^', '~', '!', '<', ':', '=', '@' => self.scanOperator(c),
+            else => self.take(1, .illegal),
+        };
+    }
+
+    /// 扫描以首字节 `c` 开头的合法运算符，并应用参考编译器的贪婪非法后缀规则。
+    ///
+    /// 首字符分支与编译器 `ScanSymbol*` 的各运算符扫描策略一致；扫描出合法运算符后，
+    /// 由 `absorbIllegalOperatorSuffix` 统一处理参考编译器会贪婪吸收的 `&` / `&=` 后缀。
+    fn scanOperator(self: *@This(), c: u8) TokenTag {
+        const tag: TokenTag = switch (c) {
+            '*' => blk: {
+                if (self.peekAt(1) == '*') {
+                    break :blk if (self.peekAt(2) == '=') self.take(3, .exp_assign) else self.take(2, .exp);
+                }
+                break :blk if (self.peekAt(1) == '=') self.take(2, .mul_assign) else self.take(1, .mul);
             },
-            '-' => {
-                if (self.peekAt(1) == '-') return self.take(2, .decr);
-                if (self.peekAt(1) == '=') return self.take(2, .sub_assign);
-                if (self.peekAt(1) == '>') return self.take(2, .arrow);
-                return self.take(1, .sub);
+            '%' => if (self.peekAt(1) == '=') self.take(2, .mod_assign) else self.take(1, .mod),
+            '/' => if (self.peekAt(1) == '=') self.take(2, .div_assign) else self.take(1, .div),
+            '+' => blk: {
+                if (self.peekAt(1) == '+') break :blk self.take(2, .incr);
+                break :blk if (self.peekAt(1) == '=') self.take(2, .add_assign) else self.take(1, .add);
             },
-            '&' => {
+            '-' => blk: {
+                if (self.peekAt(1) == '-') break :blk self.take(2, .decr);
+                if (self.peekAt(1) == '=') break :blk self.take(2, .sub_assign);
+                if (self.peekAt(1) == '>') break :blk self.take(2, .arrow);
+                break :blk self.take(1, .sub);
+            },
+            '&' => blk: {
                 if (self.peekAt(1) == '&') {
-                    return if (self.peekAt(2) == '=') self.take(3, .logical_and_assign) else self.take(2, .logical_and);
+                    break :blk if (self.peekAt(2) == '=') self.take(3, .logical_and_assign) else self.take(2, .logical_and);
                 }
-                return if (self.peekAt(1) == '=') self.take(2, .bit_and_assign) else self.take(1, .bit_and);
+                break :blk if (self.peekAt(1) == '=') self.take(2, .bit_and_assign) else self.take(1, .bit_and);
             },
-            '|' => {
+            '|' => blk: {
                 if (self.peekAt(1) == '|') {
-                    return if (self.peekAt(2) == '=') self.take(3, .logical_or_assign) else self.take(2, .logical_or);
+                    break :blk if (self.peekAt(2) == '=') self.take(3, .logical_or_assign) else self.take(2, .logical_or);
                 }
-                if (self.peekAt(1) == '>') return self.take(2, .pipeline);
-                return if (self.peekAt(1) == '=') self.take(2, .bit_or_assign) else self.take(1, .bit_or);
+                if (self.peekAt(1) == '>') break :blk self.take(2, .pipeline);
+                break :blk if (self.peekAt(1) == '=') self.take(2, .bit_or_assign) else self.take(1, .bit_or);
             },
             '^' => if (self.peekAt(1) == '=') self.take(2, .bit_xor_assign) else self.take(1, .bit_xor),
             '~' => if (self.peekAt(1) == '>') self.take(2, .composition) else self.take(1, .bit_not),
-            '!' => {
-                if (self.peekAt(1) == '=') return self.take(2, .not_equal);
+            '!' => blk: {
+                if (self.peekAt(1) == '=') break :blk self.take(2, .not_equal);
                 if (self.peekAt(1) == 'i' and self.peekAt(2) == 'n') {
                     const continues = if (self.peekCodepointAt(3)) |after|
                         isIdentifierContinue(after.value)
                     else
                         false;
-                    if (!continues) return self.take(3, .kw_not_in);
+                    if (!continues) break :blk self.take(3, .kw_not_in);
                 }
-                return self.take(1, .not);
+                break :blk self.take(1, .not);
             },
-            '<' => {
+            '<' => blk: {
                 if (self.peekAt(1) == '<') {
-                    return if (self.peekAt(2) == '=') self.take(3, .lshift_assign) else self.take(2, .lshift);
+                    break :blk if (self.peekAt(2) == '=') self.take(3, .lshift_assign) else self.take(2, .lshift);
                 }
-                if (self.peekAt(1) == '=') return self.take(2, .less_equal);
-                if (self.peekAt(1) == ':') return self.take(2, .upperbound);
-                if (self.peekAt(1) == '-') return self.take(2, .backarrow);
-                return self.take(1, .less);
+                if (self.peekAt(1) == '=') break :blk self.take(2, .less_equal);
+                if (self.peekAt(1) == ':') break :blk self.take(2, .upperbound);
+                if (self.peekAt(1) == '-') break :blk self.take(2, .backarrow);
+                break :blk self.take(1, .less);
             },
             ':' => if (self.peekAt(1) == ':') self.take(2, .double_colon) else self.take(1, .colon),
-            '=' => {
-                if (self.peekAt(1) == '=') return self.take(2, .equal);
-                if (self.peekAt(1) == '>') return self.take(2, .double_arrow);
-                return self.take(1, .assign);
+            '=' => blk: {
+                if (self.peekAt(1) == '=') break :blk self.take(2, .equal);
+                if (self.peekAt(1) == '>') break :blk self.take(2, .double_arrow);
+                break :blk self.take(1, .assign);
             },
             '@' => if (self.peekAt(1) == '!') self.take(2, .at_excl) else self.take(1, .at),
-            else => self.take(1, .illegal),
+            else => unreachable,
         };
+        return self.absorbIllegalOperatorSuffix(tag);
+    }
+
+    /// 参考编译器 `ScanSymbolPlus`、`ScanSymbolHyphen` 与 `ScanSymbolAsterisk` 会在
+    /// `+`、`-`、`*`、`**` 后贪婪吸收 `&` 及可选 `=`，组成不在合法运算符表中的单个非法词法单元。
+    /// 其余运算符扫描在匹配失败时回退游标，保持相邻运算符的合法切分。
+    fn absorbIllegalOperatorSuffix(self: *@This(), tag: TokenTag) TokenTag {
+        switch (tag) {
+            .add, .sub, .mul, .exp => {
+                if (self.peekAt(0) != '&') return tag;
+                self.index += 1;
+                if (self.peekAt(0) == '=') self.index += 1;
+                return .illegal;
+            },
+            else => return tag,
+        }
     }
 
     /// 按当前启用表把标识符整词映射为关键字标签；不命中关键字表时返回 `null`。
@@ -1097,6 +1162,14 @@ pub const Lexer = struct {
                     if (self.index < self.plain_hash_end) return self.take(1, .hash);
                     const run = self.scanHashRun();
                     if (run.is_raw_string) return self.scanMultilineRawString(run.count, true);
+                    // 普通上下文中裸 `#` 不是合法前缀：与编译器 `ScanMultiLineRawString` 一致记录
+                    // `expected quote in raw string`。token 仍按 `.hash` 产出，避免级联解析诊断。
+                    const start = self.index;
+                    const found = self.peekAt(run.count);
+                    self.addLexDiagnostic(.expected_quote_in_raw_string, .{
+                        .start = start,
+                        .end = if (found != null) start + 1 else start + run.count,
+                    }, found);
                     self.plain_hash_end = self.index + run.count;
                     return self.take(1, .hash);
                 },
@@ -1628,6 +1701,65 @@ test "由语法阶段组合的多字符符号在词法阶段保持单字符输�
     });
 }
 
+test "参考编译器贪婪吸收的非法运算符序列整体返回 illegal" {
+    const cases = [_][]const u8{
+        "+&",
+        "+&=",
+        "-&",
+        "-&=",
+        "*&",
+        "*&=",
+        "**&",
+        "**&=",
+    };
+
+    for (cases) |src| {
+        try expectSingleToken(src, .illegal);
+    }
+}
+
+test "相邻运算符与嵌套泛型保持合法切分" {
+    const src = "&&&%&+*<<<>>>+-";
+    const tokens = try collectTokens(std.testing.allocator, src);
+    defer std.testing.allocator.free(tokens);
+
+    try verify_token_kind(tokens, &.{
+        .logical_and,
+        .bit_and,
+        .mod,
+        .bit_and,
+        .add,
+        .mul,
+        .lshift,
+        .less,
+        .greater,
+        .greater,
+        .greater,
+        .add,
+        .sub,
+    });
+    try std.testing.expectEqual(common.Span{ .start = 0, .end = 2 }, tokens[0].span);
+    try std.testing.expectEqual(common.Span{ .start = 7, .end = 9 }, tokens[6].span);
+    try std.testing.expectEqual(common.Span{ .start = 13, .end = 14 }, tokens[11].span);
+
+    const generic = try collectTokens(std.testing.allocator, "Array<Array<Map<String, Int64>>>");
+    defer std.testing.allocator.free(generic);
+    try verify_token_kind(generic, &.{
+        .identifier,
+        .less,
+        .identifier,
+        .less,
+        .identifier,
+        .less,
+        .identifier,
+        .comma,
+        .kw_int64,
+        .greater,
+        .greater,
+        .greater,
+    });
+}
+
 test "!in 后紧跟标识符字符时不合并为 kw_not_in" {
     const tokens = try collectTokens(std.testing.allocator, "!in !info !in1 !in_a !in(x)");
     defer std.testing.allocator.free(tokens);
@@ -1897,6 +2029,29 @@ test "多行字符串字面量" {
     for (illegal_cases) |src| {
         try expectSingleToken(src, .illegal);
     }
+}
+
+test "裸井号非引号前缀记录词法诊断但保持井号词法单元" {
+    var lexer = try Lexer.new("@M[#]");
+    var saw_diag = false;
+    while (true) {
+        const tok = try lexer.gen();
+        try std.testing.expect(tok.tag != .illegal);
+        if (tok.tag == .end) break;
+    }
+    for (lexer.lexDiagnostics()) |diag| {
+        try std.testing.expectEqual(LexDiagnosticCode.expected_quote_in_raw_string, diag.code);
+        saw_diag = true;
+    }
+    try std.testing.expect(saw_diag);
+
+    var quote_lexer = try Lexer.new("@M(#)");
+    while ((try quote_lexer.gen()).tag != .end) {}
+    try std.testing.expectEqual(@as(usize, 1), quote_lexer.lexDiagnostics().len);
+
+    var clean = try Lexer.new("#\"\"# ##\"x\"##");
+    while ((try clean.gen()).tag != .end) {}
+    try std.testing.expectEqual(@as(usize, 0), clean.lexDiagnostics().len);
 }
 
 test "多行原始字符串字面量与普通井号" {
