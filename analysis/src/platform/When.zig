@@ -82,6 +82,29 @@ inline fn stringLiteralText(lit: common.StringLit) []const u8 {
     };
 }
 
+/// 对条件右值的字符串字面量文本做转义解码（`\"`、`\\`、`\n`、`\t`）。
+///
+/// 指针内存约定：无转义时返回原切片；需要解码时由 `ctx.arena` 分配。
+fn unescapeText(ctx: Context, text: []const u8) PlatformError![]const u8 {
+    if (std.mem.indexOfScalar(u8, text, '\\') == null) return text;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\\' and i + 1 < text.len) {
+            i += 1;
+            try out.append(ctx.arena, switch (text[i]) {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                else => text[i],
+            });
+        } else {
+            try out.append(ctx.arena, text[i]);
+        }
+    }
+    return try out.toOwnedSlice(ctx.arena);
+}
+
 /// 返回该文件显式配置的逐文件取值；未配置时返回 `null`。
 ///
 /// 合成源没有路径，沿 `expansionOrigin` 逐级上溯到带磁盘路径的调用点文件。
@@ -234,6 +257,8 @@ fn emit(
 
 /// 用空格拼接取值集合，供诊断消息使用；返回切片由 `ctx.arena` 分配。
 fn joinedValues(ctx: Context, values: []const []const u8) PlatformError![]const u8 {
+    // 无诊断收集器时 `emit` 会直接返回，这里提前返回避免把临时文本分配到调用方长期使用的 allocator。
+    if (ctx.diags == null) return "";
     var total: usize = 0;
     for (values, 0..) |value, i| {
         total += value.len;
@@ -433,6 +458,7 @@ fn evalRef(ctx: Context, p: *const common.PathExpr) PlatformError!ConditionValue
     const key = p.segments[0].name.text;
     if (std.mem.eql(u8, key, "debug")) return .{ .boolean = debugValue(ctx) };
     if (std.mem.eql(u8, key, "test")) return .{ .boolean = testValue(ctx) };
+    // 与编译器 `EvalRefExpr` 一致：裸条件键只允许 `debug` 与 `test`，其余表达式非法。
     return invalidExpr(ctx, p.range);
 }
 
@@ -443,6 +469,7 @@ fn evalUnary(ctx: Context, u: *const common.UnaryExpr) PlatformError!ConditionVa
     const key = u.operand.path.segments[0].name.text;
     if (std.mem.eql(u8, key, "debug")) return .{ .boolean = !debugValue(ctx) };
     if (std.mem.eql(u8, key, "test")) return .{ .boolean = !testValue(ctx) };
+    // 与编译器 `EvalUnaryExpr` 一致：一元逻辑条件只允许 `!debug` 与 `!test`。
     return invalidExpr(ctx, u.range);
 }
 
@@ -487,7 +514,7 @@ fn evalJudge(ctx: Context, b: *const common.BinaryExpr) PlatformError!ConditionV
             return .invalid;
         },
     };
-    const right = stringLiteralText(lit);
+    const right = try unescapeText(ctx, stringLiteralText(lit));
 
     if (std.mem.eql(u8, key, "debug") or std.mem.eql(u8, key, "test")) {
         try emit(ctx, b.range, .err, "条件编译条件键 '{s}' 不支持该操作符", .{key});
@@ -520,8 +547,8 @@ fn evalJudge(ctx: Context, b: *const common.BinaryExpr) PlatformError!ConditionV
     }
 
     const custom = customKey(ctx, key) orelse {
-        try emit(ctx, b.range, .err, "条件编译不支持条件键 '{s}'", .{key});
-        return .invalid;
+        // 未配置的自定义条件键条件求值为 false，不报未知条件键错误。
+        return .{ .boolean = false };
     };
     if (custom.possible_values.len > 0 and !when_config.inValueSet(custom.possible_values, right)) {
         try emit(ctx, b.rhs.range(), .warning, "自定义条件键 '{s}' 的取值 '{s}' 不在可能取值内：{s}", .{ key, right, try joinedValues(ctx, custom.possible_values) });
