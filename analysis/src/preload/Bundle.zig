@@ -889,7 +889,7 @@ fn decodeTypeAliasHeaders(ctx: *const LoadCtx) PlatformError!void {
 /// 判定声明种类是否携带可调用头。
 fn isCallableKind(kind: SymbolKind) bool {
     return switch (kind) {
-        .func_, .method, .constructor, .primary_ctor, .finalizer, .enum_variant => true,
+        .func_, .method, .constructor, .primary_ctor, .finalizer, .enum_variant, .macro_ => true,
         else => false,
     };
 }

@@ -1440,9 +1440,9 @@ fn checkMacroAbsence(
 ) !void {
     _ = run;
     for (slots) |slot| {
-        if (slot.ps.is_macro_pkg) return error.ConfigError;
+        if (slot.ps.is_macro_pkg and !allow_unexpanded) return error.ConfigError;
         for (slot.ps.defs) |entry| {
-            if (entry.kind == .macro_) return error.ConfigError;
+            if (entry.kind == .macro_ and !allow_unexpanded) return error.ConfigError;
             if (entry.builtin != null) return error.ConfigError;
         }
     }
@@ -1511,7 +1511,8 @@ fn buildIntermediate(encoder: *Encoder) !void {
                 });
             }
             switch (entry.kind) {
-                .macro_, .builtin_type => return error.ConfigError,
+                .macro_ => {},
+                .builtin_type => return error.ConfigError,
                 .prop => {
                     const ty = ps.prop_types.get(local) orelse return error.ConfigError;
                     try encoder.prop_outs.append(encoder.gpa, .{
