@@ -39,11 +39,48 @@
   - `overload.zig`：分级重载决议与无限定枚举构造器过滤
   - `checker.zig`：`ItemChecker` 与 `typeCheckItem` 项级双向检查与晚绑定
 - `analysis/src/tools/project_check.zig`：包级检查命令行（解析、消解、类型检查、宏展开与诊断汇总）
+- `analysis/src/tools/gen_preload.zig`：预编译索引生成器（manifest 或单包模式、冻结类型、编码写出与校验）
+- `analysis/src/preload/`
+  - `Format.zig`：文件头、段标识、错误集合与显式宽度读写游标
+  - `Bundle.zig`：单文件结构校验、字符串/包路径/包表解析与 `loadPackage` 反序列化
+  - `Chain.zig`：多文件 Provider 组合、包索引、重入与循环检测、导出检索
+  - `View.zig`：预编译声明的只读视图文本生成与缓存
 - `analysis/src/view/`
   - `SyntaxNode.zig`：只读语法树节点视图
   - `SymbolView.zig`：`SymbolView`、`TypeView`（含文档注释）、`ParamView`、`FnSigView`
   - `ScopeView.zig`：只读作用域视图与可见符号枚举
   - `Queries.zig`：`symbolAt`、`references`、`completionsAt`、`allDiagnostics`
+- `analysis/src/fix/`
+  - `QuickFix.zig`：`quickFix` 入口，按诊断 `id` 分派规则族并冻结方案的两层切片
+  - `Text.zig`：行边界、行缩进、空白与标识符区间判定、码点编辑距离
+  - `Imports.zig`：顶层导入语句定位、分组导入追加子项、单名与别名导入改写为分组、新语句插入
+  - `ImportFixes.zig`：删除不成立的导入声明（顶层整行删除与分组子项删除）
+  - `NameFixes.zig`：未定义名字的补导入（顶层符号与枚举类型）与就近更正
+  - `ImplFixes.zig`：未实现成员的实现插入与签名类型依赖的具名导入
+  - `Schemes.zig`：方案装配容器与冻结工具
+
+## 预编译索引
+
+`analysis.preload` 提供预编译包符号表的读取与组合：
+
+- `preload.Format`：`assemble` 按 `sections` 写出文件头、段表与 SHA-256；`Cursor`/`Writer` 的读写方法为 `readU8`/`writeU8` 等显式宽度原语。
+- `preload.Bundle.parse` 只做结构校验（magic、版本、`total_size`、哈希、段表、字符串越界、包路径重复和 `$builtin` 路径）且不访问 `Database`；`Bundle.loadPackage` 才解析 `DefRef`、类型池与外部符号路径。
+- `preload.Chain` 在多文件上建立包索引，同一包被两个文件提供时返回 `DuplicatePackageProvider`。`Chain.provider()` 返回可挂到 `DatabaseConfig.preload_provider` 的句柄；`Chain` 须先于 `Database` 构造、后于 `Database.deinit` 释放，地址不得移动。
+- `Database.packageState` 在包缺失时调用 Provider；已挂载的预编译包始终是权威版本，工作区同名源码不会替换它。`gcTypes` 在重置类型池后按包路径段数升序重挂全部 Provider 包，并重新安装基础类型文档注释。
+- `Chain.materializeHeaderSource` 基于 `preload.View` 生成 `FileType.Header` 只读视图文件。视图文件 `FileKind` 为 `view`，不参与包归属；`packageOfFile(view)` 返回 `error.InvalidFileId`，调用点须先用 `isPreloadViewFile` 跳过；包构建、同包展开刷新与 `references` 候选遍历同样跳过视图文件，`symbolAt`/`scopeAt`/`completionsAt`/`allDiagnostics` 对它们返回空结果。
+
+生成器 `gen_preload` 支持 manifest 批量模式与 `--package/--root/--output` 单包模式。它先登记依赖源码与目标源码，再对目标包调用 `packageState`，检查包级与逐文件诊断、宏包与未展开宏，冻结省略的返回类型与变量类型，最后写出文件。`--verify` 在新 `Database` 与 `Chain` 中加载产物并比对声明表、头部表、导出表与扩展表；`--verify-only` 只加载已有文件。退出码：`0` 成功；`1` 其它错误（配置、校验失败、内部错误）；`2` 仅写出失败（`OutputError`）。
+
+## 诊断修复（quickfix）
+
+`Database.quickFix(alloc, diagnostic) PlatformError![][]common.Edit` 按诊断生成候选修复方案：
+
+- 外层切片是候选方案，方案内至少有一条编辑，外层为空表示没有可用方案。一个方案内的编辑只作用于 `diagnostic.file`，以该文件当前文本为基准、按 `(range.start, range.end)` 升序排列且互不重叠，可以整体交给 `Database.updateFile`。
+- 只接受 `FileKind.workspace` 文件上、区间落在文件内容内的诊断，诊断 `id` 由 `Specs.byName` 反查；未登记的 `id`、预编译视图文件、外部文件与非工作区文件返回空外层切片。
+- 规则族与覆盖的 `Id`：`ImportFixes` 覆盖 `sema_package_import_self`、`sema_import_package_unresolved`、`sema_import_cycle`、`sema_import_package_inaccessible`；`NameFixes` 覆盖 `sema_undeclared_identifier`、`sema_undeclared_type_name`；`ImplFixes` 覆盖 `sema_interface_member_must_be_implemented`、`sema_class_need_abstract_modifier_or_func_need_impl`、`sema_need_member_implementation`。
+- `NameFixes` 产出 0 到 2 个方案：恰好一个可导入包精确导出该名字时补具名导入（枚举构造器命中的是所属枚举类型名），可见符号里存在唯一最小码点编辑距离（1 到 2）时替换名字。
+- `ImplFixes` 产出 0 或 1 个方案：在类型体右花括号前插入全部未实现成员的实现，并按签名里出现的类型依赖补具名导入；返回类型为 `Unit` 时成员体写 `{}`，否则写 `throw Exception()`。
+- `Imports` 的合入规则：同包已有分组导入时追加子项，同包已有单名或别名导入时改写为分组，同包已通配符导入时视为完整，同包只有包名导入或没有导入时在导入语句区域插入新语句。
 
 ## 内存所有权约定
 
@@ -51,6 +88,7 @@
 2. `PackageState` 内部所有声明头、导出表与文档注释句柄分配于 `PackageState.arena`，包结构发生变更或调用 `gcTypes()` 时整包销毁并递增 `DefId.pkg_gen`。
 3. `FileQueryState` 持有三个独立单文件内存池：`ast_hir_arena`、`sema_arena`、`view_arena`。`Database.updateFile` 在源码实际变更时重置单文件内存池，消费端不得跨 `updateFile` 持有借用视图。
 4. 显式传入 `alloc` 的聚合查询（`references`、`completionsAt`、`allDiagnostics`、`ScopeView.collectVisibleSymbols`）返回的外层切片由调用者使用传入的 `alloc` 释放，元素内部文本与诊断消息借用自对应阶段内存池。
+5. `Database.quickFix` 返回的外层切片、每个方案的编辑切片与每个 `new_text` 都由调用方传入的 `alloc` 分配，调用者按 `edit.new_text`、方案切片、外层切片的次序逐层释放；修复计算中间只借用驻留池与阶段内存池，不向 `view_arena` 追加。
 
 ## 条件编译配置
 
