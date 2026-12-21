@@ -61,6 +61,10 @@ pub const LocalSymbol = struct {
     is_mut: bool,
     /// 声明为 `let` 且未带初始化表达式；允许在控制流各分支中执行一次普通赋值完成初始化。
     is_uninitialized_let: bool = false,
+    /// 任意未带初始化表达式的局部绑定（`let`/`var`）；用于读取前初始化检查。
+    is_uninitialized_binding: bool = false,
+    /// 是否为局部 `const` 绑定；用于编译期常量表达式检查。
+    is_const_binding: bool = false,
     /// 非函数局部绑定的显式类型注解（省略时为 `null`，由 `typeck` 推导）。
     annotated_ty: ?TypeId = null,
     /// 局部 `func` 对应的头部签名索引（非函数为 `null`，指向 `FileResolveData.local_callables`）。
@@ -69,6 +73,8 @@ pub const LocalSymbol = struct {
     is_block_head_binding: bool = false,
     /// 声明所在的调用帧序号（用于跨帧闭包捕获判定）。
     frame_index: u32 = 0,
+    /// 声明所在的最内层词法作用域序号（用于局部符号同作用域重定义/重载冲突判定）。
+    scope_idx: u32 = std.math.maxInt(u32),
     /// 所属可调用体的包级 `DefId`（若声明于包级方法/构造器/函数内）。
     callable_def: ?DefId = null,
 };
@@ -196,6 +202,10 @@ pub const FileResolveData = struct {
     explicit_imports: std.AutoHashMapUnmanaged(InternedId, []const ExportEntry) = .empty,
     /// 当前文件显式导入的包名或包别名映射。
     explicit_pkg_imports: std.AutoHashMapUnmanaged(InternedId, PackageId) = .empty,
+    /// 同一包别名被多个不同包导入时的冲突表。
+    ambiguous_pkgs: std.AutoHashMapUnmanaged(InternedId, void) = .empty,
+    /// 同一名字从多个包显式或通配符导入时的冲突表。
+    ambiguous_names: std.AutoHashMapUnmanaged(InternedId, void) = .empty,
     /// 当前文件通配符导入来源包列表（含隐式 `std.core.*`）。
     glob_import_pkgs: []const PackageId = &.{},
     visible_extends: VisibleExtendIndex = .{},

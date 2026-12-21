@@ -24,6 +24,7 @@ const nominal_model_mod = @import("../nominal/Model.zig");
 const nominal_override_mod = @import("../nominal/Override.zig");
 const nominal_completeness_mod = @import("../nominal/Completeness.zig");
 const nominal_generic_mod = @import("../nominal/Generic.zig");
+const diag_emitter = @import("../diag/Emitter.zig");
 
 const AnnotationMeta = pkg_state_mod.AnnotationMeta;
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
@@ -68,6 +69,8 @@ pub const TypeResolveEnv = struct {
     glob_import_pkgs: []const PackageId,
     /// 当前封闭名义类型或 `extend`（用于消解 `This`）。
     enclosing_this: ?DefId = null,
+    /// 解析 `type_alias` 目标时排除别名自身，避免 `type Array = Array<Int64>` 遮蔽外层/内置类型。
+    exclude_type_alias: ?DefId = null,
     /// 从外向内排列的可见泛型形参表（封闭宿主容器在前、声明自身在后；每层包含形参名与对应 `TypeParamRef`，
     /// 查找时逆序自内向外匹配）。
     type_param_scopes: []const TypeParamScope = &.{},
@@ -560,12 +563,19 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
                         const rel = db.pkg_interner.relation(pkg, tgt_pkg);
                         var te_it = tgt_state.top_exports.iterator();
                         while (te_it.next()) |kv| {
-                            if (top_export_lists.contains(kv.key_ptr.*)) continue;
                             for (kv.value_ptr.*) |entry| {
                                 if (!access_mod.isVisibleInRelation(entry.vis, rel)) continue;
                                 if (!imp_vis.isNoMoreOpenThan(entry.vis)) continue;
                                 const gop = try top_export_lists.getOrPut(a, kv.key_ptr.*);
                                 if (!gop.found_existing) gop.value_ptr.* = .empty;
+                                var exists = false;
+                                for (gop.value_ptr.items) |prev| {
+                                    if (DefId.eql(prev.def, entry.def)) {
+                                        exists = true;
+                                        break;
+                                    }
+                                }
+                                if (exists) continue;
                                 try gop.value_ptr.append(a, .{
                                     .def = entry.def,
                                     .exported_name = kv.key_ptr.*,
@@ -851,8 +861,18 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
     state.extends = try extends_buf.toOwnedSlice(a);
     try capExtendMemberVisibility(db, state.extends, defs_buf.items);
 
+    // 4a. 校验包顶层同名重定义（函数与宏允许重载）
+    try validateTopLevelRedefinitions(db, a, state, &diags);
+    try validateTopLevelOverloads(db, a, state, &diags);
+    try validateExtendMutModifiers(db, a, state, &diags);
+    try validateExtendInterfaces(db, a, state, &diags);
+    try validateExtendInterfaceDefaultConflicts(db, a, state, &diags);
+    try validateCrossPackageExtendDefaultConflicts(db, a, state, &file_imports, &diags);
+    try validateExtendInterfaceImplementations(db, a, state, &diags);
+
     // 5. 校验本包名义类型的继承合法性与循环继承
     try validateNominalInheritance(db, a, state, &diags);
+    try validateConstInitRequirements(db, a, state, &diags);
 
     // 5a. eager 构建包内名义成员模型并执行覆写、实现完整性与泛型约束检查
     try nominal_model_mod.buildPackageModels(db, state, &diags);
@@ -863,6 +883,11 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
     // 5b. 校验 `@C` 结构体、`@Annotation` 类、`@C` 函数与 `@Intrinsic` 声明的编译标记约束
     try validateCStructDeclarations(db, a, state, &diags);
     try validateCFuncDeclarations(db, a, state, &diags);
+    try validateForeignFunctionSignatures(db, a, state, &diags);
+    try validateMiscDeclarationRules(db, a, state, &diags);
+    try validateInterfaceMemberCompatibility(db, a, state, &diags);
+    try validateMultiBaseCompatibility(db, a, state, &diags);
+    try validateInheritedMemberKindConflicts(db, a, state, &diags);
     try validateAnnotationClassDeclarations(db, a, state, &diags);
     try validateIntrinsicDeclarations(db, a, state, &diags);
 
@@ -928,6 +953,8 @@ pub fn collectPackageAnnotationNames(
 ) PlatformError!std.StringHashMapUnmanaged(void) {
     var names: std.StringHashMapUnmanaged(void) = .empty;
     errdefer names.deinit(alloc);
+    var alias_targets: std.ArrayListUnmanaged(struct { name: []const u8, target: []const u8 }) = .empty;
+    defer alias_targets.deinit(alloc);
     var it = db.source.iterator();
     while (it.next()) |entry| {
         if (db.source.expansionOrigin(entry.id) != null) continue;
@@ -937,17 +964,34 @@ pub fn collectPackageAnnotationNames(
         for (lowered.hir_file.items) |*item| {
             if (!try when_mod.isItemActive(.{ .db = db, .file = entry.id, .arena = alloc }, item)) continue;
             const unwrapped = unwrapMacroItem(item);
-            if (unwrapped.* != .class) continue;
-            const cls = unwrapped.class;
-            var has_annotation = false;
-            for (cls.annotations) |anno| {
-                if (anno.builtin == .annotation) {
-                    has_annotation = true;
-                    break;
+            if (unwrapped.* == .class) {
+                const cls = unwrapped.class;
+                var has_annotation = false;
+                for (cls.annotations) |anno| {
+                    if (anno.builtin == .annotation) {
+                        has_annotation = true;
+                        break;
+                    }
+                }
+                if (has_annotation) try names.put(alloc, cls.name.text, {});
+            } else if (unwrapped.* == .type_alias) {
+                const ta = unwrapped.type_alias;
+                if (ta.target.* == .path and ta.target.path.segments.len != 0) {
+                    const last = ta.target.path.segments[ta.target.path.segments.len - 1];
+                    try alias_targets.append(alloc, .{ .name = ta.name.text, .target = last.name.text });
                 }
             }
-            if (has_annotation) {
-                try names.put(alloc, cls.name.text, {});
+        }
+    }
+    // 类型别名链指向 `@Annotation` 类时同样按自定义注解类处理（`type AA = A`）。
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (alias_targets.items) |alias| {
+            if (names.contains(alias.name)) continue;
+            if (names.contains(alias.target)) {
+                try names.put(alloc, alias.name, {});
+                changed = true;
             }
         }
     }
@@ -1139,6 +1183,33 @@ fn registerExpansionProducts(
     var caller_file_defs: std.ArrayListUnmanaged(DefId) = .empty;
     errdefer caller_file_defs.deinit(a);
     if (state.file_defs.get(caller)) |existing| try caller_file_defs.appendSlice(a, existing);
+    var synthetic_file_defs: std.ArrayListUnmanaged(DefId) = .empty;
+    errdefer synthetic_file_defs.deinit(a);
+    // 调用点宏调用之前的注解（如 `@Annotation`）在宏替换后继续作用于产物顶层声明。
+    var caller_outer_annos: []const common.Annotation = &.{};
+    if (db.lower(caller)) |caller_lowered| {
+        const cidx = record.caller_item.index();
+        if (cidx < caller_lowered.lowered_items.len) {
+            switch (caller_lowered.lowered_items[cidx].item.*) {
+                .macro_expand => |me| {
+                    caller_outer_annos = me.annotations;
+                    if (me.wrapped) |w| {
+                        const wa: []const common.Annotation = switch (w.*) {
+                            .class => |c| c.annotations,
+                            .struct_ => |x| x.annotations,
+                            .enum_ => |e| e.annotations,
+                            .interface => |i| i.annotations,
+                            .type_alias => |t| t.annotations,
+                            .func => |f| f.annotations,
+                            else => &.{},
+                        };
+                        if (caller_outer_annos.len == 0) caller_outer_annos = wa;
+                    }
+                },
+                else => {},
+            }
+        }
+    } else |_| {}
 
     for (record.product_items) |product_item_id| {
         const index = product_item_id.index();
@@ -1164,10 +1235,29 @@ fn registerExpansionProducts(
             enum_ctors,
             member_owners,
         );
+        try synthetic_file_defs.appendSlice(a, temp.items);
+        if (caller_outer_annos.len > 0) {
+            if (annotationMetaFromAnnotations(db, a, synthetic, caller_outer_annos)) |caller_meta| {
+                for (temp.items) |did| {
+                    if (did.idx >= defs_buf.items.len) continue;
+                    if (defs_buf.items[did.idx].owner != null) continue;
+                    if (caller_meta.meta.is_annotation_class) {
+                        defs_buf.items[did.idx].annotation.is_annotation_class = true;
+                        defs_buf.items[did.idx].annotation.annotation_targets = caller_meta.meta.annotation_targets;
+                    }
+                    if (caller_meta.meta.is_intrinsic) defs_buf.items[did.idx].annotation.is_intrinsic = true;
+                    if (caller_meta.is_c) defs_buf.items[did.idx].flags.is_c = true;
+                    if (defs_buf.items[did.idx].annotation.deprecated == null) {
+                        defs_buf.items[did.idx].annotation.deprecated = caller_meta.meta.deprecated;
+                    }
+                }
+            } else |_| {}
+        }
         try attributeNewDefs(a, defs_buf, before, temp.items, caller, &caller_file_defs, top_exports);
     }
 
     try state.file_defs.put(a, caller, try caller_file_defs.toOwnedSlice(a));
+    try state.file_defs.put(a, synthetic, try synthetic_file_defs.toOwnedSlice(a));
 }
 
 /// 登记单个顶层声明项及其内部成员的 `DefEntry`。
@@ -1194,7 +1284,20 @@ fn registerTopItem(
     switch (item.*) {
         .macro_expand => |me| {
             if (me.wrapped) |w| {
+                const before_len = file_def_list.items.len;
                 try registerTopItem(db, a, state, fid, st, item_id, w, true, is_header_file, defs_buf, file_def_list, top_exports, enum_ctors, member_owners);
+                if (me.annotations.len > 0) {
+                    if (annotationMetaFromAnnotations(db, a, fid, me.annotations)) |outer_meta| {
+                        if (outer_meta.meta.is_annotation_class) {
+                            for (file_def_list.items[before_len..]) |did| {
+                                if (did.idx >= defs_buf.items.len) continue;
+                                if (defs_buf.items[did.idx].owner != null) continue;
+                                defs_buf.items[did.idx].annotation.is_annotation_class = true;
+                                defs_buf.items[did.idx].annotation.annotation_targets = outer_meta.meta.annotation_targets;
+                            }
+                        }
+                    } else |_| {}
+                }
             }
         },
         .class => |c| {
@@ -1204,7 +1307,7 @@ fn registerTopItem(
             const doc = try extractDocAtRange(db, st, c.range);
             const mods = try a.dupe(common.Modifier, c.modifiers);
             var flags = (pkg_state_mod.ModifierSet{ .written = mods }).flags(true, false);
-            const annotation = try annotationMetaFromAnnotations(db, a, c.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, c.annotations);
             flags.is_c = annotation.is_c;
             const is_std_core = db.types.known.std_core_pkg != null and state.pkg_id == db.types.known.std_core_pkg.?;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
@@ -1234,7 +1337,7 @@ fn registerTopItem(
             const doc = try extractDocAtRange(db, st, s.range);
             const mods = try a.dupe(common.Modifier, s.modifiers);
             var flags = (pkg_state_mod.ModifierSet{ .written = mods }).flags(true, false);
-            const annotation = try annotationMetaFromAnnotations(db, a, s.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, s.annotations);
             flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
@@ -1263,7 +1366,7 @@ fn registerTopItem(
             const doc = try extractDocAtRange(db, st, i.range);
             const mods = try a.dupe(common.Modifier, i.modifiers);
             var flags = (pkg_state_mod.ModifierSet{ .written = mods }).flags(true, false);
-            const annotation = try annotationMetaFromAnnotations(db, a, i.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, i.annotations);
             flags.is_c = annotation.is_c;
             const is_std_core = db.types.known.std_core_pkg != null and state.pkg_id == db.types.known.std_core_pkg.?;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
@@ -1293,7 +1396,7 @@ fn registerTopItem(
             const doc = try extractDocAtRange(db, st, e.range);
             const mods = try a.dupe(common.Modifier, e.modifiers);
             var flags = (pkg_state_mod.ModifierSet{ .written = mods }).flags(true, false);
-            const annotation = try annotationMetaFromAnnotations(db, a, e.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, e.annotations);
             flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
@@ -1319,7 +1422,7 @@ fn registerTopItem(
                     const v_name = try db.strings.intern(ctor.name.text);
                     const v_doc = try extractDocAtRange(db, st, ctor.range);
                     var v_flags: DefFlags = .{};
-                    const v_annotation = try annotationMetaFromAnnotations(db, a, ctor.annotations);
+                    const v_annotation = try annotationMetaFromAnnotations(db, a, fid, ctor.annotations);
                     v_flags.is_c = v_annotation.is_c;
                     const v_def = try appendDef(a, state, defs_buf, file_def_list, .{
                         .id = undefined,
@@ -1349,7 +1452,7 @@ fn registerTopItem(
             const tps = try internNames(db, a, ex.type_params);
             const doc = try extractDocAtRange(db, st, ex.range);
             const ext_name = try db.strings.intern("extend");
-            const annotation = try annotationMetaFromAnnotations(db, a, ex.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, ex.annotations);
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .extend_,
@@ -1372,7 +1475,7 @@ fn registerTopItem(
             const tps = try internNames(db, a, ta.type_params);
             const doc = try extractDocAtRange(db, st, ta.range);
             var flags = DefFlags.fromModifiers(ta.modifiers, false, false);
-            const annotation = try annotationMetaFromAnnotations(db, a, ta.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, ta.annotations);
             flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
@@ -1399,7 +1502,7 @@ fn registerTopItem(
             const tps = try internNames(db, a, f.type_params);
             const doc = try extractDocAtRange(db, st, f.range);
             var flags = DefFlags.fromModifiers(f.modifiers, f.body != null, f.is_variadic);
-            const annotation = try annotationMetaFromAnnotations(db, a, f.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, f.annotations);
             flags.is_c = annotation.is_c;
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
@@ -1421,7 +1524,8 @@ fn registerTopItem(
             const name_id = try db.strings.intern("main");
             const doc = try extractDocAtRange(db, st, m.range);
             var flags = DefFlags.fromModifiers(m.modifiers, true, m.is_variadic);
-            const annotation = try annotationMetaFromAnnotations(db, a, m.annotations);
+            flags.is_entry_main = true;
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, m.annotations);
             flags.is_c = annotation.is_c;
             _ = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
@@ -1440,7 +1544,7 @@ fn registerTopItem(
         .binding => |b| {
             const vis = Visibility.fromModifiers(b.modifiers, .internal);
             const doc = try extractDocAtRange(db, st, b.range);
-            const annotation = try annotationMetaFromAnnotations(db, a, b.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, b.annotations);
             var ordinal: u32 = 0;
             try registerBindingPatternDefs(db, a, state, fid, item_id, null, null, vis, vis, b.kind, b.modifiers, annotation.meta, doc, b.pattern, is_header_file, &ordinal, defs_buf, file_def_list, top_exports, null, null);
         },
@@ -1465,7 +1569,7 @@ fn registerTopItem(
                         @memcpy(buf[fg.annotations.len..], f.annotations);
                         merged_annotations = buf;
                     }
-                    const annotation = try annotationMetaFromAnnotations(db, a, merged_annotations);
+                    const annotation = try annotationMetaFromAnnotations(db, a, fid, merged_annotations);
                     flags.is_c = annotation.is_c;
                     const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                         .id = undefined,
@@ -1488,7 +1592,7 @@ fn registerTopItem(
             const vis = Visibility.fromModifiers(mc.modifiers, .public);
             const name_id = try db.strings.intern(mc.name.text);
             const doc = try extractDocAtRange(db, st, mc.range);
-            const annotation = try annotationMetaFromAnnotations(db, a, mc.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, mc.annotations);
             const def_id = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
                 .kind = .macro_,
@@ -1617,7 +1721,15 @@ fn registerContainerMember(
             const tps = try internNames(db, a, f.type_params);
             const doc = try extractDocAtRange(db, st, f.range);
             var flags = DefFlags.fromModifiers(f.modifiers, f.body != null, f.is_variadic);
-            const annotation = try annotationMetaFromAnnotations(db, a, f.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, f.annotations);
+            // 抽象类与接口中无函数体的成员由编译器隐式置 `ABSTRACT`（Parse/ParseDecl.cpp）；
+            // `@Intrinsic` 成员由编译器豁免（`CheckFuncBody` 与 `CheckClassLikeFuncBodyAbstractness`）。
+            const owner_kind_for_abstract = defs_buf.items[owner_def.idx].kind;
+            if (f.body == null and !annotation.meta.is_intrinsic and
+                (owner_kind_for_abstract == .class_ or owner_kind_for_abstract == .interface_))
+            {
+                flags.is_abstract = true;
+            }
             flags.is_c = annotation.is_c;
             const d = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
@@ -1643,7 +1755,16 @@ fn registerContainerMember(
             const name_id = try db.strings.intern(p.name.text);
             const doc = try extractDocAtRange(db, st, p.range);
             var flags = DefFlags.fromModifiers(p.modifiers, p.accessors.len > 0, false);
-            const annotation = try annotationMetaFromAnnotations(db, a, p.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, p.annotations);
+            // 无属性体（无访问器且无 `{}` 块）的类/接口属性由编译器隐式置 `ABSTRACT`（Parser.cpp ParsePropDecl）；
+            // `@Intrinsic` 同样豁免。
+            const prop_owner_kind = defs_buf.items[owner_def.idx].kind;
+            const prop_has_body = p.accessors.len > 0 or p.range.end > p.ty.range().end;
+            if (!prop_has_body and !annotation.meta.is_intrinsic and
+                (prop_owner_kind == .class_ or prop_owner_kind == .interface_))
+            {
+                flags.is_abstract = true;
+            }
             flags.is_c = annotation.is_c;
             const d = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
@@ -1668,7 +1789,7 @@ fn registerContainerMember(
             const name_id = try db.strings.intern("init");
             const doc = try extractDocAtRange(db, st, in.range);
             var flags = DefFlags.fromModifiers(in.modifiers, true, in.is_variadic);
-            const annotation = try annotationMetaFromAnnotations(db, a, in.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, in.annotations);
             flags.is_c = annotation.is_c;
             const d = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
@@ -1692,7 +1813,7 @@ fn registerContainerMember(
             const name_id = try db.strings.intern(pc.name.text);
             const doc = try extractDocAtRange(db, st, pc.range);
             var flags = DefFlags.fromModifiers(pc.modifiers, true, pc.is_variadic);
-            const annotation = try annotationMetaFromAnnotations(db, a, pc.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, pc.annotations);
             flags.is_c = annotation.is_c;
             const d = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
@@ -1719,6 +1840,7 @@ fn registerContainerMember(
                             const f_vis = Visibility.fromModifiers(hp.modifiers, .internal);
                             const f_eff = Visibility.min(f_vis, owner_vis);
                             const f_name = try db.strings.intern(pn.text);
+                            const f_annotation = try annotationMetaFromAnnotations(db, a, fid, hp.annotations);
                             var f_flags = DefFlags.fromModifiers(hp.modifiers, false, false);
                             if (bk == .var_) f_flags.is_mut = true;
                             if (bk == .const_) f_flags.is_const = true;
@@ -1738,6 +1860,7 @@ fn registerContainerMember(
                                 .owner = owner_def,
                                 .flags = f_flags,
                                 .is_header_decl = is_header_file,
+                                .annotation = f_annotation.meta,
                             });
                             try out.append(a, f_def);
                             try addMemberOwner(a, member_owners, f_name, owner_def);
@@ -1750,7 +1873,7 @@ fn registerContainerMember(
             const name_id = try db.strings.intern("~init");
             const doc = try extractDocAtRange(db, st, fin.range);
             var flags = DefFlags.fromModifiers(fin.modifiers, true, false);
-            const annotation = try annotationMetaFromAnnotations(db, a, fin.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, fin.annotations);
             flags.is_c = annotation.is_c;
             const d = try appendDef(a, state, defs_buf, file_def_list, .{
                 .id = undefined,
@@ -1772,7 +1895,7 @@ fn registerContainerMember(
             const vis = Visibility.fromModifiers(b.modifiers, default_vis);
             const eff = Visibility.min(vis, owner_vis);
             const doc = try extractDocAtRange(db, st, b.range);
-            const annotation = try annotationMetaFromAnnotations(db, a, b.annotations);
+            const annotation = try annotationMetaFromAnnotations(db, a, fid, b.annotations);
             var ordinal: u32 = 0;
             try registerBindingPatternDefs(db, a, state, fid, item_id, @intCast(m_idx), owner_def, vis, eff, b.kind, b.modifiers, annotation.meta, doc, b.pattern, is_header_file, &ordinal, defs_buf, file_def_list, null, &out, member_owners);
         },
@@ -1849,6 +1972,11 @@ fn registerBindingPatternDefs(
         .tuple => |tp| {
             for (tp.elements) |*el| {
                 try registerBindingPatternDefs(db, a, state, fid, item_id, member_idx, owner_def, declared_vis, effective_vis, kind, modifiers, annotation, doc, el, is_header_file, ordinal, defs_buf, file_def_list, top_exports, member_out, member_owners);
+            }
+        },
+        .enum_ => |ep| {
+            for (ep.args) |*arg| {
+                try registerBindingPatternDefs(db, a, state, fid, item_id, member_idx, owner_def, declared_vis, effective_vis, kind, modifiers, annotation, doc, arg, is_header_file, ordinal, defs_buf, file_def_list, top_exports, member_out, member_owners);
             }
         },
         .typed => |tpat| {
@@ -1959,6 +2087,7 @@ fn buildHeaderForDef(
         .explicit_pkg_imports = explicit_pkg_imports,
         .glob_import_pkgs = glob_import_pkgs,
         .enclosing_this = enclosing_this,
+        .exclude_type_alias = if (entry.kind == .type_alias) entry.id else null,
         .type_param_scopes = scope_buf[0..scope_len],
         .local_alias_ctx = if (alias_ctx) |ac| @ptrCast(ac) else null,
         .local_alias_eval = if (alias_ctx != null) evalLocalTypeAlias else null,
@@ -2355,7 +2484,1519 @@ fn buildHeaderForDef(
     }
 }
 
-/// 校验本包名义类型的直接父类型种类合法性与循环继承关系。
+/// 比较两个可调用声明的形参类型序列是否相同。
+fn sameCallableParamTypes(db: *Database, a_def: DefId, b_def: DefId) bool {
+    const sa = db.callableHeaderSig(.{ .def = a_def }) catch return false;
+    const sb = db.callableHeaderSig(.{ .def = b_def }) catch return false;
+    return nominal_model_mod.callableParamsAlphaEqual(db, sa.params, sb.params);
+}
+
+/// 校验同一包顶层函数的签名重载冲突（形参类型列表相同）。
+fn validateTopLevelOverloads(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    var funcs_by_name: std.AutoHashMapUnmanaged(InternedId, std.ArrayListUnmanaged(DefId)) = .empty;
+    defer {
+        var it = funcs_by_name.valueIterator();
+        while (it.next()) |list| list.deinit(db.gpa);
+        funcs_by_name.deinit(db.gpa);
+    }
+    for (state.defs) |entry| {
+        if (entry.owner != null or entry.kind != .func_) continue;
+        const gop = try funcs_by_name.getOrPut(db.gpa, entry.name);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        for (gop.value_ptr.items) |prev_def| {
+            if (!sameCallableParamTypes(db, prev_def, entry.id)) continue;
+            const origin = entry.origin orelse continue;
+            const fid = origin.fileId();
+            const lowered = try db.lower(fid);
+            const range = nominal_model_mod.memberOriginRange(lowered, origin);
+            try diags.append(a, .{
+                .file = fid,
+                .range = range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "同一作用域内存在参数签名冲突的重载函数",
+            });
+            break;
+        }
+        try gop.value_ptr.append(db.gpa, entry.id);
+    }
+}
+
+/// 校验同一包顶层声明的同名重定义；可调用声明之间的重载不在此规则报错。
+fn validateTopLevelRedefinitions(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    const Seen = struct { def: DefId, kind: SymbolKind };
+    var seen: std.StringHashMapUnmanaged(Seen) = .empty;
+    defer seen.deinit(db.gpa);
+    for (state.defs) |entry| {
+        if (entry.owner != null) continue;
+        if (entry.flags.is_entry_main) continue;
+        switch (entry.kind) {
+            .variable, .constant, .class_, .struct_, .enum_, .interface_, .type_alias, .func_, .macro_ => {},
+            else => continue,
+        }
+        const name = db.strings.get(entry.name);
+        if (seen.get(name)) |prev| {
+            const both_callable = (prev.kind == .func_ and entry.kind == .func_) or
+                (prev.kind == .macro_ and entry.kind == .macro_);
+            if (both_callable) continue;
+            const origin = entry.origin orelse continue;
+            const fid = origin.fileId();
+            const lowered = try db.lower(fid);
+            const range = nominal_model_mod.memberOriginRange(lowered, origin);
+            try diags.append(a, .{
+                .file = fid,
+                .range = range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "同一作用域内重复定义标识符",
+            });
+        } else {
+            try seen.put(db.gpa, name, .{ .def = entry.id, .kind = entry.kind });
+        }
+    }
+}
+
+/// 递归统计祖先接口定义；同一接口在祖先闭包中出现次数超过 1 时标记重复。
+fn collectDuplicateAncestorInterfaces(
+    db: *Database,
+    state: *const PackageState,
+    ty: TypeId,
+    counts: *std.AutoHashMapUnmanaged(DefId, u32),
+    path: *std.AutoHashMapUnmanaged(DefId, void),
+    dup: *bool,
+    depth: u8,
+) PlatformError!void {
+    if (depth > 32) return;
+    const data = db.types.get(ty);
+    if (data != .nominal) return;
+    const def = data.nominal.def;
+    if (path.contains(def)) return;
+    const ps = if (def.pkg == state.pkg_id) state else db.packageState(def.pkg) catch return;
+    const entry = ps.getDef(def.idx) orelse return;
+    if (entry.kind == .interface_) {
+        const prev = counts.get(def) orelse 0;
+        try counts.put(db.gpa, def, prev + 1);
+        if (prev >= 1) dup.* = true;
+    }
+    const nh = ps.nominal_headers.get(def.idx) orelse return;
+    try path.put(db.gpa, def, {});
+    defer _ = path.remove(def);
+    for (nh.supertypes) |st_ty| {
+        try collectDuplicateAncestorInterfaces(db, state, st_ty, counts, path, dup, depth + 1);
+    }
+}
+
+/// 收集接口及其继承接口中的抽象成员。
+fn collectInterfaceRequiredMembers(
+    db: *Database,
+    state: *const PackageState,
+    iface_def: DefId,
+    out: *std.ArrayListUnmanaged(DefId),
+    depth: u8,
+) PlatformError!void {
+    if (depth > 8) return;
+    const ps = if (iface_def.pkg == state.pkg_id) state else db.packageState(iface_def.pkg) catch return;
+    const entry = ps.getDef(iface_def.idx) orelse return;
+    for (entry.members) |m_def| {
+        const me = try db.getDef(m_def);
+        if (me.kind != .method and me.kind != .func_ and me.kind != .prop) continue;
+        if (me.flags.has_body and !me.flags.is_abstract) continue;
+        try out.append(db.gpa, m_def);
+    }
+    const nh = ps.nominal_headers.get(iface_def.idx) orelse return;
+    for (nh.supertypes) |st| {
+        const sd = db.types.get(st);
+        if (sd != .nominal) continue;
+        const se = try db.getDef(sd.nominal.def);
+        if (se.kind == .interface_) try collectInterfaceRequiredMembers(db, state, sd.nominal.def, out, depth + 1);
+    }
+}
+
+/// 判定 extend 自身或其被扩展类型是否提供了接口成员实现。
+fn extendProvidesInterfaceMember(
+    db: *Database,
+    state: *const PackageState,
+    ext_entry: *const DefEntry,
+    target_entry: ?*const DefEntry,
+    target_kind: ExtendTargetKind,
+    req_entry: *const DefEntry,
+    iface_ty: TypeId,
+) bool {
+    const req_is_fn = req_entry.kind == .method or req_entry.kind == .func_;
+    const req_static = req_entry.flags.is_static;
+    const req_arity = if (req_is_fn) blk: {
+        const h = db.callableHeaderSig(.{ .def = req_entry.id }) catch break :blk @as(?usize, null);
+        break :blk @as(?usize, h.params.len);
+    } else null;
+    const check_entry = struct {
+        fn run(d: *Database, ps: *const PackageState, owner: *const DefEntry, name: ids.InternedId, req_is_fn_: bool, req_static_: bool, req_arity_: ?usize, allow_abstract: bool) bool {
+            for (owner.members) |m_def| {
+                const me = ps.getDef(m_def.idx) orelse continue;
+                if (me.name != name) continue;
+                const me_is_fn = me.kind == .method or me.kind == .func_;
+                if (req_is_fn_ != me_is_fn) continue;
+                if (me.flags.is_static != req_static_) continue;
+                if (!allow_abstract and (me.flags.is_abstract or !me.flags.has_body)) continue;
+                if (allow_abstract and !me_is_fn and me.kind != .prop) continue;
+                if (req_arity_) |ra| {
+                    const mh = d.callableHeaderSig(.{ .def = me.id }) catch continue;
+                    if (mh.params.len != ra) continue;
+                }
+                return true;
+            }
+            return false;
+        }
+    };
+    if (check_entry.run(db, state, ext_entry, req_entry.name, req_is_fn, req_static, req_arity, false)) return true;
+    // 目标类型自身及其继承链（父类、接口默认实现）已提供的成员同样满足接口义务。
+    if (target_entry) |te| {
+        var work: std.ArrayListUnmanaged(DefId) = .empty;
+        defer work.deinit(db.gpa);
+        var visited: std.AutoHashMapUnmanaged(DefId, void) = .empty;
+        defer visited.deinit(db.gpa);
+        work.append(db.gpa, te.id) catch {};
+        while (work.pop()) |cur_def| {
+            if (visited.contains(cur_def)) continue;
+            visited.put(db.gpa, cur_def, {}) catch {};
+            const tps = if (cur_def.pkg == state.pkg_id) state else db.packageState(cur_def.pkg) catch continue;
+            const oe = tps.getDef(cur_def.idx) orelse continue;
+            if (check_entry.run(db, tps, oe, req_entry.name, req_is_fn, req_static, req_arity, true)) return true;
+            for (tps.extends) |other_ext| {
+                if (other_ext.target_kind != .nominal) continue;
+                if (!ids.DefId.eql(other_ext.target_kind.nominal, cur_def)) continue;
+                const other_owner = tps.getDef(other_ext.def.idx) orelse continue;
+                if (check_entry.run(db, tps, other_owner, req_entry.name, req_is_fn, req_static, req_arity, false)) return true;
+            }
+            const nh = tps.nominal_headers.get(cur_def.idx) orelse continue;
+            for (nh.supertypes) |st| {
+                const sd = db.types.get(st);
+                if (sd != .nominal) continue;
+                work.append(db.gpa, sd.nominal.def) catch {};
+            }
+        }
+    }
+    // 同一目标类型在其它 extend 中实现的接口成员也满足约束。
+    for (state.extends) |other_ext| {
+        if (other_ext.def.idx == ext_entry.id.idx) continue;
+        if (!extendTargetKindEql(other_ext.target_kind, target_kind)) continue;
+        const other_owner = state.getDef(other_ext.def.idx) orelse continue;
+        if (check_entry.run(db, state, other_owner, req_entry.name, req_is_fn, req_static, req_arity, false)) return true;
+    }
+    var pkg_it = db.packages.valueIterator();
+    while (pkg_it.next()) |ps_ptr| {
+        const other_ps = ps_ptr.*;
+        if (other_ps.pkg_id == state.pkg_id) continue;
+        for (other_ps.extends) |other_ext| {
+            if (!extendTargetKindEql(other_ext.target_kind, target_kind)) continue;
+            const other_owner = other_ps.getDef(other_ext.def.idx) orelse continue;
+            if (check_entry.run(db, other_ps, other_owner, req_entry.name, req_is_fn, req_static, req_arity, false)) return true;
+        }
+    }
+    // 基础类型扩展：接口形参为该基础类型自身的同名内置运算符由核心库内建提供。
+    if (target_kind == .prim and req_entry.flags.is_operator) {
+        if (db.types.get(iface_ty) == .nominal) {
+            const args = db.types.getList(db.types.get(iface_ty).nominal.args);
+            if (args.len == 1) {
+                const arg_d = db.types.get(args[0]);
+                if (arg_d == .prim and arg_d.prim == target_kind.prim) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// 判定接口实例（含父接口）是否提供与 `req` 同名的具体默认实现。
+fn interfaceProvidesConcreteMember(db: *Database, state: *const PackageState, iface_ty: TypeId, req: *const DefEntry) PlatformError!bool {
+    var work: std.ArrayListUnmanaged(TypeId) = .empty;
+    defer work.deinit(db.gpa);
+    var visited: std.AutoHashMapUnmanaged(DefId, void) = .empty;
+    defer visited.deinit(db.gpa);
+    try work.append(db.gpa, iface_ty);
+    const req_is_fn = req.kind == .method or req.kind == .func_;
+    const req_arity = if (req_is_fn) blk: {
+        const h = db.callableHeaderSig(.{ .def = req.id }) catch break :blk @as(?usize, null);
+        break :blk @as(?usize, h.params.len);
+    } else null;
+    while (work.pop()) |cur| {
+        const cd = db.types.get(cur);
+        if (cd != .nominal) continue;
+        const cdef = cd.nominal.def;
+        if (visited.contains(cdef)) continue;
+        try visited.put(db.gpa, cdef, {});
+        const ps = if (cdef.pkg == state.pkg_id) state else db.packageState(cdef.pkg) catch continue;
+        const ie = ps.getDef(cdef.idx) orelse continue;
+        for (ie.members) |md| {
+            const me = ps.getDef(md.idx) orelse continue;
+            if (me.name != req.name) continue;
+            const me_is_fn = me.kind == .method or me.kind == .func_;
+            if (req_is_fn != me_is_fn) continue;
+            if (me.flags.is_static != req.flags.is_static) continue;
+            if (me.flags.is_abstract or !me.flags.has_body) continue;
+            if (req_arity) |ra| {
+                const mh = db.callableHeaderSig(.{ .def = me.id }) catch continue;
+                if (mh.params.len != ra) continue;
+            }
+            return true;
+        }
+        const nh = ps.nominal_headers.get(cdef.idx) orelse continue;
+        for (nh.supertypes) |st| try work.append(db.gpa, st);
+    }
+    return false;
+}
+
+/// 校验 `extend T <: I` 必须为本 extend 或目标类型已有的成员实现接口抽象成员。
+fn validateExtendInterfaceImplementations(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (state.extends) |ext| {
+        if (ext.implemented_interfaces.len == 0) continue;
+        const ext_entry = state.getDef(ext.def.idx) orelse continue;
+        const origin = ext_entry.origin orelse continue;
+        const fid = origin.fileId();
+        const range = try defDeclRange(db, ext_entry.*);
+        const target_entry: ?*const DefEntry = switch (ext.target_kind) {
+            .nominal => |d| if (d.pkg == state.pkg_id) state.getDef(d.idx) else db.getDef(d) catch null,
+            else => null,
+        };
+        for (ext.implemented_interfaces) |iface_ty| {
+            const data = db.types.get(iface_ty);
+            if (data != .nominal) continue;
+            var reqs: std.ArrayListUnmanaged(DefId) = .empty;
+            defer reqs.deinit(db.gpa);
+            try collectInterfaceRequiredMembers(db, state, data.nominal.def, &reqs, 0);
+            for (reqs.items) |req_def| {
+                const rps = if (req_def.pkg == state.pkg_id) state else db.packageState(req_def.pkg) catch continue;
+                const re = rps.getDef(req_def.idx) orelse continue;
+                if (extendProvidesInterfaceMember(db, state, ext_entry, target_entry, ext.target_kind, re, iface_ty)) continue;
+                var satisfied_by_default = false;
+                for (ext.implemented_interfaces) |other_iface| {
+                    if (other_iface == iface_ty) continue;
+                    if (try interfaceProvidesConcreteMember(db, state, other_iface, re)) {
+                        satisfied_by_default = true;
+                        break;
+                    }
+                }
+                if (satisfied_by_default) continue;
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = range,
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = "接口成员尚未在 extend 或目标类型中实现",
+                });
+                break;
+            }
+        }
+    }
+}
+
+/// 当前文件中可见的跨包扩展及其所属包状态。
+const VisibleExtendRef = struct {
+    ps: *const PackageState,
+    ext: *const ExtendEntry,
+};
+
+/// 判定两个 extend 的被扩展目标类型是否相同。
+fn extendTargetKindEql(a: ExtendTargetKind, b: ExtendTargetKind) bool {
+    return switch (a) {
+        .nominal => |da| switch (b) {
+            .nominal => |db_def| ids.DefId.eql(da, db_def),
+            else => false,
+        },
+        .prim => |pa| switch (b) {
+            .prim => |pb| pa == pb,
+            else => false,
+        },
+        .builtin => |ba| switch (b) {
+            .builtin => |bb| ba == bb,
+            else => false,
+        },
+    };
+}
+
+/// 判定接口（含祖先接口）是否含有指定名称与种类的默认成员。
+fn interfaceHasDefaultMember(db: *Database, iface_def: ids.DefId, name: ids.InternedId, is_prop: bool, depth: u8) bool {
+    if (depth > 8) return false;
+    const ps = db.packageState(iface_def.pkg) catch return false;
+    const entry = ps.getDef(iface_def.idx) orelse return false;
+    for (entry.members) |m_def| {
+        const me = ps.getDef(m_def.idx) orelse continue;
+        if (me.name != name) continue;
+        if ((me.kind == .prop) != is_prop) continue;
+        if (me.flags.has_body and !me.flags.is_abstract) return true;
+    }
+    const nh = ps.nominal_headers.get(iface_def.idx) orelse return false;
+    for (nh.supertypes) |st| {
+        const sd = db.types.get(st);
+        if (sd != .nominal) continue;
+        if (interfaceHasDefaultMember(db, sd.nominal.def, name, is_prop, depth + 1)) return true;
+    }
+    return false;
+}
+
+/// 查找两个接口共享的同名默认成员；无共享默认成员时返回 `null`。
+fn sharedDefaultMember(db: *Database, ps_a: *const PackageState, iface_a: ids.DefId, iface_b: ids.DefId) ?ids.InternedId {
+    const ea = ps_a.getDef(iface_a.idx) orelse return null;
+    for (ea.members) |m_def| {
+        const me = ps_a.getDef(m_def.idx) orelse continue;
+        if (me.kind != .prop and me.kind != .method and me.kind != .func_) continue;
+        if (!me.flags.has_body or me.flags.is_abstract) continue;
+        if (interfaceHasDefaultMember(db, iface_b, me.name, me.kind == .prop, 0)) return me.name;
+    }
+    return null;
+}
+
+/// 判定 extend 自身是否显式提供了指定名称的成员实现。
+fn extendProvidesOwnMember(ps: *const PackageState, ext: *const ExtendEntry, name: ids.InternedId) bool {
+    const ext_entry = ps.getDef(ext.def.idx) orelse return false;
+    for (ext_entry.members) |m_def| {
+        const me = ps.getDef(m_def.idx) orelse continue;
+        if (me.name != name) continue;
+        if ((me.kind == .prop or me.kind == .method or me.kind == .func_) and me.flags.has_body and !me.flags.is_abstract) return true;
+    }
+    return false;
+}
+
+/// 校验不同包可见的扩展同时作用于同一类型且提供同名默认成员时必须在扩展中显式实现。
+fn validateCrossPackageExtendDefaultConflicts(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    file_imports: *const std.AutoHashMapUnmanaged(common.FileId, FileImportBundle),
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (state.files) |fid| {
+        const bundle = file_imports.getPtr(fid) orelse continue;
+        var dep_set: std.AutoHashMapUnmanaged(PackageId, void) = .empty;
+        defer dep_set.deinit(db.gpa);
+        for (bundle.globs.items) |gp| {
+            if (gp != state.pkg_id) try dep_set.put(db.gpa, gp, {});
+        }
+        var ep_it = bundle.explicit_pkgs.valueIterator();
+        while (ep_it.next()) |vp| {
+            if (vp.* != state.pkg_id) try dep_set.put(db.gpa, vp.*, {});
+        }
+        var ex_it = bundle.explicit.valueIterator();
+        while (ex_it.next()) |entries| {
+            for (entries.*) |exp| {
+                if (exp.def.pkg != state.pkg_id) try dep_set.put(db.gpa, exp.def.pkg, {});
+            }
+        }
+        if (dep_set.count() < 2) continue;
+
+        var visible: std.ArrayListUnmanaged(VisibleExtendRef) = .empty;
+        defer visible.deinit(db.gpa);
+        var pkg_it = dep_set.keyIterator();
+        while (pkg_it.next()) |dp| {
+            const dps = db.packageState(dp.*) catch continue;
+            for (dps.extends) |*ext| try visible.append(db.gpa, .{ .ps = dps, .ext = ext });
+        }
+        if (visible.items.len < 2) continue;
+
+        var conflict = false;
+        outer: for (visible.items, 0..) |x, i| {
+            for (visible.items[i + 1 ..]) |y| {
+                if (!extendTargetKindEql(x.ext.target_kind, y.ext.target_kind)) continue;
+                for (x.ext.implemented_interfaces) |tx| {
+                    const dx = db.types.get(tx);
+                    if (dx != .nominal) continue;
+                    for (y.ext.implemented_interfaces) |ty| {
+                        const dy = db.types.get(ty);
+                        if (dy != .nominal) continue;
+                        if (ids.DefId.eql(dx.nominal.def, dy.nominal.def)) continue;
+                        const ps_x_iface = db.packageState(dx.nominal.def.pkg) catch continue;
+                        const member_name = sharedDefaultMember(db, ps_x_iface, dx.nominal.def, dy.nominal.def) orelse continue;
+                        if (extendProvidesOwnMember(x.ps, x.ext, member_name) and extendProvidesOwnMember(y.ps, y.ext, member_name)) continue;
+                        conflict = true;
+                        break :outer;
+                    }
+                }
+            }
+        }
+        if (!conflict) continue;
+        try diags.append(a, .{
+            .file = fid,
+            .range = .{ .start = 0, .end = 0 },
+            .severity = .err,
+            .source = .typeck,
+            .message = "同一类型的多个扩展提供同名默认成员，必须在扩展中显式实现",
+        });
+    }
+}
+
+/// 校验单个 extend 同时实现多个含同名同签名默认实现接口时必须显式覆写。
+fn validateExtendInterfaceDefaultConflicts(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (state.extends) |ext| {
+        if (ext.implemented_interfaces.len < 2) continue;
+        const ext_entry = state.getDef(ext.def.idx) orelse continue;
+        const origin = ext_entry.origin orelse continue;
+        const fid = origin.fileId();
+        const range = try defDeclRange(db, ext_entry.*);
+        const target_entry: ?*const DefEntry = switch (ext.target_kind) {
+            .nominal => |d| if (d.pkg == state.pkg_id) state.getDef(d.idx) else db.getDef(d) catch null,
+            else => null,
+        };
+        for (ext.implemented_interfaces, 0..) |ty_a, i| {
+            const da = db.types.get(ty_a);
+            if (da != .nominal) continue;
+            const ea = db.getDef(da.nominal.def) catch continue;
+            for (ext.implemented_interfaces[i + 1 ..]) |ty_b| {
+                const db_data = db.types.get(ty_b);
+                if (db_data != .nominal) continue;
+                const eb = db.getDef(db_data.nominal.def) catch continue;
+                for (ea.members) |ma| {
+                    const mea = db.getDef(ma) catch continue;
+                    if ((mea.kind != .method and mea.kind != .func_ and mea.kind != .prop) or !mea.flags.has_body) continue;
+                    var arity_a: usize = 0;
+                    if (mea.kind != .prop) {
+                        if (db.callableHeaderSig(.{ .def = ma })) |h| arity_a = h.params.len else |_| {}
+                    }
+                    for (eb.members) |mb| {
+                        const meb = db.getDef(mb) catch continue;
+                        if ((meb.kind != .method and meb.kind != .func_ and meb.kind != .prop) or !meb.flags.has_body) continue;
+                        if (mea.name != meb.name or mea.kind != meb.kind) continue;
+                        var arity_b: usize = 0;
+                        if (meb.kind != .prop) {
+                            if (db.callableHeaderSig(.{ .def = mb })) |h| arity_b = h.params.len else |_| {}
+                        }
+                        if (arity_a != arity_b) continue;
+                        var overridden = false;
+                        for (ext_entry.members) |me_def| {
+                            const me = state.getDef(me_def.idx) orelse continue;
+                            if (me.name == mea.name) {
+                                overridden = true;
+                                break;
+                            }
+                        }
+                        if (!overridden and extendProvidesInterfaceMember(db, state, ext_entry, target_entry, ext.target_kind, mea, ty_a)) {
+                            overridden = true;
+                        }
+                        if (!overridden) {
+                            try diags.append(a, .{
+                                .file = fid,
+                                .range = range,
+                                .severity = .err,
+                                .source = .typeck,
+                                .message = "多个接口提供同名默认实现，必须在 extend 中显式实现",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 校验声明了 const 实例成员函数的 class/struct 必须定义至少一个 const 构造器。
+fn validateConstInitRequirements(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (state.defs) |entry| {
+        if (entry.kind != .class_ and entry.kind != .struct_) continue;
+        var has_const_method = false;
+        var has_const_init = false;
+        for (entry.members) |m_def| {
+            const me = state.getDef(m_def.idx) orelse continue;
+            if ((me.kind == .method or me.kind == .func_) and me.flags.is_const and !me.flags.is_static) has_const_method = true;
+            if ((me.kind == .constructor or me.kind == .primary_ctor) and me.flags.is_const) has_const_init = true;
+        }
+        if (!has_const_method or has_const_init) continue;
+        const origin = entry.origin orelse continue;
+        try diags.append(a, .{
+            .file = origin.fileId(),
+            .range = try defDeclRange(db, entry),
+            .severity = .err,
+            .source = .typeck,
+            .message = "包含 const 实例成员函数的类型必须提供 const 构造器",
+        });
+    }
+}
+
+/// 判定接口自身或其祖先是否来自其他包。
+fn extendClosureHasImportedInterface(
+    db: *Database,
+    state: *const PackageState,
+    iface_def: DefId,
+    depth: u8,
+) PlatformError!bool {
+    if (depth > 16) return false;
+    if (iface_def.pkg != state.pkg_id) return true;
+    const ps = state;
+    if (ps.nominal_headers.get(iface_def.idx)) |nh| {
+        for (nh.supertypes) |st| {
+            const sd = db.types.get(st);
+            if (sd != .nominal) continue;
+            if (try extendClosureHasImportedInterface(db, state, sd.nominal.def, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
+fn validateExtendInterfaces(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (state.extends) |ext| {
+        if (ext.implemented_interfaces.len == 0) continue;
+        const ext_entry = state.getDef(ext.def.idx) orelse continue;
+        const origin = ext_entry.origin orelse continue;
+        const fid = origin.fileId();
+        const range = try defDeclRange(db, ext_entry.*);
+        for (ext.implemented_interfaces) |iface_ty| {
+            const data = db.types.get(iface_ty);
+            if (data != .nominal) continue;
+            const iface_def = data.nominal.def;
+            const target_nom_def: ?DefId = switch (ext.target_kind) {
+                .nominal => |d| d,
+                else => null,
+            };
+            const iface_entry = if (iface_def.pkg == state.pkg_id) state.getDef(iface_def.idx) else db.getDef(iface_def) catch null;
+            const ie = iface_entry orelse continue;
+            if (ie.kind != .interface_) {
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = range,
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = "extend 实现目标必须是接口类型",
+                });
+                continue;
+            }
+            if (target_nom_def) |td| {
+                const target_is_imported = td.pkg != state.pkg_id;
+                if (target_is_imported and iface_def.pkg != state.pkg_id) {
+                    try diags.append(a, .{
+                        .file = fid,
+                        .range = range,
+                        .severity = .err,
+                        .source = .typeck,
+                        .message = "导入类型不能 extend 导入接口",
+                    });
+                }
+                const te = if (td.pkg == state.pkg_id) state.getDef(td.idx) else db.getDef(td) catch null;
+                if (te) |t| if (t.kind == .struct_ and t.flags.is_c) {
+                    try diags.append(a, .{
+                        .file = fid,
+                        .range = range,
+                        .severity = .err,
+                        .source = .typeck,
+                        .message = "@C 结构类型不能通过 extend 实现接口",
+                    });
+                };
+            }
+            if (db.types.known.any_iface) |any_def| {
+                if (ids.DefId.eql(iface_def, any_def)) {
+                    try diags.append(a, .{
+                        .file = fid,
+                        .range = range,
+                        .severity = .err,
+                        .source = .typeck,
+                        .message = "Any 接口不能通过 extend 实现",
+                    });
+                }
+            }
+            try nominal_attrs_mod.checkExtendInterface(a, diags, fid, range, state.pkg_id, ie);
+        }
+    }
+}
+
+/// 校验 `extend` 体内 `mut` 成员的合法性：仅 struct 扩展允许 `mut` 函数，
+/// 非 struct 扩展允许 `mut prop`，基础类型扩展拒绝任何显式 `mut` 成员（与 cjc CheckExtendAttribute 一致）。
+fn validateExtendMutModifiers(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (state.extends) |ext| {
+        const ext_entry = state.getDef(ext.def.idx) orelse continue;
+        for (ext_entry.members) |m_def| {
+            const me = state.getDef(m_def.idx) orelse continue;
+            if (!me.flags.is_mut) continue;
+            const bad = switch (ext.target_kind) {
+                .prim => true,
+                .nominal => |target_def| blk: {
+                    const entry = if (target_def.pkg == state.pkg_id) state.getDef(target_def.idx) else db.getDef(target_def) catch null;
+                    const is_struct = entry != null and entry.?.kind == .struct_;
+                    break :blk !is_struct and me.kind != .prop;
+                },
+                else => false,
+            };
+            if (!bad) continue;
+            const orig = me.origin orelse continue;
+            const fid = orig.fileId();
+            const lowered = try db.lower(fid);
+            const range = nominal_model_mod.memberOriginRange(lowered, orig);
+            try diag_emitter.emit(diags, a, fid, range, .typeck, .sema_invalid_mut_modifier_extend_of_struct);
+        }
+    }
+}
+
+/// 递归收集接口自身及其祖先接口的定义句柄，供 extend/实现检查使用。
+fn collectIfaceDefsRecursive(
+    db: *Database,
+    state: *const PackageState,
+    iface_def: DefId,
+    out: *std.ArrayListUnmanaged(DefId),
+    depth: u8,
+) PlatformError!void {
+    if (depth > 16) return;
+    for (out.items) |x| if (ids.DefId.eql(x, iface_def)) return;
+    const ps = if (iface_def.pkg == state.pkg_id) state else db.packageState(iface_def.pkg) catch return;
+    if (ps.getDef(iface_def.idx) == null) return;
+    try out.append(db.gpa, iface_def);
+    const nh = ps.nominal_headers.get(iface_def.idx) orelse return;
+    for (nh.supertypes) |st| {
+        const sd = db.types.get(st);
+        if (sd != .nominal) continue;
+        const se = db.getDef(sd.nominal.def) catch continue;
+        if (se.kind == .interface_) try collectIfaceDefsRecursive(db, state, sd.nominal.def, out, depth + 1);
+    }
+}
+
+/// 递归收集名义类型继承链上的全部直接/间接接口定义。
+fn collectSupertypesIfaceDefs(
+    db: *Database,
+    state: *const PackageState,
+    def: DefId,
+    out: *std.ArrayListUnmanaged(DefId),
+    depth: u8,
+) PlatformError!void {
+    if (depth > 16) return;
+    const ps = if (def.pkg == state.pkg_id) state else db.packageState(def.pkg) catch return;
+    const nh = ps.nominal_headers.get(def.idx) orelse return;
+    for (nh.supertypes) |st| {
+        const sd = db.types.get(st);
+        if (sd != .nominal) continue;
+        const se = db.getDef(sd.nominal.def) catch continue;
+        if (se.kind == .interface_) {
+            try collectIfaceDefsRecursive(db, state, sd.nominal.def, out, 0);
+        } else {
+            try collectSupertypesIfaceDefs(db, state, sd.nominal.def, out, depth + 1);
+        }
+    }
+}
+
+/// 检查实现/覆写接口成员的 `@!Hide` 一致性与返回类型兼容性。
+fn validateInterfaceMemberCompatibility(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    const Checker = struct {
+        fn hideInfo(db_: *Database, state_: *const PackageState, e: *const DefEntry) ?bool {
+            if (e.annotation.has_hide) return e.annotation.hide_checked;
+            if (e.owner) |o| {
+                const oe = if (o.pkg == state_.pkg_id) state_.getDef(o.idx) else db_.getDef(o) catch null;
+                if (oe) |x| if (x.annotation.has_hide) return x.annotation.hide_checked;
+            }
+            return null;
+        }
+        fn checkMember(
+            db_: *Database,
+            a_: std.mem.Allocator,
+            state_: *const PackageState,
+            diags_: *std.ArrayListUnmanaged(common.Diagnostic),
+            fid: common.FileId,
+            range: common.TextRange,
+            owner_entry: *const DefEntry,
+            me: *const DefEntry,
+            iface_defs: []const DefId,
+        ) PlatformError!void {
+            const me_fn = me.kind == .func_ or me.kind == .method;
+            const me_h = db_.callableHeaderSig(.{ .def = me.id }) catch null;
+            const derived_hide = hideInfo(db_, state_, me) orelse hideInfo(db_, state_, owner_entry);
+            var reported = false;
+            for (iface_defs) |idef| {
+                const ips = if (idef.pkg == state_.pkg_id) state_ else db_.packageState(idef.pkg) catch continue;
+                const ie = ips.getDef(idef.idx) orelse continue;
+                for (ie.members) |bm_def| {
+                    const be = ips.getDef(bm_def.idx) orelse continue;
+                    if (be.name != me.name) continue;
+                    const be_fn = be.kind == .func_ or be.kind == .method;
+                    if (me_fn != be_fn) continue;
+                    if (me_fn) {
+                        const bh = db_.callableHeaderSig(.{ .def = be.id }) catch continue;
+                        if (me_h) |mh| if (mh.params.len != bh.params.len) continue;
+                    }
+                    const dv: u8 = switch (me.declared_vis) {
+                        .private => 0,
+                        .internal => 1,
+                        .protected => 2,
+                        .public => 3,
+                    };
+                    const bv: u8 = switch (be.declared_vis) {
+                        .private => 0,
+                        .internal => 1,
+                        .protected => 2,
+                        .public => 3,
+                    };
+                    if (dv < bv) {
+                        try diags_.append(a_, .{ .file = fid, .range = range, .severity = .err, .source = .typeck, .message = "实现成员可见性不能低于接口成员" });
+                        reported = true;
+                        break;
+                    }
+                    const base_hide = hideInfo(db_, state_, be) orelse hideInfo(db_, state_, ie);
+                    if (derived_hide) |dh| {
+                        if (base_hide == null or base_hide.? != dh) {
+                            try diags_.append(a_, .{ .file = fid, .range = range, .severity = .err, .source = .typeck, .message = "接口成员应标记匹配的 @!Hide" });
+                            reported = true;
+                            break;
+                        }
+                    }
+                }
+                if (reported) break;
+            }
+        }
+    };
+
+    for (state.defs) |entry| {
+        if (entry.kind != .class_ and entry.kind != .struct_ and entry.kind != .interface_) continue;
+        var ifaces: std.ArrayListUnmanaged(DefId) = .empty;
+        defer ifaces.deinit(db.gpa);
+        try collectSupertypesIfaceDefs(db, state, entry.id, &ifaces, 0);
+        if (ifaces.items.len == 0) continue;
+        for (entry.members) |m_def| {
+            const me = state.getDef(m_def.idx) orelse continue;
+            if (me.kind != .func_ and me.kind != .method) continue;
+            const mo = me.origin orelse continue;
+            const lowered = try db.lower(mo.fileId());
+            const range = nominal_model_mod.memberOriginRange(lowered, mo);
+            try Checker.checkMember(db, a, state, diags, mo.fileId(), range, &entry, me, ifaces.items);
+        }
+        // 将成员 DefId 列表展开为接口定义列表用于统一比较
+    }
+    for (state.extends) |ext| {
+        const ext_entry = state.getDef(ext.def.idx) orelse continue;
+        var ifaces: std.ArrayListUnmanaged(DefId) = .empty;
+        defer ifaces.deinit(db.gpa);
+        for (ext.implemented_interfaces) |it| {
+            const idata = db.types.get(it);
+            if (idata != .nominal) continue;
+            try collectIfaceDefsRecursive(db, state, idata.nominal.def, &ifaces, 0);
+        }
+        if (ifaces.items.len == 0) continue;
+        const orig = ext_entry.origin orelse continue;
+        const fid = orig.fileId();
+        for (ext_entry.members) |m_def| {
+            const me = state.getDef(m_def.idx) orelse continue;
+            if (me.kind != .func_ and me.kind != .method) continue;
+            const mo = me.origin orelse continue;
+            const lowered = try db.lower(mo.fileId());
+            const range = nominal_model_mod.memberOriginRange(lowered, mo);
+            try Checker.checkMember(db, a, state, diags, fid, range, ext_entry, me, ifaces.items);
+        }
+    }
+}
+
+fn typeHasOpenParams(db: *Database, ty: TypeId, depth: u8) bool {
+    if (depth > 8) return true;
+    return switch (db.types.get(ty)) {
+        .type_param, .class_this => true,
+        .nominal => |n| blk: {
+            for (db.types.getList(n.args)) |arg| if (typeHasOpenParams(db, arg, depth + 1)) break :blk true;
+            break :blk false;
+        },
+        .tuple => |list| blk: {
+            for (db.types.getList(list)) |el| if (typeHasOpenParams(db, el, depth + 1)) break :blk true;
+            break :blk false;
+        },
+        .func => |f| blk: {
+            if (typeHasOpenParams(db, f.ret, depth + 1)) break :blk true;
+            for (db.types.getList(f.params)) |p| if (typeHasOpenParams(db, p, depth + 1)) break :blk true;
+            break :blk false;
+        },
+        .quest => true,
+        else => false,
+    };
+}
+
+/// 对多继承/多接口实现检查返回类型兼容与泛型约束不变量。
+fn validateMultiBaseCompatibility(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    const check_impl = struct {
+        fn runFn(
+            db_: *Database,
+            a_: std.mem.Allocator,
+            diags_: *std.ArrayListUnmanaged(common.Diagnostic),
+            fid: common.FileId,
+            range: common.TextRange,
+            d: *const DefEntry,
+            b: *const DefEntry,
+        ) PlatformError!void {
+            const dh = db_.callableHeaderSig(.{ .def = d.id }) catch return;
+            const bh = db_.callableHeaderSig(.{ .def = b.id }) catch return;
+            // 泛型形参约束不得比任一基函数更严格
+            if (d.flags.is_override or d.flags.is_redef) {
+                for (dh.where_bounds) |dwb| {
+                    const ds = db_.types.get(dwb.subject);
+                    if (ds != .type_param) continue;
+                    for (bh.where_bounds) |bwb| {
+                        const bs = db_.types.get(bwb.subject);
+                        if (bs != .type_param or bs.type_param.index != ds.type_param.index) continue;
+                        for (dwb.upper_bounds) |dub| {
+                            var ok = false;
+                            for (bwb.upper_bounds) |bub| {
+                                if (bub == dub or try subtype_mod.isSubtype(db_, fid, bub, dub, .{})) {
+                                    ok = true;
+                                    break;
+                                }
+                            }
+                            if (!ok) {
+                                try diags_.append(a_, .{ .file = fid, .range = range, .severity = .err, .source = .typeck, .message = "泛型形参约束不得比基函数更严格" });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if (bh.type_params.len > 0 or dh.type_params.len > 0) return;
+            if (dh.explicit_ret != null and bh.explicit_ret != null) {
+                const dr = dh.explicit_ret.?;
+                const br = bh.explicit_ret.?;
+                if (dr != TypeInterner.err_ty and br != TypeInterner.err_ty and dr != br and !typeHasOpenParams(db_, dr, 0) and !typeHasOpenParams(db_, br, 0)) {
+                    if (!try subtype_mod.isSubtype(db_, fid, dr, br, .{})) {
+                        try diags_.append(a_, .{ .file = fid, .range = range, .severity = .err, .source = .typeck, .message = "函数返回类型与被覆写或实现的基函数不兼容" });
+                    }
+                }
+            }
+        }
+    };
+
+    for (state.defs) |entry| {
+        const nh = state.nominal_headers.get(entry.id.idx) orelse continue;
+        if (entry.kind != .class_ and entry.kind != .struct_ and entry.kind != .interface_) continue;
+        // 子类覆写父类通过 extend 默认接口实现的不允许直接声明同名函数
+        if (entry.kind == .class_) {
+            var super_def: ?DefId = null;
+            for (nh.supertypes) |st| {
+                const sd = db.types.get(st);
+                if (sd != .nominal) continue;
+                if (db.getDef(sd.nominal.def)) |se| {
+                    if (se.kind == .class_) {
+                        super_def = sd.nominal.def;
+                        break;
+                    }
+                } else |_| {}
+            }
+            if (super_def) |sdef| {
+                const sps = if (sdef.pkg == state.pkg_id) state else db.packageState(sdef.pkg) catch null;
+                if (sps) |super_state| {
+                    for (super_state.extends) |ext| {
+                        if (ext.target_kind != .nominal or !ids.DefId.eql(ext.target_kind.nominal, sdef)) continue;
+                        const ext_entry = super_state.getDef(ext.def.idx) orelse continue;
+                        for (entry.members) |md| {
+                            const me = state.getDef(md.idx) orelse continue;
+                            if (me.kind != .func_ and me.kind != .method and me.kind != .prop) continue;
+                            for (ext_entry.members) |emd| {
+                                const eme = super_state.getDef(emd.idx) orelse continue;
+                                if (eme.name != me.name) continue;
+                                if (eme.flags.is_static != me.flags.is_static) continue;
+                                if ((eme.kind == .func_ or eme.kind == .method) and (me.kind == .func_ or me.kind == .method)) {
+                                    if (!sameCallableParamTypes(db, me.id, eme.id)) continue;
+                                } else if (eme.kind != me.kind) continue;
+                                const mo = me.origin orelse continue;
+                                const lowered = try db.lower(mo.fileId());
+                                try diag_emitter.emit(diags, a, mo.fileId(), nominal_model_mod.memberOriginRange(lowered, mo), .typeck, .sema_extend_function_cannot_overridden);
+                                break;
+                            }
+                        }
+                        var ifaces2: std.ArrayListUnmanaged(DefId) = .empty;
+                        defer ifaces2.deinit(db.gpa);
+                        for (ext.implemented_interfaces) |it| {
+                            const idata = db.types.get(it);
+                            if (idata != .nominal) continue;
+                            const ie2 = db.getDef(idata.nominal.def) catch continue;
+                            if (ie2.kind == .interface_) try collectIfaceDefsRecursive(db, state, idata.nominal.def, &ifaces2, 0);
+                        }
+                        for (entry.members) |md| {
+                            const me = state.getDef(md.idx) orelse continue;
+                            if ((me.kind != .func_ and me.kind != .method) or me.flags.is_override or me.flags.is_redef) continue;
+                            for (ifaces2.items) |idef| {
+                                const ips = if (idef.pkg == state.pkg_id) state else db.packageState(idef.pkg) catch continue;
+                                const ie = ips.getDef(idef.idx) orelse continue;
+                                for (ie.members) |bm| {
+                                    const be = ips.getDef(bm.idx) orelse continue;
+                                    if (be.name != me.name or !be.flags.has_body) continue;
+                                    const mo = me.origin orelse continue;
+                                    const lowered = try db.lower(mo.fileId());
+                                    try diags.append(a, .{ .file = mo.fileId(), .range = nominal_model_mod.memberOriginRange(lowered, mo), .severity = .err, .source = .typeck, .message = "不能直接覆写父类型通过 extend 提供的接口默认实现" });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (state.extends) |ext| {
+        const ext_entry = state.getDef(ext.def.idx) orelse continue;
+        var bases: std.ArrayListUnmanaged(DefId) = .empty;
+        defer bases.deinit(db.gpa);
+        for (ext.implemented_interfaces) |it| {
+            const idata = db.types.get(it);
+            if (idata != .nominal) continue;
+            const ie2 = db.getDef(idata.nominal.def) catch continue;
+            if (ie2.kind == .interface_) try collectIfaceDefsRecursive(db, state, idata.nominal.def, &bases, 0);
+        }
+        if (bases.items.len == 0) continue;
+        for (ext_entry.members) |md| {
+            const me = state.getDef(md.idx) orelse continue;
+            if (me.kind != .func_ and me.kind != .method) continue;
+            const mo = me.origin orelse continue;
+            const lowered = try db.lower(mo.fileId());
+            const range = nominal_model_mod.memberOriginRange(lowered, mo);
+            const dh = db.callableHeaderSig(.{ .def = me.id }) catch continue;
+            for (bases.items) |idef| {
+                const ips = if (idef.pkg == state.pkg_id) state else db.packageState(idef.pkg) catch continue;
+                const ie = ips.getDef(idef.idx) orelse continue;
+                for (ie.members) |bm| {
+                    const be = ips.getDef(bm.idx) orelse continue;
+                    if (be.name != me.name) continue;
+                    if ((be.kind != .func_ and be.kind != .method) or be.flags.is_static != me.flags.is_static) continue;
+                    const bh = db.callableHeaderSig(.{ .def = be.id }) catch continue;
+                    if (bh.params.len != dh.params.len) continue;
+                    if (!sameCallableParamTypes(db, me.id, be.id)) continue;
+                    try check_impl.runFn(db, a, diags, mo.fileId(), range, me, be);
+                }
+            }
+        }
+    }
+}
+
+/// 校验多个父接口提供同名但声明种类不一致的成员（函数与属性/字段冲突）。
+fn validateInheritedMemberKindConflicts(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    const Chk = struct {
+        fn checkList(db_: *Database, a_: std.mem.Allocator, state_: *const PackageState, diags_: *std.ArrayListUnmanaged(common.Diagnostic), fid: common.FileId, range: common.TextRange, ifaces: []const DefId) PlatformError!void {
+            var mems: std.ArrayListUnmanaged(DefId) = .empty;
+            defer mems.deinit(db_.gpa);
+            for (ifaces) |idef| {
+                const ips = if (idef.pkg == state_.pkg_id) state_ else db_.packageState(idef.pkg) catch continue;
+                const ie = ips.getDef(idef.idx) orelse continue;
+                for (ie.members) |md| try mems.append(db_.gpa, md);
+            }
+            for (mems.items, 0..) |d1, i| {
+                const e1 = if (d1.pkg == state_.pkg_id) state_.getDef(d1.idx) orelse continue else db_.getDef(d1) catch continue;
+                const c1 = (e1.kind == .func_ or e1.kind == .method);
+                for (mems.items[i + 1 ..]) |d2| {
+                    const e2 = if (d2.pkg == state_.pkg_id) state_.getDef(d2.idx) orelse continue else db_.getDef(d2) catch continue;
+                    if (e1.name != e2.name) continue;
+                    const c2 = (e2.kind == .func_ or e2.kind == .method);
+                    if (c1 != c2) {
+                        try diags_.append(a_, .{ .file = fid, .range = range, .severity = .err, .source = .typeck, .message = "继承的同名成员声明种类不一致" });
+                        return;
+                    }
+                    if (c1 and c2 and e1.flags.is_static == e2.flags.is_static and
+                        e1.flags.is_const != e2.flags.is_const and sameCallableParamTypes(db_, d1, d2))
+                    {
+                        try diags_.append(a_, .{ .file = fid, .range = range, .severity = .err, .source = .typeck, .message = "继承的同名函数 const 修饰不一致" });
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    for (state.defs) |entry| {
+        if (entry.kind == .class_ or entry.kind == .struct_ or entry.kind == .interface_) {
+            if (state.nominal_models.get(entry.id.idx)) |model| {
+                for (model.pairs) |pair| {
+                    const de = if (pair.derived.pkg == state.pkg_id) state.getDef(pair.derived.idx) orelse continue else db.getDef(pair.derived) catch continue;
+                    const be = if (pair.base.pkg == state.pkg_id) state.getDef(pair.base.idx) orelse continue else db.getDef(pair.base) catch continue;
+                    if (de.kind != .method and de.kind != .func_) continue;
+                    if (be.kind != .method and be.kind != .func_) continue;
+                    if (de.flags.is_static != be.flags.is_static) continue;
+                    if (de.flags.is_const == be.flags.is_const) continue;
+                    if (!sameCallableParamTypes(db, pair.derived, pair.base)) continue;
+                    const m_orig = de.origin orelse continue;
+                    const m_fid = m_orig.fileId();
+                    const lowered = try db.lower(m_fid);
+                    try diags.append(a, .{
+                        .file = m_fid,
+                        .range = nominal_model_mod.memberOriginRange(lowered, m_orig),
+                        .severity = .err,
+                        .source = .typeck,
+                        .message = "继承的同名函数 const 修饰不一致",
+                    });
+                }
+            }
+        }
+    }
+    for (state.defs) |entry| {
+        if (entry.kind != .class_ and entry.kind != .struct_ and entry.kind != .interface_) continue;
+        const origin = entry.origin orelse continue;
+        const fid = origin.fileId();
+        const range = try defDeclRange(db, entry);
+        var ifaces: std.ArrayListUnmanaged(DefId) = .empty;
+        defer ifaces.deinit(db.gpa);
+        try collectSupertypesIfaceDefs(db, state, entry.id, &ifaces, 0);
+        if (ifaces.items.len < 2) continue;
+        try Chk.checkList(db, a, state, diags, fid, range, ifaces.items);
+    }
+    for (state.extends) |ext| {
+        if (ext.implemented_interfaces.len < 2) continue;
+        const ee = state.getDef(ext.def.idx) orelse continue;
+        const origin = ee.origin orelse continue;
+        var ifaces: std.ArrayListUnmanaged(DefId) = .empty;
+        defer ifaces.deinit(db.gpa);
+        for (ext.implemented_interfaces) |it| {
+            const idata = db.types.get(it);
+            if (idata != .nominal) continue;
+            const ie = db.getDef(idata.nominal.def) catch continue;
+            if (ie.kind == .interface_) try collectIfaceDefsRecursive(db, state, idata.nominal.def, &ifaces, 0);
+        }
+        try Chk.checkList(db, a, state, diags, origin.fileId(), try defDeclRange(db, ee.*), ifaces.items);
+    }
+}
+
+fn validateMiscDeclarationRules(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    // foreign 块内同名函数不可重载；@C 函数形参与返回类型必须满足 CType
+    for (state.defs, 0..) |entry, idx| {
+        if (entry.kind != .func_) continue;
+        const origin = entry.origin orelse continue;
+        const fid = origin.fileId();
+        const range = try defDeclRange(db, entry);
+        if (origin == .foreign_member) {
+            for (state.defs[0..idx]) |prev| {
+                if (prev.kind != .func_) continue;
+                const po = prev.origin orelse continue;
+                if (po != .foreign_member) continue;
+                if (po.foreign_member.item != origin.foreign_member.item) continue;
+                if (prev.name != entry.name) continue;
+                try diags.append(a, .{ .file = fid, .range = range, .severity = .err, .source = .typeck, .message = "foreign 块内重复定义同名函数" });
+                break;
+            }
+        }
+        if (entry.flags.is_c) {
+            if (state.callable_headers.get(entry.id.idx)) |hdr| {
+                for (hdr.params) |p| {
+                    if (p.ty == TypeInterner.unit_ty or !try subtype_mod.isCType(db, p.ty)) {
+                        try diags.append(a, .{ .file = fid, .range = range, .severity = .err, .source = .typeck, .message = "CFunc 形参类型必须满足 CType 约束" });
+                    }
+                }
+                if (hdr.explicit_ret) |ret| {
+                    if (ret != TypeInterner.err_ty and !try subtype_mod.isCType(db, ret)) {
+                        try diags.append(a, .{ .file = fid, .range = range, .severity = .err, .source = .typeck, .message = "CFunc 返回类型必须满足 CType 约束" });
+                    }
+                }
+            }
+        }
+    }
+
+    // 容器内同名函数不可混用 static 与非 static，也不可有相同形参类型列表
+    for (state.defs) |entry| {
+        if (entry.members.len < 2) continue;
+        for (entry.members, 0..) |m_def, mi| {
+            const me = state.getDef(m_def.idx) orelse continue;
+            if (me.kind != .func_ and me.kind != .method) continue;
+            const mo = me.origin orelse continue;
+            const mfid = mo.fileId();
+            const lowered = try db.lower(mfid);
+            const mrange = nominal_model_mod.memberOriginRange(lowered, mo);
+            for (entry.members[0..mi]) |pm_def| {
+                const pm = state.getDef(pm_def.idx) orelse continue;
+                if ((pm.kind != .func_ and pm.kind != .method) or pm.name != me.name) continue;
+                if (pm.flags.is_static != me.flags.is_static) {
+                    try diags.append(a, .{ .file = mfid, .range = mrange, .severity = .err, .source = .typeck, .message = "同名重载函数不能混用 static 与非 static" });
+                    break;
+                }
+                if (sameCallableParamTypes(db, pm.id, me.id)) {
+                    try diags.append(a, .{ .file = mfid, .range = mrange, .severity = .err, .source = .typeck, .message = "同一类型内存在重载冲突函数" });
+                    break;
+                }
+            }
+        }
+    }
+
+    // extend 成员遮蔽目标成员与跨 extend 冲突由 nominal/Model.zig 的统一检查负责。
+    // 同一目标多次 extend 的接口继承交叉导致顺序无法确定；同时列出祖先与子接口时默认实现需显式覆写
+    for (state.extends, 0..) |e1, ei| {
+        const e1_entry = state.getDef(e1.def.idx) orelse continue;
+        const eo1 = e1_entry.origin orelse continue;
+        const e1_range = try defDeclRange(db, e1_entry.*);
+        if (e1.target_kind == .nominal) {
+            for (state.extends[ei + 1 ..]) |e2| {
+                if (e2.target_kind != .nominal) continue;
+                if (!ids.DefId.eql(e1.target_kind.nominal, e2.target_kind.nominal)) continue;
+                var ab = false;
+                var ba = false;
+                for (e1.implemented_interfaces) |t1| {
+                    for (e2.implemented_interfaces) |t2| {
+                        if (t1 == t2) continue;
+                        if (try subtype_mod.isSubtype(db, eo1.fileId(), t1, t2, .{})) ab = true;
+                        if (try subtype_mod.isSubtype(db, eo1.fileId(), t2, t1, .{})) ba = true;
+                    }
+                }
+                if (ab and ba) {
+                    try diags.append(a, .{ .file = eo1.fileId(), .range = e1_range, .severity = .err, .source = .typeck, .message = "多个 extend 的接口继承关系相交叉，无法确定初始化顺序" });
+                    break;
+                }
+            }
+        }
+        for (e1.implemented_interfaces, 0..) |ti, ii| {
+            for (e1.implemented_interfaces[ii + 1 ..]) |tj| {
+                if (ti == tj) continue;
+                const id_i = db.types.get(ti);
+                const id_j = db.types.get(tj);
+                if (id_i != .nominal or id_j != .nominal) continue;
+                const sub_ij = try subtype_mod.isSubtype(db, eo1.fileId(), ti, tj, .{});
+                const sub_ji = try subtype_mod.isSubtype(db, eo1.fileId(), tj, ti, .{});
+                const anc_def = if (sub_ij) id_j.nominal.def else if (sub_ji) id_i.nominal.def else null;
+                const anc = anc_def orelse continue;
+                const aps = if (anc.pkg == state.pkg_id) state else db.packageState(anc.pkg) catch continue;
+                const ae = aps.getDef(anc.idx) orelse continue;
+                for (ae.members) |amd| {
+                    const ame = aps.getDef(amd.idx) orelse continue;
+                    if ((ame.kind != .func_ and ame.kind != .method and ame.kind != .prop) or !ame.flags.has_body) continue;
+                    var implemented = false;
+                    for (e1_entry.members) |emd| {
+                        const eme = state.getDef(emd.idx) orelse continue;
+                        if (eme.name == ame.name) {
+                            implemented = true;
+                            break;
+                        }
+                    }
+                    if (!implemented) {
+                        try diags.append(a, .{ .file = eo1.fileId(), .range = e1_range, .severity = .err, .source = .typeck, .message = "同时继承父子接口时必须显式实现默认接口成员" });
+                    }
+                }
+            }
+        }
+    }
+
+    // extend 泛型实参重复且目标位置约束不兼容；不可变类型禁止索引赋值运算符重载
+    for (state.extends) |ext| {
+        if (ext.target_kind == .nominal) {
+            const td = ext.target_kind.nominal;
+            const targs_data = db.types.get(ext.target_ty);
+            if (targs_data == .nominal) {
+                const args = db.types.getList(targs_data.nominal.args);
+                if (db.nominalHeaderOf(td)) |nh| {
+                    for (args, 0..) |arg_ty, i| {
+                        if (i >= nh.type_params.len) break;
+                        for (args[0..i], 0..) |pa, j| {
+                            if (j >= nh.type_params.len) break;
+                            if (pa != arg_ty) continue;
+                            const ad = db.types.get(arg_ty);
+                            if (ad != .type_param) continue;
+                            var has_bi = false;
+                            var has_bj = false;
+                            for (nh.where_bounds) |wb| {
+                                const sub = db.types.get(wb.subject);
+                                if (sub != .type_param) continue;
+                                if (sub.type_param.index == nh.type_params[i].index) has_bi = wb.upper_bounds.len > 0;
+                                if (sub.type_param.index == nh.type_params[j].index) has_bj = wb.upper_bounds.len > 0;
+                            }
+                            if (has_bi and has_bj) {
+                                const eo = (state.getDef(ext.def.idx) orelse continue).origin orelse continue;
+                                try diags.append(a, .{ .file = eo.fileId(), .range = try defDeclRange(db, state.getDef(ext.def.idx).?.*), .severity = .err, .source = .typeck, .message = "泛型实参重复导致多个上界约束冲突" });
+                                break;
+                            }
+                        }
+                    }
+                } else |_| {}
+            }
+        }
+        const is_immutable_target = blk: {
+            if (ext.target_kind == .prim) break :blk true;
+            if (ext.target_kind == .nominal) {
+                const td = ext.target_kind.nominal;
+                const is_known_string = if (db.types.known.string_struct) |sd| ids.DefId.eql(td, sd) else false;
+                if (is_known_string) break :blk true;
+                if (db.getDef(td)) |te| {
+                    if (te.kind == .enum_) break :blk false;
+                } else |_| {}
+            }
+            break :blk false;
+        };
+        if (!is_immutable_target) continue;
+        const ee = state.getDef(ext.def.idx) orelse continue;
+        const eo = ee.origin orelse continue;
+        const lowered = try db.lower(eo.fileId());
+        for (ee.members) |md| {
+            const me = state.getDef(md.idx) orelse continue;
+            if (me.kind != .func_ and me.kind != .method) continue;
+            if (!me.flags.is_operator) continue;
+            const hdr = db.callableHeaderSig(.{ .def = me.id }) catch continue;
+            if (hdr.params.len == 2 and hdr.params[1].is_named) {
+                const mo = me.origin orelse continue;
+                try diags.append(a, .{ .file = eo.fileId(), .range = nominal_model_mod.memberOriginRange(lowered, mo), .severity = .err, .source = .typeck, .message = "不可变类型不能定义索引赋值运算符" });
+            }
+        }
+    }
+
+    // APILevel 版本格式与 @Deprecated 实参/非法目标校验
+    for (state.defs) |entry| {
+        const origin = entry.origin orelse continue;
+        if (entry.annotation.api_level_since) |sid| {
+            const txt = db.strings.get(sid);
+            var parts: usize = 0;
+            var comp_len: usize = 0;
+            var ok = txt.len > 0;
+            for (txt) |ch| {
+                if (ch == '.') {
+                    if (comp_len == 0 or parts >= 2) {
+                        ok = false;
+                        break;
+                    }
+                    parts += 1;
+                    comp_len = 0;
+                } else if (ch >= '0' and ch <= '9') {
+                    comp_len += 1;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if (comp_len == 0) ok = false;
+            if (!ok) {
+                try diags.append(a, .{ .file = origin.fileId(), .range = try defDeclRange(db, entry), .severity = .err, .source = .typeck, .message = "APILevel 版本格式非法" });
+            }
+        }
+        if (entry.annotation.deprecated) |dep| {
+            if (dep.message) |mid| {
+                if (db.strings.get(mid).len == 0) {
+                    try diags.append(a, .{ .file = origin.fileId(), .range = try defDeclRange(db, entry), .severity = .err, .source = .parser, .message = "@Deprecated 的 message 不能为空字符串" });
+                }
+            }
+            if (entry.kind == .extend_ or entry.kind == .finalizer) {
+                try diags.append(a, .{ .file = origin.fileId(), .range = try defDeclRange(db, entry), .severity = .err, .source = .parser, .message = "@Deprecated 不能修饰该声明" });
+            }
+        }
+    }
+
+    // 禁止用户类型通过 extend 实现内置 ThreadContext 接口；继承与实现路径已由 checkSuperEdge 报告。
+    for (state.extends) |ext| {
+        for (ext.implemented_interfaces) |it| {
+            const idata = db.types.get(it);
+            if (idata != .nominal) continue;
+            const ie = db.getDef(idata.nominal.def) catch continue;
+            if (nominal_attrs_mod.ofEntry(ie).builtin_policy == .thread_context or isThreadContextSuper(db, ie)) {
+                const ee = state.getDef(ext.def.idx) orelse continue;
+                const eo = ee.origin orelse continue;
+                try diag_emitter.emit(diags, a, eo.fileId(), try defDeclRange(db, ee.*), .typeck, .sema_inherit_thread_context_invalid);
+            }
+        }
+    }
+
+    // 顶层解构模式绑定附带注解时，注解实参应可被符号表收集
+    for (state.files) |fid| {
+        const lf = db.lower(fid) catch continue;
+        for (lf.hir_file.items) |*raw_item| {
+            const top = unwrapMacroItem(raw_item);
+            if (top.* != .binding) continue;
+            if (top.binding.pattern.* == .binding) continue;
+            if (top.binding.annotations.len == 0 and raw_item.* != .macro_expand) continue;
+            try diags.append(a, .{ .file = fid, .range = raw_item.range(), .severity = .err, .source = .typeck, .message = "顶层解构模式注解实参无法在符号表中收集" });
+        }
+    }
+
+    // where 约束末尾多余逗号
+    for (state.files) |fid| {
+        const lf = db.lower(fid) catch continue;
+        const src = db.fileContent(fid) catch continue;
+        for (lf.hir_file.items) |*raw_item| {
+            const top = unwrapMacroItem(raw_item);
+            const wc_opt: ?*const common.WhereClause = switch (top.*) {
+                .func => |f| f.where_clause,
+                .class => |c| c.where_clause,
+                .struct_ => |st| st.where_clause,
+                .interface => |i| i.where_clause,
+                .enum_ => |e| e.where_clause,
+                else => null,
+            };
+            const wc = wc_opt orelse continue;
+            if (wc.range.end > src.len or wc.range.start > wc.range.end) continue;
+            var j: usize = @intCast(wc.range.end);
+            while (j < src.len and (src[j] == ' ' or src[j] == '\t' or src[j] == '\r' or src[j] == '\n')) : (j += 1) {}
+            var trailing_comma = j < src.len and src[j] == ',';
+            var k: usize = @intCast(wc.range.end);
+            while (k > wc.range.start and (src[k - 1] == ' ' or src[k - 1] == '\t' or src[k - 1] == '\r' or src[k - 1] == '\n')) : (k -= 1) {}
+            if (k > wc.range.start and src[k - 1] == ',') trailing_comma = true;
+            if (trailing_comma) {
+                try diags.append(a, .{ .file = fid, .range = raw_item.range(), .severity = .err, .source = .parser, .message = "where 约束列表末尾不允许多余逗号" });
+            }
+        }
+    }
+
+    // 枚举构造器空括号或尾逗号参数非法
+    for (state.files) |fid| {
+        const lf = db.lower(fid) catch continue;
+        const src = db.fileContent(fid) catch continue;
+        for (lf.hir_file.items) |*item| {
+            const top = unwrapMacroItem(item);
+            if (top.* != .enum_) continue;
+            for (top.enum_.variants) |var_| {
+                const ctor = switch (var_) {
+                    .constructor => |cc| cc,
+                    .macro_call => continue,
+                };
+                if (ctor.range.end > src.len or ctor.range.start >= ctor.range.end) continue;
+                const txt = src[ctor.range.start..ctor.range.end];
+                const lp = std.mem.indexOfScalar(u8, txt, '(') orelse continue;
+                const rp = std.mem.lastIndexOfScalar(u8, txt, ')') orelse continue;
+                if (rp <= lp) continue;
+                const inner = std.mem.trim(u8, txt[lp + 1 .. rp], " \t\r\n");
+                if (ctor.payload.len == 0 or inner.len == 0 or inner[inner.len - 1] == ',') {
+                    try diags.append(a, .{ .file = fid, .range = ctor.range, .severity = .err, .source = .parser, .message = "枚举构造器参数列表不合法" });
+                }
+            }
+        }
+    }
+
+    // 校验宏包装形式的 `@!APILevel` 版本格式（声明未被引用时也会检查）
+    for (state.files) |fid| {
+        const lf = db.lower(fid) catch continue;
+        const src = db.fileContent(fid) catch continue;
+        for (lf.hir_file.items) |*raw_item| {
+            var cur: *const common.HirItem = raw_item;
+            var guard: usize = 0;
+            while (cur.* == .macro_expand and guard < 16) : (guard += 1) {
+                const me = &cur.macro_expand;
+                if (me.call.path.len > 0) {
+                    const raw_last = me.call.path[me.call.path.len - 1].text;
+                    const last = if (raw_last.len > 0 and raw_last[0] == '!') raw_last[1..] else raw_last;
+                    if (std.mem.eql(u8, last, "APILevel")) {
+                        if (me.call.attributes) |attr_range| {
+                            const lowered = frontend.parseAndLowerAnnotationArgs(db.gpa, a, fid, src, attr_range, db.feature_set, 0) catch {
+                                cur = me.wrapped orelse break;
+                                continue;
+                            };
+                            for (lowered.args) |arg| {
+                                const name = arg.name orelse continue;
+                                if (!std.mem.eql(u8, name.text, "since")) continue;
+                                if (arg.value.* != .string_lit) continue;
+                                var txt = arg.value.string_lit.text;
+                                if (txt.len >= 2 and (txt[0] == '"' or txt[0] == '\'')) txt = txt[1 .. txt.len - 1];
+                                var parts: usize = 0;
+                                var clen: usize = 0;
+                                var ok = txt.len > 0;
+                                for (txt) |ch| {
+                                    if (ch == '.') {
+                                        if (clen == 0 or parts >= 2) {
+                                            ok = false;
+                                            break;
+                                        }
+                                        parts += 1;
+                                        clen = 0;
+                                    } else if (ch >= '0' and ch <= '9') {
+                                        clen += 1;
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if (clen == 0) ok = false;
+                                if (!ok) {
+                                    try diags.append(a, .{ .file = fid, .range = raw_item.range(), .severity = .err, .source = .parser, .message = "APILevel 版本格式非法" });
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = me.wrapped orelse break;
+            }
+        }
+    }
+
+    // 包名点分长度超过 200 字节限制
+    for (state.files) |fid| {
+        const lf = db.lower(fid) catch continue;
+        const ph = lf.hir_file.package orelse continue;
+        var total_len: usize = 0;
+        for (ph.name, 0..) |seg, i| {
+            if (i > 0) total_len += 1;
+            total_len += seg.text.len;
+        }
+        if (total_len > 200) {
+            try diags.append(a, .{ .file = fid, .range = ph.range, .severity = .err, .source = .parser, .message = "包名长度超出限制" });
+            break;
+        }
+    }
+
+    // 泛型形参不能同时具备多个无继承关系的 class/struct 上界
+    for (state.defs) |entry| {
+        const nh = state.nominal_headers.get(entry.id.idx) orelse continue;
+        if (entry.origin == null) continue;
+        for (nh.where_bounds) |wb| {
+            const sub = db.types.get(wb.subject);
+            if (sub != .type_param) continue;
+            var class_count: usize = 0;
+            for (wb.upper_bounds) |ub| {
+                const d = db.types.get(ub);
+                if (d != .nominal) continue;
+                const ue = db.getDef(d.nominal.def) catch continue;
+                if (ue.kind == .class_ or ue.kind == .struct_) class_count += 1;
+            }
+            if (class_count > 1) {
+                try diags.append(a, .{ .file = (entry.origin orelse continue).fileId(), .range = try defDeclRange(db, entry), .severity = .err, .source = .typeck, .message = "泛型形参不能具有多个 class 上界" });
+            }
+        }
+    }
+}
+
+/// 判定顶层接口是否为 `std.core.ThreadContext`（含预编译索引来源）。
+fn isThreadContextSuper(db: *Database, super_entry: *const DefEntry) bool {
+    if (!std.mem.eql(u8, db.strings.get(super_entry.name), "ThreadContext")) return false;
+    const info = db.pkg_interner.tryGetPackage(super_entry.id.pkg) orelse return false;
+    return info.segments.len == 2 and
+        std.mem.eql(u8, db.strings.get(info.segments[0]), "std") and
+        std.mem.eql(u8, db.strings.get(info.segments[1]), "core");
+}
+
+/// 判定继承 `std.core.ThreadContext` 的声明是否属于 cjc 白名单（`std.core.ThreadContext` 与 `ohos.base.MainThreadContext`）。
+fn isThreadContextWhitelisted(db: *Database, super_entry: *const DefEntry, state: *const PackageState, derived: *const DefEntry) bool {
+    if (!isThreadContextSuper(db, super_entry)) return false;
+    const derived_name = db.strings.get(derived.name);
+    if (!std.mem.eql(u8, derived_name, "ThreadContext") and !std.mem.eql(u8, derived_name, "MainThreadContext")) return false;
+    const d_info = db.pkg_interner.tryGetPackage(derived.id.pkg) orelse return false;
+    if (std.mem.eql(u8, derived_name, "ThreadContext") and d_info.segments.len == 2 and
+        std.mem.eql(u8, db.strings.get(d_info.segments[0]), "std") and
+        std.mem.eql(u8, db.strings.get(d_info.segments[1]), "core")) return true;
+    if (std.mem.eql(u8, derived_name, "MainThreadContext") and d_info.segments.len == 2 and
+        std.mem.eql(u8, db.strings.get(d_info.segments[0]), "ohos") and
+        std.mem.eql(u8, db.strings.get(d_info.segments[1]), "base")) return true;
+    _ = state;
+    return false;
+}
+
 fn validateNominalInheritance(
     db: *Database,
     a: std.mem.Allocator,
@@ -2410,9 +4051,9 @@ fn validateNominalInheritance(
                             });
                         }
                         const is_object = db.types.known.object_class != null and DefId.eql(super_entry.id, db.types.known.object_class.?);
-                        try nominal_attrs_mod.checkSuperEdge(a, diags, fid, decl_range, state.pkg_id, &entry, super_entry, is_object);
+                        try nominal_attrs_mod.checkSuperEdge(a, diags, fid, decl_range, state.pkg_id, &entry, super_entry, is_object, isThreadContextSuper(db, super_entry), isThreadContextWhitelisted(db, super_entry, state, &entry));
                     } else if (super_entry.kind == .interface_) {
-                        try nominal_attrs_mod.checkSuperEdge(a, diags, fid, decl_range, state.pkg_id, &entry, super_entry, false);
+                        try nominal_attrs_mod.checkSuperEdge(a, diags, fid, decl_range, state.pkg_id, &entry, super_entry, false, isThreadContextSuper(db, super_entry), isThreadContextWhitelisted(db, super_entry, state, &entry));
                     } else {
                         try diags.append(a, .{
                             .file = fid,
@@ -2425,7 +4066,7 @@ fn validateNominalInheritance(
                 },
                 .struct_, .enum_, .interface_ => {
                     if (super_entry.kind == .interface_) {
-                        try nominal_attrs_mod.checkSuperEdge(a, diags, fid, decl_range, state.pkg_id, &entry, super_entry, false);
+                        try nominal_attrs_mod.checkSuperEdge(a, diags, fid, decl_range, state.pkg_id, &entry, super_entry, false, isThreadContextSuper(db, super_entry), isThreadContextWhitelisted(db, super_entry, state, &entry));
                     } else {
                         try diags.append(a, .{
                             .file = fid,
@@ -2438,6 +4079,44 @@ fn validateNominalInheritance(
                 },
                 else => {},
             }
+        }
+
+        // 仅直接父类型中比较实例化接口是否重复；每层父接口递归使用独立集合（菱形继承合法）。
+        var dup_iface = false;
+        for (nh.supertypes, 0..) |st_ty, si| {
+            if (st_ty == TypeInterner.err_ty) continue;
+            const sd = db.types.get(st_ty);
+            if (sd != .nominal) continue;
+            const se = db.getDef(sd.nominal.def) catch continue;
+            if (se.kind != .interface_) continue;
+            for (nh.supertypes[0..si]) |prev_ty| {
+                const pd = db.types.get(prev_ty);
+                if (pd != .nominal) continue;
+                const pe = db.getDef(pd.nominal.def) catch continue;
+                if (pe.kind != .interface_) continue;
+                if (std.meta.eql(prev_ty, st_ty)) {
+                    dup_iface = true;
+                    break;
+                }
+                if (prev_ty == st_ty) {
+                    dup_iface = true;
+                    break;
+                }
+                if (try subtype_mod.isTypeEqual(db, fid, prev_ty, st_ty)) {
+                    dup_iface = true;
+                    break;
+                }
+            }
+            if (dup_iface) break;
+        }
+        if (dup_iface) {
+            try diags.append(a, .{
+                .file = fid,
+                .range = decl_range,
+                .severity = .err,
+                .source = .typeck,
+                .message = "父类型列表中存在重复接口",
+            });
         }
 
         // 检测继承链环路（沿 NominalHeader.supertypes 遍历判断是否回到 entry.id）
@@ -2584,6 +4263,62 @@ fn validateCFuncDeclarations(
     }
 }
 
+/// 校验 foreign 函数形参与返回类型满足 CType 约束，且形参不能为 Unit。
+fn validateForeignFunctionSignatures(
+    db: *Database,
+    a: std.mem.Allocator,
+    state: *const PackageState,
+    diags: *std.ArrayListUnmanaged(common.Diagnostic),
+) PlatformError!void {
+    for (state.defs) |entry| {
+        if (entry.kind != .func_ or !entry.flags.is_foreign) continue;
+        const origin = entry.origin orelse continue;
+        const hdr = state.callable_headers.get(entry.id.idx) orelse continue;
+        const fid = origin.fileId();
+        const range = try defDeclRange(db, entry);
+        for (hdr.params) |p| {
+            if (p.ty == TypeInterner.unit_ty) {
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = range,
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = "foreign 函数形参不能为 Unit",
+                });
+                continue;
+            }
+            if (!try subtype_mod.isCType(db, p.ty)) {
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = range,
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = "foreign 函数形参类型必须满足 CType 约束",
+                });
+            }
+        }
+        if (hdr.explicit_ret) |ret| {
+            if (db.types.get(ret) == .varray) {
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = range,
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = "VArray 不能直接作为 foreign 函数返回类型",
+                });
+            } else if (ret != TypeInterner.err_ty and !try subtype_mod.isCType(db, ret)) {
+                try diags.append(a, .{
+                    .file = fid,
+                    .range = range,
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = "foreign 函数返回类型必须满足 CType 约束",
+                });
+            }
+        }
+    }
+}
+
 /// 校验 `@Annotation` 类的声明约束：只能是 `class`，必须公开并至少提供一个 `const init`，
 /// 不能声明为 `abstract`、`open` 或 `sealed`，且 `target` 实参必须是 `AnnotationKind` 数组字面量。
 fn validateAnnotationClassDeclarations(
@@ -2642,13 +4377,14 @@ fn validateAnnotationClassDeclarations(
                 .message = "@Annotation 类必须提供至少一个 const init",
             });
         }
-        try validateAnnotationTargetArg(a, fid, try topItemAnnotations(db, entry), diags);
+        try validateAnnotationTargetArg(db, a, fid, try topItemAnnotations(db, entry), diags);
     }
 }
 
 /// 校验 `@Annotation` 声明的 `target` 实参形态：只允许一个命名实参 `target`，
 /// 其值必须是 `AnnotationKind` 成员名组成的数组字面量。
 fn validateAnnotationTargetArg(
+    db: *Database,
     a: std.mem.Allocator,
     fid: common.FileId,
     annotations: []const common.Annotation,
@@ -2706,6 +4442,7 @@ fn validateAnnotationTargetArg(
             for (elements) |element| {
                 const element_name = annotationKindMemberText(element.value);
                 if (element_name != null and annotationTargetMaskOfName(element_name.?) != null) continue;
+                if (evalConstTargetExpr(db, fid, element.value, 0) != null) continue;
                 try diags.append(a, .{
                     .file = fid,
                     .range = element.value.range(),
@@ -3509,6 +5246,9 @@ fn lookupTypeDefDetailedInEnv(env: *const TypeResolveEnv, name: InternedId) Plat
     var detail: TypeLookupDetail = .{};
     // 1. 当前包顶层（含本文件 private 与包内非私有声明）
     for (env.pkg_state.lookupTop(name)) |exp| {
+        if (env.exclude_type_alias) |excluded| {
+            if (DefId.eql(exp.def, excluded)) continue;
+        }
         if (exp.vis == .private) {
             if (exp.source_file == null or !common.FileId.eql(exp.source_file.?, env.file)) {
                 if (isTypeDefKind(env.db, exp.def)) detail.inaccessible = true;
@@ -3730,58 +5470,110 @@ const DeclarationAnnotations = struct {
 fn annotationMetaFromAnnotations(
     db: *Database,
     a: std.mem.Allocator,
+    fid: common.FileId,
     annotations: []const common.Annotation,
 ) PlatformError!DeclarationAnnotations {
     var derived: DeclarationAnnotations = .{};
     var attrs: std.ArrayListUnmanaged(InternedId) = .empty;
     for (annotations) |annotation| {
-        switch (annotation.builtin orelse continue) {
-            .c => derived.is_c = true,
-            .calling_conv => {
-                if (callingConvOf(annotation) == .cdecl) {
-                    derived.meta.calling_conv = .cdecl;
-                    derived.is_c = true;
-                }
-            },
-            .fast_native => derived.meta.is_fast_native = true,
-            .intrinsic => derived.meta.is_intrinsic = true,
-            .frozen => derived.meta.is_frozen = true,
-            .const_safe => derived.meta.is_const_safe = true,
-            .overflow_throwing => derived.meta.overflow = .throwing,
-            .overflow_wrapping => derived.meta.overflow = .wrapping,
-            .overflow_saturating => derived.meta.overflow = .saturating,
-            .deprecated => derived.meta.deprecated = try deprecatedInfoOf(db, annotation),
-            .attribute => try collectAttrs(db, a, annotation, &attrs),
-            .annotation => {
-                derived.meta.is_annotation_class = true;
-                derived.meta.annotation_targets = annotationTargetsOf(annotation);
-            },
-            .when,
-            .ensure_prepared_to_mock,
-            .non_product,
-            .java,
-            .java_mirror,
-            .java_impl,
-            .java_has_default,
-            .objc,
-            .objc_mirror,
-            .objc_impl,
-            .objc_init,
-            .objc_optional,
-            .foreign_name,
-            .foreign_getter_name,
-            .foreign_setter_name,
-            // cjcj 方言注解只参与目标与实参校验，不影响声明元数据。
-            .no_heap_alloc,
-            .no_write_barrier,
-            .no_write_barrier_rec,
-            .no_stack_grow,
-            .system_stack,
-            => {},
+        if (annotation.builtin) |builtin| {
+            switch (builtin) {
+                .c => derived.is_c = true,
+                .calling_conv => {
+                    if (callingConvOf(annotation) == .cdecl) {
+                        derived.meta.calling_conv = .cdecl;
+                        derived.is_c = true;
+                    }
+                },
+                .fast_native => derived.meta.is_fast_native = true,
+                .intrinsic => derived.meta.is_intrinsic = true,
+                .frozen => derived.meta.is_frozen = true,
+                .const_safe => derived.meta.is_const_safe = true,
+                .overflow_throwing => derived.meta.overflow = .throwing,
+                .overflow_wrapping => derived.meta.overflow = .wrapping,
+                .overflow_saturating => derived.meta.overflow = .saturating,
+                .deprecated => derived.meta.deprecated = try deprecatedInfoOf(db, annotation),
+                .attribute => try collectAttrs(db, a, annotation, &attrs),
+                .annotation => {
+                    derived.meta.is_annotation_class = true;
+                    derived.meta.annotation_targets = annotationTargetsOf(db, fid, annotation);
+                },
+                .when,
+                .ensure_prepared_to_mock,
+                .non_product,
+                .java,
+                .java_mirror,
+                .java_impl,
+                .java_has_default,
+                .objc,
+                .objc_mirror,
+                .objc_impl,
+                .objc_init,
+                .objc_optional,
+                .foreign_name,
+                .foreign_getter_name,
+                .foreign_setter_name,
+                // cjcj 方言注解只参与目标与实参校验，不影响声明元数据。
+                .no_heap_alloc,
+                .no_write_barrier,
+                .no_write_barrier_rec,
+                .no_stack_grow,
+                .system_stack,
+                => {},
+            }
+        } else {
+            const raw_last: []const u8 = if (annotation.path.len > 0) annotation.path[annotation.path.len - 1].text else "";
+            const last_name = if (raw_last.len > 0 and raw_last[0] == '!') raw_last[1..] else raw_last;
+            if (std.mem.eql(u8, last_name, "APILevel")) {
+                derived.meta.api_level_since = try apiLevelSinceOf(db, annotation);
+                derived.meta.api_level_syscap = try apiLevelSyscapOf(db, annotation);
+            } else if (std.mem.eql(u8, last_name, "Hide")) {
+                derived.meta.has_hide = true;
+                derived.meta.hide_checked = hideCheckedOf(annotation);
+            }
         }
     }
     if (attrs.items.len > 0) derived.meta.attrs = try attrs.toOwnedSlice(a);
     return derived;
+}
+
+/// 提取自定义 `@APILevel` 的 `since` 版本文本。
+fn apiLevelSinceOf(db: *Database, annotation: common.Annotation) PlatformError!?InternedId {
+    for (annotation.args) |arg| {
+        const name = arg.name orelse continue;
+        if (!std.mem.eql(u8, name.text, "since")) continue;
+        switch (arg.value.*) {
+            .string_lit => |lit| return try db.strings.intern(stringLiteralText(lit)),
+            else => return null,
+        }
+    }
+    return null;
+}
+
+/// 提取自定义 `@APILevel` 的 `syscap` 实参文本。
+fn apiLevelSyscapOf(db: *Database, annotation: common.Annotation) PlatformError!?InternedId {
+    for (annotation.args) |arg| {
+        const name = arg.name orelse continue;
+        if (!std.mem.eql(u8, name.text, "syscap")) continue;
+        switch (arg.value.*) {
+            .string_lit => |lit| return try db.strings.intern(stringLiteralText(lit)),
+            else => return null,
+        }
+    }
+    return null;
+}
+
+/// 提取自定义 `@Hide` 的 `isChecked` 布尔实参，缺省为 `false`。
+fn hideCheckedOf(annotation: common.Annotation) bool {
+    for (annotation.args) |arg| {
+        const name = arg.name orelse continue;
+        if (!std.mem.eql(u8, name.text, "isChecked")) continue;
+        switch (arg.value.*) {
+            .bool_lit => |lit| return lit.value,
+            else => return false,
+        }
+    }
+    return false;
 }
 
 /// 提取 `@CallingConv` 的调用约定；本阶段只识别 `CDECL`，其他取值按未指定处理。
@@ -3837,8 +5629,9 @@ fn collectAttrs(
     }
 }
 
-/// 提取 `@Annotation` 的 `target` 数组实参为使用位置位掩码；省略 `target` 时允许全部位置。
-fn annotationTargetsOf(annotation: common.Annotation) u16 {
+/// 提取 `@Annotation` 的 `target` 数组实参为使用位置位掩码；支持 `AnnotationKind` 成员、
+/// 同文件/依赖文件中的 `const` 变量初始化器与 `const func` 返回表达式（如 `foo()`、`b`）。
+fn annotationTargetsOf(db: *Database, file: common.FileId, annotation: common.Annotation) u16 {
     for (annotation.args) |arg| {
         const name = arg.name orelse continue;
         if (!std.mem.eql(u8, name.text, "target")) continue;
@@ -3848,12 +5641,110 @@ fn annotationTargetsOf(annotation: common.Annotation) u16 {
         };
         var mask: u16 = 0;
         for (elements) |element| {
-            const element_name = annotationKindMemberText(element.value) orelse continue;
-            mask |= annotationTargetMaskOfName(element_name) orelse continue;
+            if (annotationKindMemberText(element.value)) |element_name| {
+                if (annotationTargetMaskOfName(element_name)) |m| {
+                    mask |= m;
+                    continue;
+                }
+            }
+            if (evalConstTargetExpr(db, file, element.value, 0)) |m| {
+                mask |= m;
+                continue;
+            }
+            // 不可求值元素保持既有行为：校验阶段将报告非法 target 实参。
         }
         return mask;
     }
     return pkg_state_mod.annotation_targets_all;
+}
+
+/// 在指定文件顶层查找指定名称的 `const` 绑定初始化表达式或 `const func` 函数体，
+/// 供注解 target 常量求值使用；返回值为借用自 lowered HIR 的只读指针。
+fn findConstTargetDecl(db: *Database, file: common.FileId, name: []const u8) union(enum) { none, expr: *const common.HirExpr, body: *const common.BlockExpr } {
+    const lf = db.lower(file) catch return .none;
+    for (lf.hir_file.items) |*raw_item| {
+        const item = unwrapMacroItem(raw_item);
+        switch (item.*) {
+            .binding => |b| {
+                if (b.kind != .const_) continue;
+                switch (b.pattern.*) {
+                    .binding => |bp| {
+                        if (std.mem.eql(u8, bp.name.text, name)) {
+                            if (b.init) |init| return .{ .expr = init };
+                        }
+                    },
+                    else => {},
+                }
+            },
+            .func => |f| {
+                var is_const = false;
+                for (f.modifiers) |m| if (m == .const_) {
+                    is_const = true;
+                    break;
+                };
+                if (!is_const) continue;
+                const fname = switch (f.name) {
+                    .ident => |n| n.text,
+                    .operator => continue,
+                };
+                if (!std.mem.eql(u8, fname, name)) continue;
+                if (f.body) |body| return .{ .body = body };
+            },
+            else => {},
+        }
+    }
+    return .none;
+}
+
+/// 对注解 target 元素表达式做有界常量求值（`AnnotationKind` 成员、常量变量、无参/常量实参 `const func` 调用、数组字面量）。
+/// 无法求值返回 `null`，由调用方回退既有校验/解析逻辑；`depth` 限制递归深度避免循环常量。
+fn evalConstTargetExpr(db: *Database, file: common.FileId, expr: *const common.HirExpr, depth: u8) ?u16 {
+    if (depth > 16) return null;
+    switch (expr.*) {
+        .path => |p| {
+            if (p.segments.len == 1) {
+                const nm = p.segments[0].name.text;
+                if (annotationTargetMaskOfName(nm)) |m| return m;
+                switch (findConstTargetDecl(db, file, nm)) {
+                    .expr => |init| return evalConstTargetExpr(db, file, init, depth + 1),
+                    else => return null,
+                }
+            }
+            if (annotationKindMemberText(expr)) |nm| return annotationTargetMaskOfName(nm);
+            return null;
+        },
+        .field => {
+            if (annotationKindMemberText(expr)) |nm| return annotationTargetMaskOfName(nm);
+            return null;
+        },
+        .call => |c| {
+            if (c.callee.* != .path or c.callee.path.segments.len != 1) return null;
+            const fname = c.callee.path.segments[0].name.text;
+            switch (findConstTargetDecl(db, file, fname)) {
+                .body => |body| {
+                    if (body.tail) |tail| return evalConstTargetExpr(db, file, tail, depth + 1);
+                    for (body.stmts) |st| switch (st) {
+                        .expr => |es| if (es.value.* == .return_expr) {
+                            if (es.value.return_expr.value) |rv| return evalConstTargetExpr(db, file, rv, depth + 1);
+                        },
+                        else => {},
+                    };
+                    return null;
+                },
+                else => return null,
+            }
+        },
+        .return_expr => |r| if (r.value) |v| return evalConstTargetExpr(db, file, v, depth + 1) else return null,
+        .array_lit => |lit| {
+            var mask: u16 = 0;
+            for (lit.elements) |el| {
+                const m = evalConstTargetExpr(db, file, el.value, depth + 1) orelse return null;
+                mask |= m;
+            }
+            return mask;
+        },
+        else => return null,
+    }
 }
 
 /// 提取 `AnnotationKind` 成员名文本，支持无限定写法（`MemberFunction`）以及

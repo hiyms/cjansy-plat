@@ -165,6 +165,18 @@ pub fn checkRangeExpr(
     if (elem_ty == null) {
         const start_ty = if (re.start) |s| try checker.synthExpr(s, .none) else null;
         const end_ty = if (re.end) |e| try checker.synthExpr(e, .none) else null;
+        if (start_ty != null) {
+            const sd = db.types.get(start_ty.?);
+            if (sd == .ideal_float or (sd == .prim and sd.prim.isFloat())) {
+                try checker.emitDiag(re.range, .err, "区间表达式元素类型不能为浮点类型");
+            }
+        }
+        if (end_ty != null) {
+            const ed = db.types.get(end_ty.?);
+            if (ed == .ideal_float or (ed == .prim and ed.prim.isFloat())) {
+                try checker.emitDiag(re.range, .err, "区间表达式元素类型不能为浮点类型");
+            }
+        }
         if (start_ty != null and start_ty.? != TypeInterner.err_ty and start_ty.? != TypeInterner.nothing_ty and !db.types.hasIdeal(start_ty.?)) {
             elem_ty = start_ty.?;
             if (re.end) |e| {
@@ -299,6 +311,9 @@ pub fn checkForInExpr(
     }
 
     try checker.checkPattern(fi.pattern, elem_ty);
+    if (!try checker.patternCoversType(fi.pattern, elem_ty)) {
+        try checker.emitDiagWithId(.sema_pattern_irrefutable, fi.pattern.range(), "for-in 模式必须为不可反驳模式");
+    }
     if (fi.guard) |g| _ = try checker.checkExpr(g, TypeInterner.bool_ty);
     const entry_state = try checker.snapshotInitializedLets(checker.scratch.allocator());
     try checker.markLetsAssignedInLoop(fi.body);
@@ -309,6 +324,18 @@ pub fn checkForInExpr(
     return TypeInterner.unit_ty;
 }
 
+/// 判定 for-in 迭代模式是否可以匹配任意元素而不再失败。
+fn forInPatternIsIrrefutable(pat: *const common.HirPattern) bool {
+    return switch (pat.*) {
+        .wildcard, .binding, .typed => true,
+        .tuple => |tp| blk: {
+            for (tp.elements) |*el| if (!forInPatternIsIrrefutable(el)) break :blk false;
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
 /// 检查字符串插值 `"${expr}"`（返回类型恒为 `std.core.String`）。
 pub fn checkStrInterp(checker: anytype, si: *const common.StrInterp) PlatformError!TypeId {
     const db = checker.db;
@@ -317,6 +344,35 @@ pub fn checkStrInterp(checker: anytype, si: *const common.StrInterp) PlatformErr
             const part_ty = try checker.synthBlock(part.interpolation.body, .none);
             if (part_ty == TypeInterner.nothing_ty) {
                 try checker.emitDiag(part.interpolation.range, .err, "字符串插值表达式类型不能为 Nothing");
+            } else if (db.types.known.to_string_iface) |tsdef| {
+                const ts_ty = try db.types.intern(.{ .nominal = .{ .def = tsdef, .args = .empty } });
+                const ty_data = db.types.get(part_ty);
+                var has_to_string = switch (ty_data) {
+                    // 基础类型与函数等的 ToString 实现由标准库扩展提供，本阶段只对类型形参与名义类型判定。
+                    .nominal, .type_param => false,
+                    else => true,
+                };
+                if (!has_to_string) {
+                    switch (ty_data) {
+                        .type_param => |tp| {
+                            const bounds = try subtype_mod.getTypeParamUpperBounds(db, db.gpa, tp);
+                            defer db.gpa.free(bounds);
+                            for (bounds) |b| {
+                                if (try subtype_mod.isSubtype(db, checker.global_item.file, b, ts_ty, .{})) {
+                                    has_to_string = true;
+                                    break;
+                                }
+                            }
+                        },
+                        .nominal => {
+                            has_to_string = try subtype_mod.isSubtype(db, checker.global_item.file, part_ty, ts_ty, .{});
+                        },
+                        else => {},
+                    }
+                }
+                if (!has_to_string) {
+                    try checker.emitDiag(part.interpolation.range, .err, "字符串插值类型必须实现 ToString 接口");
+                }
             }
         }
     }
@@ -517,11 +573,20 @@ pub fn checkSynchronizedExpr(
 ) PlatformError!TypeId {
     const db = checker.db;
     const file = checker.global_item.file;
+    var import_missing = false;
+    // 与 cjc `ChkSyncExpr` 一致：未在当前编译单元导入 `std.sync` 时即报缺少导入，
+    // 不以 `std.sync` 预编译包是否已懒加载为前提。
+    if (!checker.fileImportsPrefix("std", "sync")) {
+        try checker.emitDiag(sy.range, .err, "使用 synchronized 表达式需要导入 std.sync");
+        import_missing = true;
+    }
     const mtx_ty = try checker.synthExpr(sy.mutex, .none);
-    if (db.types.known.lock_iface) |lock_def| {
-        const lock_ty = try db.types.intern(.{ .nominal = .{ .def = lock_def, .args = .empty } });
-        if (mtx_ty != TypeInterner.err_ty and !try subtype_mod.isSubtype(db, file, mtx_ty, lock_ty, .{})) {
-            try checker.emitDiag(sy.mutex.range(), .err, "synchronized 参数必须实现 Lock 接口");
+    if (!import_missing and mtx_ty != TypeInterner.err_ty) {
+        if (db.types.known.lock_iface) |lock_def| {
+            const lock_ty = try db.types.intern(.{ .nominal = .{ .def = lock_def, .args = .empty } });
+            if (!try subtype_mod.isSubtype(db, file, mtx_ty, lock_ty, .{})) {
+                try checker.emitDiag(sy.mutex.range(), .err, "synchronized 参数必须实现 Lock 接口");
+            }
         }
     }
     const body_ty = if (expected) |exp|

@@ -148,6 +148,10 @@ fn isValidVArrayElementNominal(
         if (!isMissingSymbol(err)) return err;
         break :blk null;
     };
+    const ps = db.packageState(def.pkg) catch |err| {
+        if (isMissingSymbol(err)) return true;
+        return err;
+    };
     const type_params: []const ids.TypeParamRef = if (nh) |h| h.type_params else &.{};
     const type_args = db.types.getList(args);
     for (entry.members) |member| {
@@ -156,15 +160,10 @@ fn isValidVArrayElementNominal(
             return err;
         };
         if (member_entry.flags.is_static) continue;
+        // 仅使用已消解的显式成员类型，避免在声明消解阶段触发无标注成员初始化推断重入。
         const member_ty: TypeId = switch (member_entry.kind) {
-            .field, .variable, .constant => db.varTypeOf(member) catch |err| {
-                if (isMissingSymbol(err)) continue;
-                return err;
-            },
-            .prop => db.propTypeOf(member) catch |err| {
-                if (isMissingSymbol(err)) continue;
-                return err;
-            },
+            .field, .variable, .constant => ps.explicit_var_types.get(member.idx) orelse continue,
+            .prop => ps.prop_types.get(member.idx) orelse continue,
             else => continue,
         };
         const concrete = try subtype_mod.substituteNominalParams(db, member_ty, type_params, type_args);

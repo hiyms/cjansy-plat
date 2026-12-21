@@ -19,6 +19,7 @@ const subtype_mod = @import("subtype.zig");
 const solver_mod = @import("solver.zig");
 const literal_mod = @import("literal.zig");
 const checker_mod = @import("checker.zig");
+const lambda_mod = @import("lambda.zig");
 
 const AccessContext = ids.AccessContext;
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
@@ -97,6 +98,8 @@ const MatchedCandidate = struct {
     ret_ty: TypeId,
     arg_to_param: []const u32,
     is_variadic_desugar: bool,
+    /// 延迟解析的重载成员方法值实参（组合枚举得到的具体函数类型列表），供重检阶段复用。
+    resolved_arg_tys: ?[]const TypeId = null,
 };
 
 /// 执行分级重载决议：
@@ -119,7 +122,10 @@ pub fn resolveCallOverload(
     for (req.candidates) |c| {
         var dup_idx: ?usize = null;
         for (visible.items, 0..) |existing, ei| {
-            if (SymbolRef.eql(existing.ref, c.ref)) {
+            if (SymbolRef.eql(existing.ref, c.ref) and
+                existing.member_type_args == c.member_type_args and
+                existing.member_type_params.len == c.member_type_params.len)
+            {
                 dup_idx = ei;
                 break;
             }
@@ -162,6 +168,9 @@ pub fn resolveCallOverload(
     const arg_base_tys = try scratch.alloc(TypeId, total_args);
     // 初始综合时抑制诊断的上下文相关实参下标；调用无匹配时再以诊断启用状态重检。
     var deferred_args: std.ArrayListUnmanaged(usize) = .empty;
+    // 重载成员方法值实参（如 `composition2(a.foo, a.foo)`）：记录各重载函数类型，匹配阶段枚举组合。
+    const DeferredMember = struct { idx: usize, types: []const TypeId };
+    var deferred_members: std.ArrayListUnmanaged(DeferredMember) = .empty;
     if (req.precomputed_arg_tys) |pre| {
         for (0..total_args) |i| {
             arg_tys[i] = if (i < pre.len) pre[i] else TypeInterner.err_ty;
@@ -169,6 +178,14 @@ pub fn resolveCallOverload(
         }
     } else {
         for (req.args, 0..) |arg, i| {
+            var member_types: std.ArrayListUnmanaged(TypeId) = .empty;
+            defer member_types.deinit(db.gpa);
+            if (try checker.collectMemberOverloadValueTypes(arg.value, &member_types)) {
+                try deferred_members.append(scratch, .{ .idx = i, .types = try scratch.dupe(TypeId, member_types.items) });
+                arg_tys[i] = TypeInterner.quest_ty;
+                arg_base_tys[i] = TypeInterner.quest_ty;
+                continue;
+            }
             const base_ty = if (arg.value.* == .array_lit and arg.value.array_lit.elements.len == 0) blk_empty: {
                 if (db.types.known.array_struct) |arr_def| {
                     const qargs = try db.types.internList(&.{TypeInterner.quest_ty});
@@ -254,9 +271,47 @@ pub fn resolveCallOverload(
                 else => continue,
             };
             const sig = db.callableHeaderSig(cref) catch continue;
-            if (try matchSingleCandidate(checker, scratch, req, cand, sig, arg_tys, variadic_mode, &fail_stats)) |m| {
-                try legals.append(scratch, m);
-                if (matched_level == null) matched_level = cand.scope_level;
+            if (deferred_members.items.len == 0) {
+                if (try matchSingleCandidate(checker, scratch, req, cand, sig, arg_tys, variadic_mode, &fail_stats)) |m| {
+                    try legals.append(scratch, m);
+                    if (matched_level == null) matched_level = cand.scope_level;
+                }
+            } else {
+                var total_combos: usize = 1;
+                var overflow = false;
+                for (deferred_members.items) |dm| {
+                    const mul = std.math.mul(usize, total_combos, dm.types.len) catch {
+                        overflow = true;
+                        break;
+                    };
+                    total_combos = mul;
+                }
+                if (overflow) continue;
+                var combo_idx: usize = 0;
+                while (combo_idx < total_combos) : (combo_idx += 1) {
+                    var combo_tys = try scratch.dupe(TypeId, arg_tys);
+                    var rem = combo_idx;
+                    for (deferred_members.items) |dm| {
+                        const pick = rem % dm.types.len;
+                        rem /= dm.types.len;
+                        combo_tys[dm.idx] = dm.types[pick];
+                    }
+                    if (try matchSingleCandidate(checker, scratch, req, cand, sig, combo_tys, variadic_mode, &fail_stats)) |m0| {
+                        var m = m0;
+                        var combo_ok = true;
+                        for (deferred_members.items) |dm| {
+                            if (dm.idx >= m.inst_param_tys.len) continue;
+                            if (!try subtype_mod.isSubtype(db, req.file, combo_tys[dm.idx], m.inst_param_tys[dm.idx], .{})) {
+                                combo_ok = false;
+                                break;
+                            }
+                        }
+                        if (!combo_ok) continue;
+                        m.resolved_arg_tys = combo_tys;
+                        try legals.append(scratch, m);
+                        if (matched_level == null) matched_level = cand.scope_level;
+                    }
+                }
             }
         }
 
@@ -264,7 +319,7 @@ pub fn resolveCallOverload(
         if (legals.items.len == 1) {
             const best = legals.items[0];
             const final_ret = try finalizeCandidateReturn(checker, best);
-            try recheckCallArguments(checker, req, best, arg_tys, arg_base_tys);
+            try recheckCallArguments(checker, req, best, best.resolved_arg_tys orelse arg_tys, arg_base_tys);
             return .{ .resolved = .{
                 .target = best.cand.ref,
                 .type_args = best.type_args,
@@ -288,7 +343,7 @@ pub fn resolveCallOverload(
         const best_opt = try selectMostSpecific(checker, req, legals.items);
         if (best_opt) |best| {
             const final_ret = try finalizeCandidateReturn(checker, best);
-            try recheckCallArguments(checker, req, best, arg_tys, arg_base_tys);
+            try recheckCallArguments(checker, req, best, best.resolved_arg_tys orelse arg_tys, arg_base_tys);
             return .{ .resolved = .{
                 .target = best.cand.ref,
                 .type_args = best.type_args,
@@ -342,6 +397,33 @@ fn resynthDeferredArgs(checker: *checker_mod.ItemChecker, req: CallResolveReques
     }
 }
 
+/// 判定元组字面量按原综合类型与探测目标是否真正兼容，避免探测直接回填目标类型掩盖元素不匹配。
+fn tupleLitProbeCompatible(
+    checker: *checker_mod.ItemChecker,
+    req: CallResolveRequest,
+    tl: common.TupleLit,
+    orig_ty: TypeId,
+    probed_ty: TypeId,
+) PlatformError!bool {
+    const db = checker.db;
+    const probed_data = db.types.get(probed_ty);
+    if (probed_data != .tuple) return false;
+    const p_elems = db.types.getList(probed_data.tuple);
+    if (p_elems.len != tl.elements.len) return false;
+    const orig_elems: []const TypeId = if (db.types.get(orig_ty) == .tuple)
+        db.types.getList(db.types.get(orig_ty).tuple)
+    else
+        &.{};
+    for (tl.elements, p_elems, 0..) |*el, p_ty, i| {
+        const orig_elem = if (i < orig_elems.len) orig_elems[i] else TypeInterner.quest_ty;
+        if (orig_elem == TypeInterner.quest_ty or orig_elem == TypeInterner.err_ty) continue;
+        if (try subtype_mod.isSubtype(db, req.file, orig_elem, p_ty, .{})) continue;
+        if (try arrayLitElemNarrowable(checker, req, el, p_ty)) continue;
+        return false;
+    }
+    return true;
+}
+
 /// 按候选的形参类型重检上下文相关实参（无标注形参的 Lambda、空数组字面量与综合失败的实参），
 /// 返回可能被改进的实参类型切片（无改进时直接返回入参；分配于 `scratch`，调用者不得释放）。
 fn refineContextualArgTys(
@@ -381,10 +463,14 @@ fn refineContextualArgTys(
         // 探测结果含占位符而探测前类型不含时保留探测前类型：按只部分解出的形参模板（如 `Iterable<quest>`）
         // 重检会把原本完整的 `Array<Int64>` / `(Int64) -> Array<Int64>` 退化为 `Array<quest>`，
         // 使类型实参无法从完整类型反推。
+        if (isPlaceholderTy(db, merged) and (arg_tys[i] == TypeInterner.quest_ty or isPlaceholderTy(db, arg_tys[i]))) {
+            continue;
+        }
         if (isPlaceholderTy(db, merged) and !isPlaceholderTy(db, arg_tys[i])) {
             continue;
         }
         // 数组字面量按探测前类型复核：`[this]`（Rune）也会“匹配” `Array<UInt8>`，须以元素窄化能力确认。
+        if (e.* == .tuple_lit and !try tupleLitProbeCompatible(checker, req, e.tuple_lit, arg_tys[i], merged)) continue;
         if (e.* == .array_lit) {
             const arr_def = db.types.known.array_struct orelse continue;
             const merged_data = db.types.get(merged);
@@ -434,7 +520,7 @@ fn isPlaceholderTy(db: *db_mod.Database, ty: TypeId) bool {
 pub fn inoutArgType(db: *db_mod.Database, base_ty: TypeId) PlatformError!TypeId {
     if (base_ty == TypeInterner.err_ty or base_ty == TypeInterner.quest_ty) return base_ty;
     if (db.types.get(base_ty) == .varray) {
-        return db.types.intern(.{ .cpointer = db.types.get(base_ty).varray.elem });
+        return base_ty;
     }
     return db.types.intern(.{ .cpointer = base_ty });
 }
@@ -621,13 +707,14 @@ fn matchSingleCandidate(
     checker: *checker_mod.ItemChecker,
     scratch: std.mem.Allocator,
     req: CallResolveRequest,
-    cand: EarlyCandidate,
+    cand_in: EarlyCandidate,
     sig: *const CallableHeaderSig,
     arg_tys: []const TypeId,
     variadic_mode: bool,
     fail_stats: *MatchFailureStats,
 ) PlatformError!?MatchedCandidate {
     const db = checker.db;
+    var cand = cand_in;
     const params = sig.params;
     const total_args = arg_tys.len;
     // 显式类型实参个数检查
@@ -658,6 +745,11 @@ fn matchSingleCandidate(
                 } else |_| {}
             }
         }
+    }
+    // 回填接收者名义类型映射到候选，使省略返回类型时同样能按接收者实参替换宿主泛型参数。
+    if (cand.member_type_params.len == 0 and receiver_tps.len > 0 and receiver_targs.len == receiver_tps.len) {
+        cand.member_type_params = receiver_tps;
+        cand.member_type_args = try db.types.internList(receiver_targs);
     }
 
     // 构建形参具体化映射（无泛型直查，有泛型调用 LocalSolver 求解）
@@ -853,9 +945,6 @@ fn matchSingleCandidate(
             probe_params[i] = try solver.lowerToTypeIdWithQuest(s_params[i], &pack);
         }
         const eff_arg_tys = try refineContextualArgTys(checker, scratch, req, arg_tys, probe_params);
-        for (0..total_args) |i| {
-            s_args[i] = try solver.addSolverTy(.{ .concrete = eff_arg_tys[i] });
-        }
         const ret_sub = try subtype_mod.substituteNominalParams(db, ret_ty, receiver_tps, receiver_targs);
         const s_ret = try solver.liftFromTypeId(ret_sub, &pack.u2i);
         const s_exp = if (req.expected_ret) |er| try solver.addSolverTy(.{ .concrete = er }) else null;
@@ -868,11 +957,51 @@ fn matchSingleCandidate(
             break :blk try solver.liftFromTypeId(promoted, &pack.u2i);
         } else s_ret;
 
-        if (!try solver.unifyCallArgs(s_args, s_params, s_ret_ub, s_exp)) {
-            return null;
+        // 泛型调用含无标注 Lambda 实参：求解未完全收敛时按已解出的形参类型重探 Lambda 函数体，
+        // 将得到的函数类型回填实参后继续求解，直至不动点（对应 cjc 多轮 SolveConstraints）。
+        var cur_arg_tys: []const TypeId = eff_arg_tys;
+        var status: solver_mod.SolveStatus = .conflict;
+        var iter: usize = 0;
+        while (iter < 16) : (iter += 1) {
+            for (0..total_args) |i| {
+                s_args[i] = try solver.liftFromTypeId(cur_arg_tys[i], &pack.u2i);
+            }
+            if (!try solver.unifyCallArgs(s_args, s_params, s_ret_ub, s_exp)) {
+                return null;
+            }
+            status = try solver.solve(&pack, true);
+            if (status == .solved) break;
+            if (status != .partial) return null;
+            var improved = false;
+            var new_tys: ?[]TypeId = null;
+            for (0..total_args) |i| {
+                const expr_opt: ?*const common.HirExpr = if (i < req.args.len) req.args[i].value else req.trailing_lambda;
+                const e = expr_opt orelse continue;
+                if (e.* != .lambda or !lambdaHasUnannotatedParam(e.lambda)) continue;
+                const partial = try solver.lowerToTypeIdWithQuest(s_params[i], &pack);
+                if (partial == TypeInterner.quest_ty or partial == TypeInterner.err_ty) continue;
+                const probed = try probeArgType(checker, e, partial);
+                if (probed == TypeInterner.err_ty or probed == TypeInterner.quest_ty) continue;
+                if (isPlaceholderTy(db, probed)) continue;
+                if (probed == cur_arg_tys[i]) continue;
+                if (isPlaceholderTy(db, cur_arg_tys[i]) or cur_arg_tys[i] == TypeInterner.quest_ty) {
+                    if (new_tys == null) new_tys = try scratch.dupe(TypeId, cur_arg_tys);
+                    new_tys.?[i] = probed;
+                    improved = true;
+                }
+            }
+            if (!improved) break;
+            cur_arg_tys = new_tys.?;
         }
-        const status = try solver.solve(&pack, false);
-        if (status != .solved) {
+        const allow_partial_ret: bool = status == .partial and if (sig.explicit_ret) |er| blk: {
+            if (db.types.get(er) == .func) break :blk true;
+            if (cand.ref == .def) {
+                const ce = db.getDef(cand.ref.def) catch break :blk false;
+                if (ce.kind == .enum_variant) break :blk true;
+            }
+            break :blk false;
+        } else false;
+        if (status != .solved and !allow_partial_ret) {
             return null;
         }
 
@@ -883,19 +1012,30 @@ fn matchSingleCandidate(
                 continue;
             }
             const st_tv = try solver.addSolverTy(.{ .ty_var = tv_list[i] });
-            solved_args[i] = try solver.lowerToTypeId(st_tv, &pack);
+            solved_args[i] = if (status == .partial)
+                try solver.lowerToTypeIdWithQuest(st_tv, &pack)
+            else
+                try solver.lowerToTypeId(st_tv, &pack);
         }
-        if (!try solver.checkWhereConstraints(sig.where_bounds, &pack, null, null, req.call_range)) {
-            fail_stats.where_constraint_failed = true;
-            return null;
+        if (status == .solved) {
+            if (!try solver.checkWhereConstraints(sig.where_bounds, &pack, null, null, req.call_range)) {
+                fail_stats.where_constraint_failed = true;
+                return null;
+            }
         }
 
         resolved_type_args = try db.types.internList(solved_args);
         for (0..total_args) |i| {
-            inst_param_tys[i] = try solver.lowerToTypeId(s_params[i], &pack);
+            inst_param_tys[i] = if (status == .partial)
+                try solver.lowerToTypeIdWithQuest(s_params[i], &pack)
+            else
+                try solver.lowerToTypeId(s_params[i], &pack);
         }
         if (sig.explicit_ret != null) {
-            ret_ty = try solver.lowerToTypeId(s_ret, &pack);
+            ret_ty = if (status == .partial)
+                try solver.lowerToTypeIdWithQuest(s_ret, &pack)
+            else
+                try solver.lowerToTypeId(s_ret, &pack);
         }
     }
 
@@ -991,6 +1131,7 @@ fn isMoreSpecific(
 ) PlatformError!bool {
     const db = checker.db;
     if (a.param_tpls.len != b.param_tpls.len) return false;
+    if (a.sig.params.len != b.sig.params.len) return false;
     const a_to_b = try candidateAccepts(checker, req, a, b);
     const b_to_a = try candidateAccepts(checker, req, b, a);
     if (a_to_b != b_to_a) return a_to_b;
@@ -1232,7 +1373,8 @@ fn argMatchesParamImpl(
                     for (lam.params) |p| {
                         if (package_mod.unwrapHirParam(p) != null) lam_arity += 1;
                     }
-                    return lam_arity == p_list.len;
+                    if (lam_arity != p_list.len) return false;
+                    return lambda_mod.lambdaParamsConstraintCompatible(checker, lam, p_list);
                 },
                 .array_lit => |al| {
                     if (al.elements.len == 0) {
@@ -1275,7 +1417,9 @@ fn argMatchesParamImpl(
                     for (ae.lambda.params) |p| {
                         if (package_mod.unwrapHirParam(p) != null) lam_arity += 1;
                     }
-                    if (lam_arity == p_list.len) return true;
+                    if (lam_arity == p_list.len) {
+                        return lambda_mod.lambdaParamsConstraintCompatible(checker, ae.lambda, p_list);
+                    }
                 }
             }
         }
@@ -1290,6 +1434,11 @@ fn argMatchesParamImpl(
                 if (p_args.len == 1 and !try subtype_mod.isSubtype(db, req.file, actual_elem, p_args[0], .{})) return false;
             }
         }
+    }
+    if (arg_idx < req.args.len and req.args[arg_idx].is_inout) {
+        const pt = db.types.get(param_ty);
+        const at = db.types.get(arg_ty);
+        if (pt == .cpointer and at == .varray and at.varray.elem == pt.cpointer) return true;
     }
     if (try subtype_mod.isSubtype(db, req.file, arg_ty, param_ty, .{})) return true;
 
@@ -1475,10 +1624,26 @@ fn recheckCallArguments(
     arg_tys: []const TypeId,
     arg_base_tys: []const TypeId,
 ) PlatformError!void {
+    // `inout` 仅允许用于 CFunc 调用；先按目标可调用类型拒绝非 CFunc 位置。
+    const target_is_cfunc: bool = switch (best.cand.ref) {
+        .def => |d| blk: {
+            const de = checker.db.getDef(d) catch break :blk false;
+            if (de.flags.is_foreign or de.flags.is_c) break :blk true;
+            const sig = checker.db.callableHeaderSig(.{ .def = d }) catch break :blk false;
+            break :blk sig.is_variadic;
+        },
+        else => false,
+    };
+    for (req.args) |arg| {
+        if (!arg.is_inout) continue;
+        if (!target_is_cfunc) {
+            try checker.emitId(arg.range, .sema_inout_can_only_used_in_cfunc_calling);
+        }
+    }
     // `inout` 操作数的约束与候选无关，每个 `is_inout` 实参只检查一次（`arg_tys` 已被包装为指针类型）。
     for (req.args, 0..) |arg, i| {
         if (!arg.is_inout or i >= arg_base_tys.len) continue;
-        try checker.checkInoutOperand(arg.value, arg_base_tys[i]);
+        if (target_is_cfunc) try checker.checkInoutOperand(arg.value, arg_base_tys[i]);
     }
     for (req.args, 0..) |arg, i| {
         if (arg.value.* == .tuple_lit) {
@@ -1606,6 +1771,7 @@ pub fn findEnumSugarCandidates(
     alloc: std.mem.Allocator,
     name: InternedId,
     arg_count: ?usize,
+    type_arg_count: ?usize,
     expected_ty: ?TypeId,
 ) PlatformError![]DefId {
     const db = checker.db;
@@ -1619,7 +1785,7 @@ pub fn findEnumSugarCandidates(
     // 1. 当前包内枚举构造器
     if (checker.pkg_state.enum_ctors.get(name)) |ctors| {
         for (ctors) |cdef| {
-            if (try matchEnumCtorArity(db, cdef, arg_count)) {
+            if (try matchEnumCtorArity(db, cdef, arg_count, type_arg_count)) {
                 try local_pkg_hits.append(alloc, cdef);
             }
         }
@@ -1627,7 +1793,7 @@ pub fn findEnumSugarCandidates(
 
     // 2. 包内任一文件显式导入的枚举类型展开构造器（包级可见）
     for (checker.pkg_state.lookupImportedEnumCtors(name)) |cdef| {
-        if (try matchEnumCtorArity(db, cdef, arg_count)) {
+        if (try matchEnumCtorArity(db, cdef, arg_count, type_arg_count)) {
             try imported_hits.append(alloc, cdef);
         }
     }
@@ -1641,7 +1807,7 @@ pub fn findEnumSugarCandidates(
             for (enum_entry.members) |m_def| {
                 const me = db.getDef(m_def) catch continue;
                 if (me.kind != .enum_variant or me.name != name) continue;
-                if (try matchEnumCtorArity(db, m_def, arg_count)) {
+                if (try matchEnumCtorArity(db, m_def, arg_count, type_arg_count)) {
                     try imported_hits.append(alloc, m_def);
                 }
             }
@@ -1653,7 +1819,7 @@ pub fn findEnumSugarCandidates(
         const ps = db.packageState(gp) catch continue;
         if (ps.enum_ctors.get(name)) |ctors| {
             for (ctors) |cdef| {
-                if (try matchEnumCtorArity(db, cdef, arg_count)) {
+                if (try matchEnumCtorArity(db, cdef, arg_count, type_arg_count)) {
                     try imported_hits.append(alloc, cdef);
                 }
             }
@@ -1722,10 +1888,16 @@ pub fn findEnumSugarCandidates(
 }
 
 /// 校验枚举构造器是否匹配期望的实参个数（无参枚举构造器 `arg_count == null` 或 `0`）。
-fn matchEnumCtorArity(db: *db_mod.Database, cdef: DefId, arg_count: ?usize) PlatformError!bool {
+fn matchEnumCtorArity(db: *db_mod.Database, cdef: DefId, arg_count: ?usize, type_arg_count: ?usize) PlatformError!bool {
+    const ce = db.getDef(cdef) catch return false;
+    if (type_arg_count) |need| {
+        const owner = ce.owner orelse return false;
+        const nh = db.nominalHeaderOf(owner) catch return false;
+        if (nh.type_params.len != need) return false;
+    }
     const ps = db.packageState(cdef.pkg) catch return false;
     if (ps.callable_headers.get(cdef.idx)) |sig| {
-        return if (arg_count) |n| sig.params.len == n else false;
+        return if (arg_count) |n| sig.params.len == n else sig.params.len == 0;
     }
     return arg_count == null or arg_count.? == 0;
 }

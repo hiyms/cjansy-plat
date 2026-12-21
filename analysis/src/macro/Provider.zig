@@ -111,6 +111,10 @@ pub const CallSite = struct {
     begin: Position,
     /// 调用终点位置（调用区间结束位置，1 起）。
     end: Position,
+    /// 宏定义声明原名的末段（别名调用时用于拼符号名）；空串回退 `name`。
+    symbol_name: []const u8 = "",
+    /// 产物按声明或表达式自适应重解析（语句位置的表达式宏、输入内嵌套声明的子调用）。
+    adaptive_product: bool = false,
 };
 
 /// 客户端解析好的「宏全名 → 宏包」绑定。
@@ -118,16 +122,24 @@ pub const CallSite = struct {
 /// worker 无法从片段文本重新做名字解析（它只有调用点文件一侧的 token），因此同一顶层项内
 /// 每个调用（包括嵌套调用）的宏包都由本侧随请求下发。
 pub const MacroBinding = struct {
-    /// 宏全名（`a.b.Foo`）。
+    /// 宏全名（`a.b.Foo`），调用点可见拼写。
     name: []const u8,
     /// 宏定义所属包全名（`org::a.b.c`）。
     package: []const u8,
+    /// 宏定义声明原名的末段。
+    symbol_name: []const u8 = "",
+    /// 宏定义形参数（1/2）。
+    parameter_count: u8 = 1,
 };
 
 /// 一次展开请求。
 pub const Request = struct {
     /// 根调用所在文件的标识（`common.FileId.index`）；`0` 表示无来源。
     file_id: u32,
+    /// 调用点文件所属包全名（供嵌套内置宏）。
+    source_package: []const u8 = "",
+    /// 调用点文件路径（供嵌套内置宏）。
+    source_file: []const u8 = "",
     /// 根调用点。
     root: CallSite,
     /// 同一顶层项内全部调用的宏包绑定，按 `MacroBinding.name` 查表。
@@ -185,6 +197,8 @@ pub const Error = error{
     WorkerUnavailable,
     /// 展开超时。
     Timeout,
+    /// 宏体主动以退出码 0 结束执行进程，宿主按编译器语义将其视为本次编译成功结束。
+    MacroTerminated,
     /// 提供方内部错误（帧格式、版本协商等）。
     Internal,
     /// 内存耗尽。

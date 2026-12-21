@@ -197,9 +197,38 @@ pub fn evalIntBitNot(val: IntValue, policy: OverflowStrategy, target: TargetConf
     return .{ .ok = .{ .bits = inverted, .prim = val.prim, .policy = policy } };
 }
 
+/// 将无符号精确结果 `raw` 按目标整数类型范围与溢出策略收敛。
+fn applyUnsignedOverflow(
+    raw: u128,
+    prim: PrimKind,
+    policy: OverflowStrategy,
+    target: TargetConfig,
+) IntOpResult {
+    const bounds = intBounds(prim, target) orelse return .{ .fail = .unsupported };
+    const max_u: u128 = @intCast(bounds.max);
+    if (raw <= max_u) {
+        return .{ .ok = IntValue.fromI128(@intCast(raw), prim, policy, target) };
+    }
+    return switch (policy) {
+        .default, .throwing => .{ .fail = .overflow },
+        .wrapping => blk: {
+            const bw = intBitWidth(prim, target) orelse break :blk .{ .fail = .unsupported };
+            break :blk .{ .ok = .{
+                .bits = normalizeBits(@truncate(raw), bw, true),
+                .prim = prim,
+                .policy = policy,
+            } };
+        },
+        .saturating => .{ .ok = IntValue.fromI128(bounds.max, prim, policy, target) },
+    };
+}
+
+/// 整数二元算术/位运算种类。
+pub const IntBinaryOp = enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor };
+
 /// 整数二元算术与位运算（`+`、`-`、`*`、`/`、`%`、`&`、`|`、`^`）。
 pub fn evalIntBinary(
-    op: enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor },
+    op: IntBinaryOp,
     lhs: IntValue,
     rhs: IntValue,
     policy: OverflowStrategy,
@@ -209,10 +238,22 @@ pub fn evalIntBinary(
     const bw = intBitWidth(prim, target) orelse return .{ .fail = .unsupported };
     const a = lhs.toI128(target);
     const b = rhs.toI128(target);
+    const is_unsigned = prim.isUnsignedInt();
+    const a_u: u128 = @intCast(maskBits(lhs.bits, bw));
+    const b_u: u128 = @intCast(maskBits(rhs.bits, bw));
     return switch (op) {
-        .add => applyIntOverflow(a + b, prim, policy, target, false),
-        .sub => applyIntOverflow(a - b, prim, policy, target, false),
-        .mul => applyIntOverflow(a * b, prim, policy, target, false),
+        .add => blk: {
+            if (is_unsigned) break :blk applyUnsignedOverflow(a_u + b_u, prim, policy, target);
+            break :blk applyIntOverflow(a + b, prim, policy, target, false);
+        },
+        .sub => blk: {
+            if (is_unsigned) break :blk applyIntOverflow(@as(i128, @intCast(a_u)) - @as(i128, @intCast(b_u)), prim, policy, target, false);
+            break :blk applyIntOverflow(a - b, prim, policy, target, false);
+        },
+        .mul => blk: {
+            if (is_unsigned) break :blk applyUnsignedOverflow(a_u * b_u, prim, policy, target);
+            break :blk applyIntOverflow(a * b, prim, policy, target, false);
+        },
         .div => blk: {
             if (b == 0) break :blk .{ .fail = .div_by_zero };
             break :blk applyIntOverflow(@divTrunc(a, b), prim, policy, target, false);
@@ -379,6 +420,21 @@ test "IntValue 位宽、符号扩展与溢出策略" {
 
     const sat = evalIntBinary(.add, a, b, .saturating, t64);
     try std.testing.expectEqual(@as(i128, 127), sat.ok.toI128(t64));
+
+    const u64_max = IntValue.fromI128(@intCast(std.math.maxInt(u64)), .uint64, .default, t64);
+    try std.testing.expectEqual(IntOpResult{ .fail = .overflow }, evalIntBinary(.mul, u64_max, u64_max, .default, t64));
+    const mul_wrap = evalIntBinary(.mul, u64_max, u64_max, .wrapping, t64);
+    try std.testing.expectEqual(@as(i128, 1), mul_wrap.ok.toI128(t64));
+    const mul_sat = evalIntBinary(.mul, u64_max, u64_max, .saturating, t64);
+    try std.testing.expectEqual(@as(i128, @intCast(std.math.maxInt(u64))), mul_sat.ok.toI128(t64));
+
+    const i64_min = IntValue.fromI128(std.math.minInt(i64), .int64, .default, t64);
+    const i64_neg1 = IntValue.fromI128(-1, .int64, .default, t64);
+    try std.testing.expectEqual(IntOpResult{ .fail = .overflow }, evalIntBinary(.mul, i64_min, i64_neg1, .default, t64));
+    const imul_wrap = evalIntBinary(.mul, i64_min, i64_neg1, .wrapping, t64);
+    try std.testing.expectEqual(@as(i128, std.math.minInt(i64)), imul_wrap.ok.toI128(t64));
+    const imul_sat = evalIntBinary(.mul, i64_min, i64_neg1, .saturating, t64);
+    try std.testing.expectEqual(@as(i128, std.math.maxInt(i64)), imul_sat.ok.toI128(t64));
 
     try std.testing.expectEqual(IntOpResult{ .fail = .negative_shift }, evalIntShift(true, a, -1, .default, t64));
     try std.testing.expectEqual(IntOpResult{ .fail = .shift_overflow }, evalIntShift(true, a, 8, .default, t64));

@@ -101,7 +101,9 @@ pub const DefFlags = packed struct(u16) {
     is_c: bool = false,
     is_variadic: bool = false,
     has_body: bool = false,
-    _pad: u2 = 0,
+    /// 是否为可执行入口 `main` 声明（不参与普通标识符重定义）。
+    is_entry_main: bool = false,
+    _pad: u1 = 0,
 
     /// 从 HIR 修饰符切片构造标志位集合（委托给 `ModifierSet.flags`）。
     pub fn fromModifiers(modifiers: []const common.Modifier, has_body: bool, is_variadic: bool) DefFlags {
@@ -185,6 +187,14 @@ pub const AnnotationMeta = struct {
     annotation_targets: u16 = 0,
     /// `@Attribute` 登记的属性名；切片由 `PackageState.arena` 分配。
     attrs: []const InternedId = &.{},
+    /// 自定义 `@APILevel[since: "x.y.z"]` 注解声明的最低 API 版本文本。
+    api_level_since: ?InternedId = null,
+    /// 自定义 `@APILevel[syscap: "X"]` 注解声明的系统能力标识。
+    api_level_syscap: ?InternedId = null,
+    /// 是否带有 `@!Hide` 注解。
+    has_hide: bool = false,
+    /// `@!Hide[isChecked: true/false]` 的实参值，默认 `false`。
+    hide_checked: bool = false,
 };
 
 /// 包级声明对象记录（顶层声明、类型成员、构造器、枚举构造器、`extend` 块）。

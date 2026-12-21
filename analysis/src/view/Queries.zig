@@ -447,6 +447,77 @@ fn appendMembersOfDef(
     }
 }
 
+/// 判断当前源文件是否为已登记工作区文件中的首个（用于全局入口缺失诊断只报一次）。
+fn isFirstWorkspaceFile(db: *Database, file: common.FileId) bool {
+    const entry_files = db.config.module.entry_files;
+    if (entry_files.len > 0) {
+        const cur = db.source.get(file) orelse return false;
+        const path = cur.path orelse return false;
+        return std.mem.eql(u8, path, entry_files[0]);
+    }
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        const f = db.source.get(entry.id) orelse continue;
+        if (f.kind != .workspace) continue;
+        if (db.isPreloadViewFile(entry.id)) continue;
+        return common.FileId.eql(entry.id, file);
+    }
+    return false;
+}
+
+/// 扫描全部工作区源码包，判断是否存在可执行入口 `main` 声明（含宏展开产物）。
+fn workspaceHasEntryMain(db: *Database) PlatformError!bool {
+    const entry_files = db.config.module.entry_files;
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        const f = db.source.get(entry.id) orelse continue;
+        if (f.kind != .workspace) continue;
+        if (db.isPreloadViewFile(entry.id)) continue;
+        if (entry_files.len > 0) {
+            const path = f.path orelse continue;
+            var matched = false;
+            for (entry_files) |ef| {
+                if (std.mem.eql(u8, ef, path)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
+        }
+        const pkg = db.packageOfFile(entry.id) catch continue;
+        const ps = db.packageState(pkg) catch continue;
+        for (ps.defs) |de| {
+            if (!de.flags.is_entry_main) continue;
+            if (entry_files.len == 0) return true;
+            const sfile = de.source_file orelse continue;
+            const s = db.source.get(sfile) orelse continue;
+            const spath = s.path orelse continue;
+            for (entry_files) |ef| {
+                if (std.mem.eql(u8, ef, spath)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// 判断文件是否显式导入了 `std.core.Object`（通配导入 `std.core.*` 或具名/别名导入 Object）。
+fn fileImportsCoreObject(db: *Database, rd: *const scope_mod.FileResolveData) bool {
+    const core_pkg = db.types.known.std_core_pkg orelse return false;
+    for (rd.glob_import_pkgs) |gp| {
+        if (gp == core_pkg) return true;
+    }
+    const object_name = db.strings.lookup("Object") orelse return false;
+    var it = rd.explicit_imports.iterator();
+    while (it.next()) |kv| {
+        for (kv.value_ptr.*) |exp| {
+            if (exp.def.pkg != core_pkg) continue;
+            const de = db.getDef(exp.def) catch continue;
+            if (de.name == object_name) return true;
+        }
+    }
+    return false;
+}
+
 /// 聚合单文件全部阶段诊断（词法、语法、`lower`、包级、`resolve` 与本文件全部声明项 `typeck`），
 /// 按文件内位置优先 `(range.start, range.end, severity, source_order)` 稳定排序。
 ///
@@ -502,6 +573,41 @@ pub fn allDiagnostics(
     }
     try appendClonedEntries(&entries, db.gpa, diag_alloc, rd.diagnostics, 0);
 
+    // 可执行包入口 `main` 缺失与 `--no-prelude` 下 `std.core.Object` 可见性前置检查。
+    const cur_src = db.source.get(file) orelse return error.InvalidFileId;
+    if (cur_src.kind == .workspace) {
+        if (!db.config.compile_macro and db.config.module.check_entry and db.config.module.output_kind == .exe and
+            isFirstWorkspaceFile(db, file) and !try workspaceHasEntryMain(db))
+        {
+            const main_spec = diag_specs.get(.sema_main_missing);
+            try entries.append(db.gpa, .{
+                .diag = .{
+                    .id = main_spec.name,
+                    .file = file,
+                    .range = .{ .start = 0, .end = 1 },
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = try diag_alloc.dupe(u8, main_spec.template),
+                },
+                .origin_id = 0,
+            });
+        }
+        if (!db.config.target.implicit_prelude and !fileImportsCoreObject(db, rd)) {
+            const obj_spec = diag_specs.get(.sema_core_object_not_found_when_no_prelude);
+            try entries.append(db.gpa, .{
+                .diag = .{
+                    .id = obj_spec.name,
+                    .file = file,
+                    .range = .{ .start = 0, .end = 1 },
+                    .severity = .err,
+                    .source = .typeck,
+                    .message = try diag_alloc.dupe(u8, obj_spec.template),
+                },
+                .origin_id = 0,
+            });
+        }
+    }
+
     // 展开记录里的诊断（宏体上报、失败原因）位置已在调用点坐标系。
     for (fs.expansions) |maybe_record| {
         const record = maybe_record orelse continue;
@@ -547,6 +653,10 @@ pub fn allDiagnostics(
         try out.append(alloc, entry.diag);
     }
 
+    if (db.macro_terminated_cleanly) {
+        out.clearRetainingCapacity();
+        return out.toOwnedSlice(alloc);
+    }
     std.mem.sort(common.Diagnostic, out.items, {}, diagnosticPosLessThan);
     return out.toOwnedSlice(alloc);
 }
@@ -641,6 +751,15 @@ fn appendSyntheticEntries(
         for (lowered.lowered_items) |li| try own.appendSlice(db.gpa, li.diagnostics);
         try own.appendSlice(db.gpa, try db.declCheck(sid));
         try own.appendSlice(db.gpa, srd.diagnostics);
+        const s_pkg = db.packageOfFile(sid) catch null;
+        if (s_pkg) |pkg_id| {
+            const sps = db.packageState(pkg_id) catch null;
+            if (sps) |st| {
+                for (st.diagnostics) |d| {
+                    if (common.FileId.eql(d.file, sid)) try own.append(db.gpa, d);
+                }
+            }
+        }
         for (0..lowered.lowered_items.len) |i| {
             const tc = try db.typeCheckItem(.{ .file = sid, .item = common.ItemId.fromIndex(@intCast(i)) });
             try own.appendSlice(db.gpa, tc.diagnostics);
@@ -648,7 +767,7 @@ fn appendSyntheticEntries(
 
         const origin = db.source.expansionOrigin(sid) orelse continue;
         for (own.items) |diag| {
-            const mapped = db.mapToOrigin(sid, diag.range) orelse continue;
+            const mapped: Location = if (db.mapToOrigin(sid, diag.range)) |m| .{ .file = m.file, .range = m.range } else .{ .file = caller, .range = origin.call_range };
             const inferred_id = diag.id orelse if (diag_specs.inferIdFromMessage(diag.message)) |id| diag_specs.get(id).name else null;
             const message = try std.fmt.allocPrint(text_alloc, "{s}（宏 {s} 的产物）", .{ diag.message, origin.macro_name });
             // `origin.macro_name` 借用合成源的 `File.arena`，与返回值寿命不一致，必须深拷贝。

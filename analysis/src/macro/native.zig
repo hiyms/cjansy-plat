@@ -141,7 +141,7 @@ fn expandRaw(
     _ = self.arena.reset(.retain_capacity);
     const arena = self.arena.allocator();
 
-    const session_request = try toSessionRequest(arena, request, self.config.macro_libs);
+    const session_request = try toSessionRequest(arena, request, self.config.macro_libs, self.config.runtime_lib);
     const result = self.engine.expandBlocking(arena, session_request) catch |err| return mapError(err);
     return toProduct(arena, result);
 }
@@ -185,7 +185,7 @@ fn expandManyRaw(
         }
     }
     for (requests, 0..) |request, index| {
-        const session_request = try toSessionRequest(arena, request, self.config.macro_libs);
+        const session_request = try toSessionRequest(arena, request, self.config.macro_libs, self.config.runtime_lib);
         tickets[index] = self.engine.submitWith(arena, session_request) catch |err| return mapError(err);
         submitted += 1;
     }
@@ -231,10 +231,13 @@ fn toSessionRequest(
     alloc: std.mem.Allocator,
     request: provider.Request,
     macro_libs: []const macro_rt.MacroLibEntry,
+    runtime_lib: []const u8,
 ) provider.Error!macro_rt.SessionRequest {
     const root = request.root;
     return .{
         .file_id = request.file_id,
+        .source_package = request.source_package,
+        .source_file = request.source_file,
         .root = .{
             .name = root.name,
             .package = root.package,
@@ -250,18 +253,30 @@ fn toSessionRequest(
             .scope = toCallScope(root.scope),
             .begin = .{ .line = root.begin.line, .column = root.begin.column },
             .end = .{ .line = root.end.line, .column = root.end.column },
-            .lib_path = libPathOf(macro_libs, root.package),
+            .lib_path = try libPathOf(alloc, macro_libs, runtime_lib, root.package),
+            .symbol_name = root.symbol_name,
+            .adaptive_product = root.adaptive_product,
         },
-        .bindings = try toWireBindings(alloc, request.bindings, macro_libs),
+        .bindings = try toWireBindings(alloc, request.bindings, macro_libs, runtime_lib),
     };
 }
 
-/// 宏包全名到动态库路径；配置里没有时返回空串。
-fn libPathOf(macro_libs: []const macro_rt.MacroLibEntry, package: []const u8) []const u8 {
+/// 宏包全名到动态库路径；配置里没有时对 `std.*` 宏包按运行时库同目录的
+/// `libcangjie-<点分名替换为连字符>.so` 约定回退，仍无则返回空串。
+fn libPathOf(
+    alloc: std.mem.Allocator,
+    macro_libs: []const macro_rt.MacroLibEntry,
+    runtime_lib: []const u8,
+    package: []const u8,
+) provider.Error![]const u8 {
     for (macro_libs) |entry| {
         if (std.mem.eql(u8, entry.package, package)) return entry.path;
     }
-    return "";
+    if (!std.mem.startsWith(u8, package, "std.")) return "";
+    const dir = std.fs.path.dirname(runtime_lib) orelse return "";
+    var name = try alloc.alloc(u8, package.len);
+    for (package, 0..) |ch, i| name[i] = if (ch == '.') '-' else ch;
+    return std.fmt.allocPrint(alloc, "{s}/libcangjie-{s}.so", .{ dir, name });
 }
 
 /// 宏名绑定转换：名称与包名借用，库路径按配置填写。
@@ -269,13 +284,16 @@ fn toWireBindings(
     alloc: std.mem.Allocator,
     bindings: []const provider.MacroBinding,
     macro_libs: []const macro_rt.MacroLibEntry,
+    runtime_lib: []const u8,
 ) provider.Error![]RuntimeBinding {
     const out = alloc.alloc(RuntimeBinding, bindings.len) catch return error.OutOfMemory;
     for (bindings, 0..) |binding, index| {
         out[index] = .{
             .name = binding.name,
             .package = binding.package,
-            .lib_path = libPathOf(macro_libs, binding.package),
+            .lib_path = try libPathOf(alloc, macro_libs, runtime_lib, binding.package),
+            .symbol_name = binding.symbol_name,
+            .parameter_count = binding.parameter_count,
         };
     }
     return out;
@@ -380,6 +398,7 @@ fn toCallStatus(status: runtime_status) analysis_status {
 fn mapError(err: macro_rt.Error) provider.Error {
     return switch (err) {
         error.SpawnFailed, error.WorkerCrashed => error.WorkerUnavailable,
+        error.WorkerExitedCleanly => error.MacroTerminated,
         error.MacroLibMissing => error.MacroLibraryMissing,
         error.Timeout => error.Timeout,
         error.OutOfMemory => error.OutOfMemory,

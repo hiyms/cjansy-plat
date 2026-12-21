@@ -137,11 +137,27 @@ pub const ModuleSpec = struct {
     package: ?[]const u8 = null,
     /// 本次产出形态；决定是否检查 `main` 缺失。
     output_kind: OutputKind = .exe,
+    /// 是否执行可执行入口 `main` 缺失检查（CLI 工具开启；库调用默认关闭）。
+    check_entry: bool = false,
+    /// 入口检查限定的源码文件路径列表；为空时扫描全部工作区文件。
+    entry_files: []const []const u8 = &.{},
+};
+
+/// `APILevel_syscap` 配置解析出的 syscap 交集与并集。
+pub const SyscapConfig = struct {
+    /// 是否启用 syscap 检查。
+    enabled: bool = false,
+    /// 各设备均支持的 syscap 交集。
+    intersection: []const []const u8 = &.{},
+    /// 任一设备支持的 syscap 并集。
+    union_set: []const []const u8 = &.{},
 };
 
 /// `Database` 初始化配置。
 pub const DatabaseConfig = struct {
     target: TargetConfig = .{},
+    /// syscap 交集与并集配置。
+    syscap: SyscapConfig = .{},
     /// `@When` 条件编译求值配置：默认取值与逐文件覆盖。
     when: when_config_mod.Config = .{},
     /// 模块与包产出配置。
@@ -202,6 +218,9 @@ pub const Database = struct {
     building_pkg_states: std.AutoHashMapUnmanaged(PackageId, *PackageState) = .empty,
     /// 是否已有归属 `std.core` 的源文件（引导包存在时用于延迟切换为源码构建的包）。
     std_core_source_pending: bool = false,
+    /// 宏体是否以退出码 0 主动结束执行进程（`Process.current.exit(0)`）：按编译器
+    /// 进程内宏执行语义，整次编译随之成功结束，查询不再返回任何诊断。
+    macro_terminated_cleanly: bool = false,
 
     /// 跨文件省略返回类型与省略绑定类型的记忆化推导缓存（键含 `DefId.pkg_gen`）。
     inferred_ret_cache: std.AutoHashMapUnmanaged(DefId, InferState) = .empty,
@@ -584,12 +603,28 @@ pub const Database = struct {
         try self.invalidatePackageDecls(pkg);
         // 写路径负责推进展开：读路径（`resolve`/`packageState`/`typeCheckItem`）只消费已准备好的结果。
         try self.ensureExpansions(fid);
-        // 新文件声明了宏：刷新同包其它文件的同包判定，并刷新跨包中存在未解析宏调用的文件（避免文件登记顺序影响宏解析）。
-        if (try self.fileDeclaresMacro(fid)) {
+        // 新文件声明了宏或自定义注解类：刷新同包与跨包含宏调用文件的解析结果（避免文件登记顺序影响解析）。
+        if (try self.fileDeclaresMacro(fid) or try self.fileDeclaresAnnotationClass(fid)) {
             try self.refreshSamePackageExpansions(pkg, fid);
             try self.refreshCrossPackageMacroCallers(pkg);
         }
         self.revision +%= 1;
+    }
+
+    /// 判定文件是否声明 `@Annotation` 自定义注解类。
+    fn fileDeclaresAnnotationClass(self: *Database, file: common.FileId) PlatformError!bool {
+        const lowered = try self.lower(file);
+        for (lowered.hir_file.items) |*item| {
+            if (!try when_mod.isItemActive(.{ .db = self, .file = file, .arena = self.gpa }, item)) continue;
+            const unwrapped = package_mod.unwrapMacroItem(item);
+            if (unwrapped.* != .class) continue;
+            for (unwrapped.class.annotations) |ann| {
+                if (ann.builtin) |b| {
+                    if (b == .annotation) return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// 判定文件是否声明了顶层宏（`macro` 项）。
@@ -1054,6 +1089,20 @@ pub const Database = struct {
         };
 
         var diags: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
+        for (lex.lexDiagnostics()) |ldiag| {
+            const found_text: []const u8 = if (ldiag.found) |c|
+                try std.fmt.allocPrint(a, "expected '#' or '\"' in raw string, found '{c}'", .{c})
+            else
+                "expected '#' or '\"' in raw string";
+            try diags.append(a, .{
+                .id = "lex_expected_quote_in_raw_string",
+                .file = file,
+                .range = .{ .start = ldiag.span.start, .end = ldiag.span.end },
+                .severity = .err,
+                .source = .lexer,
+                .message = found_text,
+            });
+        }
         for (parser.errors.items) |perr| {
             try diags.append(a, try perr.toDiagnostic(a, file, text));
         }
@@ -1189,12 +1238,40 @@ pub const Database = struct {
         return false;
     }
 
+    /// `declCheck` 的 `@When` 活跃判定上下文：仅在同步回调期间有效。
+    const DeclCheckWhenCtx = struct {
+        db: *Database,
+        file: common.FileId,
+        alloc: std.mem.Allocator,
+    };
+
+    /// 供 `declCheck` 过滤非活跃 `@When` 项的静态回调。
+    fn declItemActive(ctx: ?*anyopaque, item: *const common.HirItem) bool {
+        const c: *DeclCheckWhenCtx = @ptrCast(@alignCast(ctx orelse return true));
+        return when_mod.isItemActive(.{ .db = c.db, .file = c.file, .arena = c.alloc }, item) catch true;
+    }
+
     /// 获取单文件声明级检查结果（修饰符、声明形态与内置注解校验）；返回切片借用自
     /// `FileQueryState.ast_hir_arena`，随文件版本失效，调用者不得释放。
     pub fn declCheck(self: *Database, file: common.FileId) PlatformError![]const common.Diagnostic {
         const lowered = try self.lower(file);
         const fs = self.file_states.get(file) orelse return error.InvalidFileId;
         if (fs.decl_diagnostics) |cached| return cached;
+        var replaced: std.AutoHashMapUnmanaged(*const common.HirItem, void) = .empty;
+        defer replaced.deinit(self.gpa);
+        for (lowered.hir_file.items, 0..) |*item, idx| {
+            if (idx >= fs.expansions.len) continue;
+            const record = fs.expansions[idx] orelse continue;
+            if (!record.replaces) continue;
+            if (common.FileId.eql(record.product_file, common.FileId.invalid)) continue;
+            if (record.substitutions.len == 0) continue;
+            try replaced.put(self.gpa, item, {});
+        }
+        var when_ctx: DeclCheckWhenCtx = .{
+            .db = self,
+            .file = file,
+            .alloc = fs.ast_hir_arena.allocator(),
+        };
         const diags = try decl_check_mod.checkFile(
             fs.ast_hir_arena.allocator(),
             file,
@@ -1203,6 +1280,9 @@ pub const Database = struct {
                 .features = self.config.features orelse common.features.default_set,
                 .module_name = self.config.module.name,
                 .is_macro_expansion = self.source.expansionOrigin(file) != null,
+                .item_active = Database.declItemActive,
+                .item_active_ctx = @ptrCast(&when_ctx),
+                .macro_replaced = &replaced,
             },
         );
         fs.decl_diagnostics = diags;

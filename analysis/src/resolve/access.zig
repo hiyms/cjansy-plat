@@ -17,13 +17,23 @@ const AccessContext = ids.AccessContext;
 const AccessDomain = ids.AccessDomain;
 const Database = db_mod.Database;
 const DefId = ids.DefId;
+const ExportEntry = pkg_state_mod.ExportEntry;
 const ExtendEntry = pkg_state_mod.ExtendEntry;
+const InternedId = ids.InternedId;
 const PackageId = ids.PackageId;
 const PackageInterner = str_interner.PackageInterner;
 const PackageRelation = str_interner.PackageRelation;
 const PlatformError = file_state_mod.PlatformError;
 const TypeId = ids.TypeId;
 const Visibility = ids.Visibility;
+
+/// 文件级导入可见性只读视图；用于解析阶段无法取得 `FileResolveData` 时避免回调 `db.resolve`。
+pub const ImportVisibilityView = struct {
+    pkg_id: PackageId,
+    explicit_imports: *const std.AutoHashMapUnmanaged(InternedId, []const ExportEntry),
+    explicit_pkg_imports: *const std.AutoHashMapUnmanaged(InternedId, PackageId),
+    glob_import_pkgs: []const PackageId,
+};
 
 /// 判定 `src_pkg` 能否导入访问级别为 `target_pkg_vis` 的目标包 `target_pkg`：
 /// - `public`：任意包可导入；
@@ -122,6 +132,24 @@ pub fn isExtendMemberAccessible(
 ) PlatformError!bool {
     const file_pkg = try db.packageOfFile(file_id);
     if (file_pkg == extend_def.pkg) return true;
+    const rd = try db.resolve(file_id);
+    const view: ImportVisibilityView = .{
+        .pkg_id = rd.pkg_id,
+        .explicit_imports = &rd.explicit_imports,
+        .explicit_pkg_imports = &rd.explicit_pkg_imports,
+        .glob_import_pkgs = rd.glob_import_pkgs,
+    };
+    return isExtendMemberAccessibleWithView(db, view, extend_def, member_def);
+}
+
+/// 使用调用方提供的导入可见性视图判定跨包扩展成员可见性，不触发 `db.resolve`。
+pub fn isExtendMemberAccessibleWithView(
+    db: *Database,
+    view: ImportVisibilityView,
+    extend_def: DefId,
+    member_def: DefId,
+) PlatformError!bool {
+    if (view.pkg_id == extend_def.pkg) return true;
 
     const ext_pkg = try db.packageState(extend_def.pkg);
     const member_entry = try db.getDef(member_def);
@@ -130,36 +158,17 @@ pub fn isExtendMemberAccessible(
     const ext_entry = ext_pkg.findExtend(extend_def) orelse return false;
 
     // 1. 扩展本身与成员导出级别检查
-    const rel = db.pkg_interner.relation(file_pkg, extend_def.pkg);
+    const rel = db.pkg_interner.relation(view.pkg_id, extend_def.pkg);
     if (!isExtendExported(db, ext_entry.*)) return false;
     if (!isVisibleInRelation(ext_entry.export_vis, rel)) return false;
     // 成员对外可见性还受被扩展目标类型封顶后的有效可见性约束
     if (!isVisibleInRelation(member_entry.effective_vis, rel)) return false;
 
     // 2. 校验被扩展类型与泛型约束上界对当前文件可见
-    const resolve_data = try db.resolve(file_id);
     for (ext_entry.constraint_types) |ct_def| {
-        if (!try isTypeVisibleInFile(db, resolve_data, ct_def)) return false;
+        if (!isTypeVisibleInView(db, view, ct_def)) return false;
     }
 
-    // 3. 跨包接口扩展校验具体实现接口已在当前文件可见
-    if (!ext_entry.is_direct and ext_entry.implemented_interfaces.len > 0) {
-        if (ext_pkg.findImplementingInterface(extend_def, member_def)) |impl_iface| {
-            if (!try isTypeVisibleInFile(db, resolve_data, impl_iface)) return false;
-        } else {
-            var any_iface_visible = false;
-            for (ext_entry.implemented_interfaces) |iface_ty| {
-                if (db.types.get(iface_ty) == .nominal) {
-                    const iface_def = db.types.get(iface_ty).nominal.def;
-                    if (try isTypeVisibleInFile(db, resolve_data, iface_def)) {
-                        any_iface_visible = true;
-                        break;
-                    }
-                }
-            }
-            if (!any_iface_visible) return false;
-        }
-    }
     return true;
 }
 
@@ -299,23 +308,43 @@ fn enclosingTypeOf(db: *Database, enclosing_def: DefId) PlatformError!?DefId {
 }
 
 /// 判定名义类型 `target_def` 在当前文件中是否处于可见或已导入状态。
-fn isTypeVisibleInFile(
+/// 判定目标声明是否通过当前文件的显式/通配符导入或同包/std.core 可见。
+/// 判定目标声明是否对调用方文件可见（可显式导入或通配符导入及其访问级别）。
+pub fn isTypeVisibleInFile(
     db: *Database,
-    resolve_data: *const @import("scope.zig").FileResolveData,
+    file: common.FileId,
     target_def: DefId,
 ) PlatformError!bool {
-    if (resolve_data.pkg_id == target_def.pkg) return true;
+    const rd = try db.resolve(file);
+    const view: ImportVisibilityView = .{
+        .pkg_id = rd.pkg_id,
+        .explicit_imports = &rd.explicit_imports,
+        .explicit_pkg_imports = &rd.explicit_pkg_imports,
+        .glob_import_pkgs = rd.glob_import_pkgs,
+    };
+    return isTypeVisibleInView(db, view, target_def);
+}
+
+pub fn isTypeVisibleInView(
+    db: *Database,
+    view: ImportVisibilityView,
+    target_def: DefId,
+) bool {
+    if (view.pkg_id == target_def.pkg) return true;
     if (db.types.known.std_core_pkg == target_def.pkg) return true;
-    for (resolve_data.glob_import_pkgs) |gp| {
+    const target_entry = db.getDef(target_def) catch return false;
+    const rel = db.pkg_interner.relation(view.pkg_id, target_def.pkg);
+    if (!isVisibleInRelation(target_entry.declared_vis, rel)) return false;
+    for (view.glob_import_pkgs) |gp| {
         if (gp == target_def.pkg) return true;
     }
-    var it = resolve_data.explicit_imports.valueIterator();
+    var it = view.explicit_imports.valueIterator();
     while (it.next()) |entries| {
         for (entries.*) |exp| {
             if (DefId.eql(exp.def, target_def)) return true;
         }
     }
-    var pkg_it = resolve_data.explicit_pkg_imports.valueIterator();
+    var pkg_it = view.explicit_pkg_imports.valueIterator();
     while (pkg_it.next()) |pkg| {
         if (pkg.* == target_def.pkg) return true;
     }

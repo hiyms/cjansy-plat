@@ -24,7 +24,7 @@ pub const ConstValue = value_mod.ConstValue;
 pub const IntValue = value_mod.IntValue;
 
 /// 解释执行默认最大步数上限。
-pub const default_step_limit: u32 = 4096;
+pub const default_step_limit: u32 = 1_000_000;
 /// 解释执行默认最大递归深度上限。
 pub const default_depth_limit: u16 = 64;
 
@@ -33,6 +33,18 @@ pub const EvalDiag = struct {
     id: diag_ids.Id,
     range: common.TextRange,
     message: []const u8,
+};
+
+/// 常量求值期间的函数调用求值钩子。
+pub const CallEvaluator = struct {
+    ctx: *anyopaque,
+    eval_call: *const fn (*anyopaque, *EvalContext, *const common.CallExpr, ?PrimKind) std.mem.Allocator.Error!?ConstValue,
+};
+
+/// 常量求值期间的路径常量求值钩子。
+pub const PathEvaluator = struct {
+    ctx: *anyopaque,
+    resolve: *const fn (*anyopaque, *EvalContext, *const common.PathExpr, ?PrimKind) std.mem.Allocator.Error!?ConstValue,
 };
 
 /// 常量求值上下文（不调用 `typeCheckItem`，仅按 HIR 树与已知局部绑定求值）。
@@ -45,7 +57,9 @@ pub const EvalContext = struct {
     steps: u32 = 0,
     depth: u16 = 0,
     locals: std.StringHashMapUnmanaged(ConstValue) = .{},
-    diags: std.ArrayListUnmanaged(EvalDiag) = .{},
+    diags: std.ArrayListUnmanaged(EvalDiag) = .empty,
+    call_evaluator: ?CallEvaluator = null,
+    path_evaluator: ?PathEvaluator = null,
 
     /// 释放内部哈希表与诊断缓冲。
     pub fn deinit(self: *EvalContext) void {
@@ -90,9 +104,12 @@ pub fn evalExpr(
         .string_lit => |s| return .{ .string = s.text },
         .int_lit => |il| return evalIntLit(ctx, il, false, expected_prim),
         .float_lit => |fl| return evalFloatLit(fl, false, expected_prim),
-        .path => |p| {
+        .path => |*p| {
             if (p.segments.len == 1) {
-                if (ctx.locals.get(p.segments[0].text)) |v| return v;
+                if (ctx.locals.get(p.segments[0].name.text)) |v| return v;
+            }
+            if (ctx.path_evaluator) |pe| {
+                if (try pe.resolve(pe.ctx, ctx, p, expected_prim)) |v| return v;
             }
             try ctx.recordDiag(.sema_const_expr_required, p.range, "此处需要编译期常量表达式");
             return null;
@@ -154,6 +171,12 @@ pub fn evalExpr(
             return .unit;
         },
         .block => |*blk| return evalBlock(ctx, blk, expected_prim),
+        .try_expr => |te| return evalBlock(ctx, te.body, expected_prim),
+        .call => |*c| {
+            if (ctx.call_evaluator) |ce| return ce.eval_call(ce.ctx, ctx, c, expected_prim);
+            try ctx.recordDiag(.sema_const_expr_required, c.range, "此处需要编译期常量表达式");
+            return null;
+        },
         else => {
             try ctx.recordDiag(.sema_const_expr_required, expr.range(), "此处需要编译期常量表达式");
             return null;
@@ -216,8 +239,12 @@ fn evalIntLit(
         .u64 => .uint64,
     } else if (expected_prim) |ep| (if (ep.isInteger()) ep else .int64) else .int64;
 
-    const mag = literal_mod.parseIntegerMagnitude(il.text) orelse return null;
-    const raw: i128 = if (is_negated) -@as(i128, @intCast(mag)) else @as(i128, @intCast(mag));
+    const parsed = literal_mod.parseIntegerMagnitudeChecked(il.text) orelse return null;
+    if (parsed.overflow or parsed.value > @as(u128, @intCast(std.math.maxInt(i128)))) {
+        try ctx.recordDiag(.const_eval_exception, il.range, "常量表达式求值超出目标类型范围");
+        return null;
+    }
+    const raw: i128 = if (is_negated) -@as(i128, @intCast(parsed.value)) else @as(i128, @intCast(parsed.value));
     const res = value_mod.applyIntOverflow(raw, prim, ctx.policy, ctx.target, false);
     return switch (res) {
         .ok => |iv| .{ .int = iv },
@@ -328,7 +355,7 @@ fn evalBinary(
         const ri = rv.int;
         switch (b.op) {
             .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor => {
-                const op_tag: @TypeOf(.add) = switch (b.op) {
+                const op_tag: value_mod.IntBinaryOp = switch (b.op) {
                     .add => .add,
                     .sub => .sub,
                     .mul => .mul,
@@ -409,7 +436,12 @@ fn evalBinary(
 /// 求值显式基础数值类型转换 `Int8(x)`。
 fn evalTypeConv(ctx: *EvalContext, tc: *const common.TypeConvExpr) std.mem.Allocator.Error!?ConstValue {
     const target_prim: PrimKind = switch (tc.ty.*) {
-        .prim => |p| primFromHirPrim(p.kind),
+        .path => |pt| blk: {
+            if (pt.segments.len == 0) return null;
+            const last = pt.segments[pt.segments.len - 1].name;
+            if (last.is_raw) return null;
+            break :blk PrimKind.fromKeyword(last.text) orelse return null;
+        },
         else => return null,
     };
     const val = try evalExpr(ctx, tc.value, null) orelse return null;
@@ -451,43 +483,19 @@ fn emitEvalFail(ctx: *EvalContext, fail: value_mod.EvalFail, range: common.TextR
     }
 }
 
-/// 将 HIR 的 `common.PrimTypeKind` 映射为 `ids.PrimKind`。
-fn primFromHirPrim(k: common.PrimTypeKind) PrimKind {
-    return switch (k) {
-        .int8 => .int8,
-        .int16 => .int16,
-        .int32 => .int32,
-        .int64 => .int64,
-        .int_native => .int_native,
-        .uint8 => .uint8,
-        .uint16 => .uint16,
-        .uint32 => .uint32,
-        .uint64 => .uint64,
-        .uint_native => .uint_native,
-        .float16 => .float16,
-        .float32 => .float32,
-        .float64 => .float64,
-        .rune => .rune,
-        .bool_ => .bool_,
-        .unit => .unit,
-        .nothing => .nothing,
-        .cstring => .cstring,
-    };
-}
-
 test "evalExpr 检测常量除零、算术溢出与移位越界" {
     const gpa = std.testing.allocator;
     var ctx: EvalContext = .{ .allocator = gpa };
     defer ctx.deinit();
 
-    const lhs_e: common.HirExpr = .{ .int_lit = .{ .id = common.HirId.fromIndex(1), .text = "10", .suffix = .i8, .range = common.TextRange.empty } };
-    const zero_e: common.HirExpr = .{ .int_lit = .{ .id = common.HirId.fromIndex(2), .text = "0", .suffix = .i8, .range = common.TextRange.empty } };
+    const lhs_e: common.HirExpr = .{ .int_lit = .{ .id = common.HirId.fromIndex(1), .text = "10", .suffix = .i8, .range = common.TextRange.zero } };
+    const zero_e: common.HirExpr = .{ .int_lit = .{ .id = common.HirId.fromIndex(2), .text = "0", .suffix = .i8, .range = common.TextRange.zero } };
     const div_e: common.HirExpr = .{ .binary = .{
         .id = common.HirId.fromIndex(3),
         .op = .div,
         .lhs = &lhs_e,
         .rhs = &zero_e,
-        .range = common.TextRange.empty,
+        .range = common.TextRange.zero,
     } };
     try std.testing.expectEqual(@as(?ConstValue, null), try evalExpr(&ctx, &div_e, null));
     try std.testing.expectEqual(@as(usize, 1), ctx.diags.items.len);

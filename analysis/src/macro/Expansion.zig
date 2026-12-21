@@ -301,6 +301,8 @@ pub const RequestContext = struct {
     tree: common.SyntaxTree,
     /// 该文件句柄。
     file: common.FileId,
+    /// 词法特性表，用于补词法分析字符串插值内的宏调用区间。
+    lexer_features: common.features.PartTable = common.features.default_lexer_table,
 };
 
 /// 把根调用点转换成提供方请求。
@@ -338,6 +340,8 @@ pub fn buildRequest(
 
     return .{
         .file_id = file.index,
+        .source_package = builtin.package,
+        .source_file = builtin.file,
         .root = .{
             .name = try macroFullName(alloc, root.call),
             .package = macro_package,
@@ -346,8 +350,8 @@ pub fn buildRequest(
             .has_bang = root.call.has_bang,
             .has_paren_input = root.call.has_parenthesis,
             .has_attr = root.call.attributes != null,
-            .attr_tokens = try expandBuiltinAttrs(alloc, try wireTokens(alloc, ctx, root.call.attributes), builtin),
-            .input_tokens = try wireTokens(alloc, ctx, root.call.input),
+            .attr_tokens = try expandBuiltinAttrs(alloc, try wireTokens(alloc, ctx, root.call.attributes, true, true), builtin),
+            .input_tokens = try wireTokens(alloc, ctx, root.call.input, false, root.call.has_parenthesis),
             .parents = parent_slice,
             .position = root.position,
             // 带括号的宏调用不按语法位置推导作用域：编译器在 `GetMacroScopeKind` 里对
@@ -356,6 +360,8 @@ pub fn buildRequest(
             .scope = if (root.call.has_parenthesis) .unknown else resolveCallScope(ctx.tree, root.range.start),
             .begin = try wirePosition(ctx, root.range.start),
             .end = try wirePosition(ctx, root.range.end),
+            .symbol_name = root.call.path[root.call.path.len - 1].text,
+            .adaptive_product = isAdaptiveProductCall(ctx.tree, root.range.start),
         },
         .bindings = bindings,
     };
@@ -373,6 +379,39 @@ fn wirePosition(ctx: RequestContext, offset: u32) BuildError!provider.Position {
 /// `class_body`/`struct_body`/`interface_body`/`extend_body`/`enum_body` 直接给出同名作用域，
 /// `prop_decl` 与属性访问器给出 `prop_member`，`primary_ctor_decl` 给出 `primary_ctor`，
 /// 可调用声明的语句块给出 `func_body`；路径上没有受支持节点时为 `top_level`。
+/// 判定偏移处的宏调用产物是否按声明/表达式自适应解析。
+///
+/// 编译器 `ParseExprOrDecl` 对块内语句位置的宏调用创建 `MacroExpandExpr` 并把
+/// `invocation.scope` 保留为 `ScopeKind`（`ParseNodes` 因此按首个 token 选择声明或表达式），
+/// 项目解析器把无括号语句宏记作 `macro_expand_decl`，同样落在语句块 `stmt_list` 下；
+/// 位于初始化器、实参等值位置或顶层/成员声明位置的宏调用保持严格类别。
+fn isAdaptiveProductCall(tree: common.SyntaxTree, offset: u32) bool {
+    if (offset > tree.textLen()) return false;
+    var node = tree.tree.root;
+    var node_start: u32 = 0;
+    while (true) {
+        const children = node.children();
+        var cur = node_start;
+        var next: ?*const common.GreenNode = null;
+        var next_start: u32 = 0;
+        for (children, 0..) |child, i| {
+            const child_end = cur + child.text_len;
+            const is_last = i + 1 == children.len;
+            if ((offset >= cur and offset < child_end) or (is_last and offset == child_end)) {
+                next = child;
+                next_start = cur;
+                break;
+            }
+            cur = child_end;
+        }
+        const child = next orelse return false;
+        if (child.kind == .macro_expand_expr) return node.kind == .expression_statement;
+        if (child.kind == .macro_expand_decl) return node.kind == .stmt_list;
+        node = child;
+        node_start = next_start;
+    }
+}
+
 pub fn resolveCallScope(tree: common.SyntaxTree, offset: u32) provider.CallScope {
     if (offset > tree.textLen()) return .unknown;
 
@@ -652,27 +691,49 @@ fn wireTokens(
     alloc: std.mem.Allocator,
     ctx: RequestContext,
     range: ?common.TextRange,
+    is_attr: bool,
+    strip_delimiters: bool,
 ) BuildError![]const provider.WireToken {
     const r = range orelse return &.{};
     const text = ctx.text;
     const tokens = ctx.tokens;
     if (r.start > r.end or r.end > text.len) return error.InvalidPosition;
-    if (tokens.len == 0) return &.{};
+    if (tokens.len == 0) return wireTokensFromSlice(alloc, ctx, r, is_attr, strip_delimiters);
 
     var lo = lowerBoundToken(tokens, r.start);
     var hi = lo;
     while (hi < tokens.len and tokens[hi].span.end <= r.end) : (hi += 1) {}
-    if (lo < hi and isOpenBracket(tokens[lo].tag)) lo += 1;
-    if (hi > lo and isCloseBracket(tokens[hi - 1].tag)) hi -= 1;
+    if (lo == hi) {
+        // 字符串插值里的宏调用位于外层字符串字面量词法单元内部，文件词法单元表里没有
+        // 对应 token；对调用区间切片重新词法分析后再走同一转换。
+        return wireTokensFromSlice(alloc, ctx, r, is_attr, strip_delimiters);
+    }
+    if (strip_delimiters) {
+        if (lo < hi and isOpenBracket(tokens[lo].tag)) lo += 1;
+        if (hi > lo and isCloseBracket(tokens[hi - 1].tag)) hi -= 1;
+    }
 
     // 字面量必须送正文：仓颉侧 `tokenToString` 会补回定界符，送原文会得到双重引号。
-    const out = try alloc.alloc(provider.WireToken, hi - lo);
-    for (tokens[lo..hi], 0..) |tok, i| {
+    // 同时对应编译器 `ParseMacroCallEscapeTokens`：属性里的 `\[`/`\]` 与输入里的 `\(`/`\)`
+    // 丢掉反斜杠保留括号；`\@`/`\@!` 保留反斜杠与 `@` 交给 `PreprocessTokens` 处理。
+    var out: std.ArrayListUnmanaged(provider.WireToken) = .empty;
+    var i = lo;
+    while (i < hi) : (i += 1) {
+        const tok = tokens[i];
         const value = common.token.value(text, tok);
+        if (tok.tag == .illegal and std.mem.eql(u8, value.text, "\\") and i + 1 < hi) {
+            const next = tokens[i + 1];
+            const adjacent = tok.span.end == next.span.start;
+            const bracket_escape = if (is_attr)
+                (next.tag == .l_square or next.tag == .r_square)
+            else
+                (next.tag == .l_paren or next.tag == .r_paren);
+            if (adjacent and bracket_escape) continue;
+        }
         // 全链路统一 1 基：行列器返回 0 基，这里加 1；`macro-rt` 只在 token 没有位置时
         // 才用片段自身坐标补位，不会重复加。
         const pos = try ctx.line_index.positionOf(ctx.index_alloc, text, tok.span.start);
-        out[i] = .{
+        try out.append(alloc, .{
             .tag = tok.tag,
             .value = value.text,
             .file_id = ctx.file.index,
@@ -680,9 +741,69 @@ fn wireTokens(
             .column = @intCast(pos.column + 1),
             .is_single_quote = value.is_single_quote,
             .delimiter_num = value.delimiter_num,
-        };
+        });
     }
-    return out;
+    return out.toOwnedSlice(alloc);
+}
+
+/// 对调用区间文本重新词法分析并转换为线上词法单元。
+///
+/// 用于文件词法单元表不覆盖的区间（典型是字符串插值 `${@M(...)}` 内部）。token 区间
+/// 平移回调用点文件的绝对偏移，行列换算与词法单元值提取因此与常规路径一致。
+/// 返回切片由 `alloc` 分配，调用方负责释放。
+fn wireTokensFromSlice(
+    alloc: std.mem.Allocator,
+    ctx: RequestContext,
+    r: common.TextRange,
+    is_attr: bool,
+    strip_delimiters: bool,
+) BuildError![]const provider.WireToken {
+    const text = ctx.text;
+    if (r.start >= r.end or r.end > text.len) return &.{};
+    const slice = text[r.start..r.end];
+    var lex = frontend.lexer.Lexer.newWithTable(slice, ctx.lexer_features) catch return error.InvalidPosition;
+    var local_tokens: std.ArrayListUnmanaged(common.Token) = .empty;
+    defer local_tokens.deinit(alloc);
+    while (true) {
+        const tok = lex.gen() catch return error.InvalidPosition;
+        if (tok.tag == .end) break;
+        local_tokens.append(alloc, .{
+            .tag = tok.tag,
+            .span = .{ .start = r.start + tok.span.start, .end = r.start + tok.span.end },
+        }) catch return error.OutOfMemory;
+    }
+    var lo: usize = 0;
+    var hi = local_tokens.items.len;
+    if (strip_delimiters) {
+        if (lo < hi and isOpenBracket(local_tokens.items[lo].tag)) lo += 1;
+        if (hi > lo and isCloseBracket(local_tokens.items[hi - 1].tag)) hi -= 1;
+    }
+    var out: std.ArrayListUnmanaged(provider.WireToken) = .empty;
+    var i = lo;
+    while (i < hi) : (i += 1) {
+        const tok = local_tokens.items[i];
+        const value = common.token.value(text, tok);
+        if (tok.tag == .illegal and std.mem.eql(u8, value.text, "\\") and i + 1 < hi) {
+            const next = local_tokens.items[i + 1];
+            const adjacent = tok.span.end == next.span.start;
+            const bracket_escape = if (is_attr)
+                (next.tag == .l_square or next.tag == .r_square)
+            else
+                (next.tag == .l_paren or next.tag == .r_paren);
+            if (adjacent and bracket_escape) continue;
+        }
+        const pos = try ctx.line_index.positionOf(ctx.index_alloc, text, tok.span.start);
+        try out.append(alloc, .{
+            .tag = tok.tag,
+            .value = value.text,
+            .file_id = ctx.file.index,
+            .line = @intCast(pos.line + 1),
+            .column = @intCast(pos.column + 1),
+            .is_single_quote = value.is_single_quote,
+            .delimiter_num = value.delimiter_num,
+        });
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 /// 把属性词法单元里的内置宏调用替换成字面量词法单元。

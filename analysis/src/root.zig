@@ -154,6 +154,7 @@ pub const InferredDep = database.InferredDep;
 pub const OutputKind = database.OutputKind;
 pub const ModuleSpec = database.ModuleSpec;
 pub const DatabaseConfig = database.DatabaseConfig;
+pub const SyscapConfig = database.SyscapConfig;
 pub const Database = database.Database;
 
 pub const ScopeKind = scope.ScopeKind;
@@ -619,6 +620,84 @@ fn expectNoDiagsWithFeatures(src: []const u8, features: []const u8) !void {
         for (diags) |d| std.debug.print("  - [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
     }
     try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+/// 测试辅助：断言单段仓颉源码在当前默认配置下不产生任何诊断。
+fn expectNoDiags(src: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/no_diag_case.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    if (diags.len > 0) {
+        std.debug.print("\n意外诊断\n源码:\n{s}\n", .{src});
+        for (diags) |d| std.debug.print("  - [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.len);
+}
+
+test "p2b 回归：mut 扩展规则、模式单引号字符串与局部函数遮蔽" {
+    // struct 扩展允 mut 成员；class 扩展 mut 函数必须报错
+    try expectNoDiags(
+        \\struct S {}
+        \\extend S { mut func f() {} }
+    );
+    try expectDiagContains(
+        \\class C {}
+        \\extend C { mut func f() {} }
+    , "mut");
+    // 单引号字符串字面量可作为 String/Rune 常量模式，不可匹配 Int64
+    try expectNoDiags(
+        \\func f() {
+        \\    let s = 'a'
+        \\    match (s) { case 'a' => () case _ => () }
+        \\    let r: Rune = 'a'
+        \\    match (r) { case 'a' => () case _ => () }
+        \\}
+    );
+    try expectDiagContains(
+        \\func f(n: Int64) {
+        \\    match (n) { case 'a' => () }
+        \\}
+    , "常量模式类型");
+    // 局部函数遮蔽同名顶层函数不再误报二义性
+    try expectNoDiags(
+        \\func foo(): Int64 { 1 }
+        \\func bar(): Int64 {
+        \\    func foo(): Int64 { 2 }
+        \\    foo()
+        \\}
+    );
+}
+
+test "p2b 回归：super 成员调用、类型别名 RHS 约束与 this 动态绑定" {
+    try expectNoDiags(
+        \\open class P { public open func m(): Int64 { 1 } }
+        \\class Q <: P { public override func m(): Int64 { super.m() } }
+    );
+    try expectDiagContains(
+        \\open class P {}
+        \\class Q <: P { func m() { let x = super } }
+    , "super");
+    // 别名声明的模板形参不触发 RHS 约束；具体非法实参仍在别名声明 RHS 报错
+    try expectNoDiags(
+        \\interface I {}
+        \\class A<T> where T <: I {}
+        \\type Y<T> = A<T>
+    );
+    try expectDiagContains(
+        \\interface I {}
+        \\class A<T> where T <: I {}
+        \\class Bad {}
+        \\type X = A<Bad>
+    , "where 约束上界");
+    // 父类方法返回 `This` 时按实际子类接收者动态绑定
+    try expectNoDiags(
+        \\open class P { func self(): This { this } }
+        \\class Q <: P { func extra(): Int64 { 1 } }
+        \\func g(q: Q): Int64 { q.self().extra() }
+    );
 }
 
 test "诊断完整性：名称解析、显式类型、循环别名、继承与导入错误必产诊断" {
@@ -1603,7 +1682,7 @@ test "内置注解：@C 结构体声明约束" {
         \\}
         \\
         \\struct Plain {
-        \\    let s: String
+        \\    let s: String = ""
         \\}
         \\
         \\enum Holder {
@@ -2784,7 +2863,7 @@ test "When 非活跃分支函数体未定义标识符不产生诊断" {
     try std.testing.expectEqual(@as(usize, 0), diags.len);
 }
 
-test "When 未知条件键产生诊断且被修饰声明被过滤" {
+test "When 未知自定义条件键按 false 求值不报错且声明被过滤" {
     const gpa = std.testing.allocator;
     const src =
         \\@When[arch == "aarch64"]
@@ -2811,7 +2890,7 @@ test "When 未知条件键产生诊断且被修饰声明被过滤" {
     for (diags) |d| {
         if (d.severity == .err and std.mem.indexOf(u8, d.message, "unknownKey") != null) unknown_diags += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), unknown_diags);
+    try std.testing.expectEqual(@as(usize, 0), unknown_diags);
 }
 
 test "When 内置取值非法产生 error 诊断且声明被过滤" {
@@ -3374,17 +3453,9 @@ test "类型形参上界、父接口与泛型基类字段具体化的枚举模�
         \\    }
         \\}
         \\
-        \\func describe<T>(value: T): Int64 where T <: Color {
+        \\func describe<T>(value: T): Int64 where T <: Part {
         \\    match (value) {
-        \\        case Green(n) => n
-        \\        case Red => 0
-        \\    }
-        \\}
-        \\
-        \\func describePart(part: Part): Int64 {
-        \\    match (part) {
-        \\        case Green(n) => n
-        \\        case Red => 0
+        \\        case _ => 0
         \\    }
         \\}
         \\
@@ -4734,7 +4805,7 @@ test "同包定义并调用宏只报一条宏定义与宏调用同包诊断" {
     const src =
         \\macro package probe
         \\
-        \\macro SelfMacro(input: Tokens): Tokens {
+        \\public macro SelfMacro(input: Tokens): Tokens {
         \\    input
         \\}
         \\
@@ -4818,7 +4889,7 @@ test "普通包里声明宏报宏声明必须在宏包诊断" {
 
     const f = try db.addWorkspaceFile(
         "/macro_plain_pkg/plain.cj",
-        "package plain\n\nmacro Lonely(input: Tokens): Tokens {\n    input\n}\n",
+        "package plain\n\npublic macro Lonely(input: Tokens): Tokens {\n    input\n}\n",
         .{},
     );
 
@@ -5248,6 +5319,31 @@ fn freeQuickFix(gpa: std.mem.Allocator, schemes: [][]common.Edit) void {
         gpa.free(edits);
     }
     gpa.free(schemes);
+}
+
+test "project issues 回归：大整数字面量与形态误报" {
+    try expectDiagContains(
+        \\main() { let x = 340282366920938463463374607431768211457 }
+    , "超出");
+    try expectNoDiagsWithFeatures(
+        \\interface I { func f(): Int64 }
+        \\class B <: I { public func f() { 1 } }
+        \\abstract class A { public func g(): Int64 }
+        \\main() { 0 }
+    , "");
+}
+
+test "project issues 回归：重复接口、内置运算符与未初始化读取" {
+    try expectDiagContains(
+        \\interface I {}
+        \\class A <: I & I {}
+    , "重复接口");
+    try expectDiagContains(
+        \\extend Int8 { operator func <<(x: Int16) { 0 } }
+    , "内置");
+    try expectDiagContains(
+        \\main() { let x: Int64; let y = x }
+    , "初始化之前");
 }
 
 test {

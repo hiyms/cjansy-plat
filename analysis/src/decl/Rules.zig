@@ -133,9 +133,9 @@ fn allowedEntry(kind: DefKind, scope: DeclScope) AllowedEntry {
             .top_level => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .unsafe, .const_, .common, .specific }) },
             .class_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .open, .override, .redef, .unsafe, .operator, .const_, .common, .specific }) },
             .abstract_class_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .open, .abstract, .override, .redef, .unsafe, .operator, .const_, .common, .specific }) },
-            .interface_body => .{ .set = maskOf(&.{ .public, .static, .open, .abstract, .mut, .unsafe, .operator, .const_, .common, .specific }) },
-            .struct_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .mut, .unsafe, .operator, .const_, .common, .specific }) },
-            .enum_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .unsafe, .operator, .const_, .common, .specific }) },
+            .interface_body => .{ .set = maskOf(&.{ .public, .static, .open, .abstract, .override, .redef, .mut, .unsafe, .operator, .const_, .common, .specific }) },
+            .struct_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .override, .redef, .mut, .unsafe, .operator, .const_, .common, .specific }) },
+            .enum_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .override, .redef, .unsafe, .operator, .const_, .common, .specific }) },
             .extend_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .mut, .unsafe, .operator, .const_, .common, .specific }) },
             .foreign_body => .{ .set = maskOf(&.{.unsafe}) },
             .local_block => .{ .set = maskOf(&.{ .unsafe, .const_ }) },
@@ -150,8 +150,8 @@ fn allowedEntry(kind: DefKind, scope: DeclScope) AllowedEntry {
         .prop => switch (scope) {
             .class_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .open, .override, .redef, .mut, .common, .specific }) },
             .abstract_class_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .open, .abstract, .override, .redef, .mut, .common, .specific }) },
-            .interface_body => .{ .set = maskOf(&.{ .public, .static, .open, .abstract, .mut, .common, .specific }) },
-            .struct_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .mut, .common, .specific }) },
+            .interface_body => .{ .set = maskOf(&.{ .public, .static, .open, .abstract, .override, .redef, .mut, .common, .specific }) },
+            .struct_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .override, .redef, .mut, .common, .specific }) },
             .enum_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .common, .specific }) },
             .extend_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .mut, .common, .specific }) },
             else => .empty,
@@ -310,11 +310,12 @@ pub fn conflicts(kind: DefKind, scope: DeclScope, mod: Modifier) ModifierMask {
             switch (mod) {
                 .static => {
                     mask = mask.unionWith(top_visibility);
-                    mask.insert(.const_);
                 },
-                .public, .private, .protected, .internal, .const_ => {
+                .public, .private, .protected, .internal => {
                     mask.insert(.static);
                 },
+                // cjc AGGREGATE_BODY_INIT_MODIFIERS 允许 `const static init`，`const` 与 `static` 不互斥。
+                .const_ => {},
                 else => {},
             }
         },
@@ -335,7 +336,6 @@ pub fn redundant(kind: DefKind, scope: DeclScope, mod: Modifier) ?RedundantRule 
             else => null,
         },
         .interface => switch (mod) {
-            .open => .{ .always = true },
             .public => .{ .implied_by = maskOf(&.{.sealed}) },
             else => null,
         },

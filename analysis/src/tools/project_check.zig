@@ -37,6 +37,9 @@ const usage =
     \\  --error-count-limit <all|n>       最多打印的 error 诊断条数（all 表示不限制）
     \\  --diagnostic-format <text|json>   诊断输出格式，默认 text
     \\  --experimental                    开启实验特性对应的 feature 组（不含 CJMP）
+    \\  -g / --debug                      开启调试模式（对应 @When[debug]）
+    \\  --no-prelude                      禁用隐式 std.core 预导入
+    \\  --entry-file <路径>               入口 main 检查限定的源文件，可重复
     \\  -Woff <组>                        关闭指定告警组，可重复
     \\  --features <列表>                 启用的 feature，逗号分隔，整份列表替代默认表
     \\
@@ -64,6 +67,11 @@ const Options = struct {
     max_err: ?usize = 200,
     diag_format: DiagFormat = .text,
     experimental: bool = false,
+    no_prelude: bool = false,
+    /// 调试模式取值；`null` 表示未显式指定（默认 false）。
+    debug: ?bool = null,
+    /// 入口 main 存在性检查限定的源文件路径。
+    entry_files: std.ArrayListUnmanaged([]const u8) = .empty,
     woff: std.ArrayListUnmanaged([]const u8) = .empty,
     /// 原始 feature 启用表文本（逗号分隔）；为 `null` 时使用默认表。
     features: ?[]const u8 = null,
@@ -176,7 +184,7 @@ fn parseMacroLib(gpa: std.mem.Allocator, spec: []const u8) !native.MacroLibEntry
 /// 解析 `key=value` 形式的 `--cfg` 参数；允许逗号分隔多组键值。
 fn parseCfgArg(
     gpa: std.mem.Allocator,
-    list: *std.ArrayListUnmanaged(analysis.platform.when_config.CustomKey),
+    opts: *Options,
     raw: []const u8,
 ) !void {
     var it = std.mem.splitScalar(u8, raw, ',');
@@ -187,12 +195,16 @@ fn parseCfgArg(
             const key = std.mem.trim(u8, trimmed[0..eq], " \t");
             const val = std.mem.trim(u8, trimmed[eq + 1 ..], " \t\"");
             if (key.len == 0) continue;
-            try list.append(gpa, .{
+            if (std.mem.eql(u8, key, "debug")) {
+                opts.debug = std.mem.eql(u8, val, "true") or std.mem.eql(u8, val, "1");
+                continue;
+            }
+            try opts.cfgs.append(gpa, .{
                 .name = try gpa.dupe(u8, key),
                 .value = try gpa.dupe(u8, val),
             });
         } else {
-            try list.append(gpa, .{
+            try opts.cfgs.append(gpa, .{
                 .name = try gpa.dupe(u8, trimmed),
                 .value = try gpa.dupe(u8, "true"),
             });
@@ -264,9 +276,11 @@ fn parseArgs(gpa: std.mem.Allocator, io: Io, args: anytype) !Options {
             opts.output_kind = .macro_pkg;
         } else if (std.mem.eql(u8, arg, "--cfg")) {
             const value = args.next() orelse return error.MissingValue;
-            try parseCfgArg(gpa, &opts.cfgs, value);
+            try parseCfgArg(gpa, &opts, value);
         } else if (optEqValue(arg, "--cfg=")) |value| {
-            try parseCfgArg(gpa, &opts.cfgs, value);
+            try parseCfgArg(gpa, &opts, value);
+        } else if (std.mem.eql(u8, arg, "-g") or std.mem.eql(u8, arg, "--debug")) {
+            opts.debug = true;
         } else if (std.mem.eql(u8, arg, "--precompiled")) {
             const value = args.next() orelse return error.MissingValue;
             try opts.precompiled.append(gpa, try gpa.dupe(u8, value));
@@ -308,6 +322,13 @@ fn parseArgs(gpa: std.mem.Allocator, io: Io, args: anytype) !Options {
             opts.diag_format = try parseDiagFormat(value);
         } else if (std.mem.eql(u8, arg, "--experimental")) {
             opts.experimental = true;
+        } else if (std.mem.eql(u8, arg, "--no-prelude")) {
+            opts.no_prelude = true;
+        } else if (std.mem.eql(u8, arg, "--entry-file")) {
+            const value = args.next() orelse return error.MissingValue;
+            try opts.entry_files.append(gpa, try gpa.dupe(u8, value));
+        } else if (optEqValue(arg, "--entry-file=")) |value| {
+            try opts.entry_files.append(gpa, try gpa.dupe(u8, value));
         } else if (std.mem.eql(u8, arg, "-Woff")) {
             const value = args.next() orelse return error.MissingValue;
             try opts.woff.append(gpa, try gpa.dupe(u8, value));
@@ -323,6 +344,66 @@ fn parseArgs(gpa: std.mem.Allocator, io: Io, args: anytype) !Options {
     }
     if (opts.roots.items.len == 0) return error.MissingRoot;
     return opts;
+}
+
+/// 从首个源码目录或当前工作目录读取默认 `cfg.toml`，将其中的自定义键值对加入 `opts.cfgs`。
+fn loadDefaultCfgToml(gpa: std.mem.Allocator, io: Io, opts: *Options) !void {
+    var content: ?[]const u8 = null;
+    if (opts.roots.items.len > 0) {
+        const path = try std.fmt.allocPrint(gpa, "{s}/cfg.toml", .{opts.roots.items[0]});
+        content = Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1024 * 1024)) catch null;
+    }
+    if (content == null) {
+        content = Io.Dir.cwd().readFileAlloc(io, "cfg.toml", gpa, .limited(1024 * 1024)) catch null;
+    }
+    const text = content orelse return;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |raw_line| {
+        var line = std.mem.trim(u8, raw_line, " \t\r");
+        // 截断引号外的 `#` 注释。
+        var in_quote = false;
+        var esc = false;
+        var cut: usize = line.len;
+        for (line, 0..) |ch, idx| {
+            if (esc) {
+                esc = false;
+                continue;
+            }
+            if (ch == '\\') {
+                esc = true;
+                continue;
+            }
+            if (ch == '"') {
+                in_quote = !in_quote;
+                continue;
+            }
+            if (ch == '#' and !in_quote) {
+                cut = idx;
+                break;
+            }
+        }
+        line = std.mem.trim(u8, line[0..cut], " \t");
+        if (line.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        var val = std.mem.trim(u8, line[eq + 1 ..], " \t");
+        if (key.len == 0 or val.len < 2 or val[0] != '"' or val[val.len - 1] != '"') continue;
+        val = val[1 .. val.len - 1];
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        var i: usize = 0;
+        while (i < val.len) : (i += 1) {
+            if (val[i] == '\\' and i + 1 < val.len and val[i + 1] == '"') {
+                try out.append(gpa, '"');
+                i += 1;
+            } else {
+                try out.append(gpa, val[i]);
+            }
+        }
+        try opts.cfgs.append(gpa, .{
+            .name = try gpa.dupe(u8, key),
+            .value = try out.toOwnedSlice(gpa),
+        });
+    }
 }
 
 /// 判定告警是否被 `-Woff` 列表屏蔽。
@@ -358,6 +439,91 @@ fn writeJsonString(writer: anytype, s: []const u8) !void {
     try writer.writeByte('"');
 }
 
+/// 判定字符串列表是否包含指定值。
+fn stringListContains(items: []const []const u8, value: []const u8) bool {
+    for (items) |item| {
+        if (std.mem.eql(u8, item, value)) return true;
+    }
+    return false;
+}
+
+/// 向字符串列表追加不重复的值。
+fn appendStringUnique(alloc: std.mem.Allocator, list: *std.ArrayListUnmanaged([]const u8), value: []const u8) !void {
+    if (stringListContains(list.items, value)) return;
+    try list.append(alloc, value);
+}
+
+/// 读取单个设备 syscap JSON 文件中的 `SysCaps` 数组。
+fn readSyscapFile(alloc: std.mem.Allocator, io: Io, path: []const u8) ![]const []const u8 {
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024 * 1024));
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{});
+    if (value != .object) return &.{};
+    const caps = value.object.get("SysCaps") orelse return &.{};
+    if (caps != .array) return &.{};
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (caps.array.items) |item| {
+        if (item != .string) continue;
+        try appendStringUnique(alloc, &out, item.string);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// 解析 `APILevel_syscap` 配置，计算各设备 syscap 交集与并集。
+///
+/// 未配置 `APILevel_syscap` 时返回未启用配置；配置存在但 JSON 结构不符或字段缺失时返回
+/// `error.InvalidSyscapConfig`。`Modules` 下的全部模块按迭代顺序遍历，设备与 syscap
+/// 去重后保持稳定顺序。
+fn parseSyscapConfig(alloc: std.mem.Allocator, io: Io, cfgs: []const analysis.platform.when_config.CustomKey) !analysis.SyscapConfig {
+    var config_path: ?[]const u8 = null;
+    for (cfgs) |entry| {
+        if (std.mem.eql(u8, entry.name, "APILevel_syscap")) config_path = entry.value;
+    }
+    const path = config_path orelse return .{};
+    const text = try Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024 * 1024));
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, alloc, text, .{});
+    if (root != .object) return error.InvalidSyscapConfig;
+    const modules = root.object.get("Modules") orelse return error.InvalidSyscapConfig;
+    if (modules != .object or modules.object.count() == 0) return error.InvalidSyscapConfig;
+
+    var devices: std.ArrayListUnmanaged([]const []const u8) = .empty;
+    var all_caps: std.ArrayListUnmanaged([]const u8) = .empty;
+    var module_it = modules.object.iterator();
+    while (module_it.next()) |module_entry| {
+        if (module_entry.value_ptr.* != .object) return error.InvalidSyscapConfig;
+        const device_caps = module_entry.value_ptr.object.get("deviceSysCap") orelse return error.InvalidSyscapConfig;
+        if (device_caps != .object) return error.InvalidSyscapConfig;
+
+        var dev_it = device_caps.object.iterator();
+        while (dev_it.next()) |entry| {
+            if (entry.value_ptr.* != .array) continue;
+            var dev_caps: std.ArrayListUnmanaged([]const u8) = .empty;
+            for (entry.value_ptr.array.items) |item| {
+                if (item != .string) continue;
+                const file_caps = readSyscapFile(alloc, io, item.string) catch continue;
+                for (file_caps) |cap| {
+                    try appendStringUnique(alloc, &dev_caps, cap);
+                    try appendStringUnique(alloc, &all_caps, cap);
+                }
+            }
+            try devices.append(alloc, try dev_caps.toOwnedSlice(alloc));
+        }
+    }
+    var intersection: std.ArrayListUnmanaged([]const u8) = .empty;
+    if (devices.items.len > 0) {
+        outer: for (devices.items[0]) |cap| {
+            for (devices.items[1..]) |dev| {
+                if (!stringListContains(dev, cap)) continue :outer;
+            }
+            try appendStringUnique(alloc, &intersection, cap);
+        }
+    }
+    return .{
+        .enabled = all_caps.items.len > 0,
+        .intersection = try intersection.toOwnedSlice(alloc),
+        .union_set = try all_caps.toOwnedSlice(alloc),
+    };
+}
+
 /// 程序主入口。
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
@@ -370,7 +536,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var args = try init.minimal.args.iterateAllocator(run);
     _ = args.next();
-    const opts = try parseArgs(run, io, &args);
+    var opts = try parseArgs(run, io, &args);
 
     var feature_set: ?common.features.FeatureSet = null;
     if (opts.features) |list| {
@@ -395,15 +561,28 @@ pub fn main(init: std.process.Init) !u8 {
     var db_config: analysis.DatabaseConfig = .{};
     db_config.features = feature_set;
     db_config.compile_macro = opts.compile_macro;
+    db_config.target.implicit_prelude = !opts.no_prelude;
     db_config.module = .{
         .name = opts.module_name,
         .import_paths = opts.import_paths.items,
         .package = opts.package_filter,
         .output_kind = if (opts.compile_macro) .macro_pkg else opts.output_kind,
+        .check_entry = true,
+        .entry_files = opts.entry_files.items,
     };
     if (opts.cfgs.items.len > 0) {
         db_config.when.default.custom = opts.cfgs.items;
+        db_config.syscap = try parseSyscapConfig(run, io, opts.cfgs.items);
     }
+    // 未显式指定 `--cfg` 时，与 cjc 默认行为一致读取首个源码目录或当前目录下的 `cfg.toml`。
+    if (opts.cfgs.items.len == 0) {
+        try loadDefaultCfgToml(run, io, &opts);
+        if (opts.cfgs.items.len > 0) {
+            db_config.when.default.custom = opts.cfgs.items;
+            db_config.syscap = try parseSyscapConfig(run, io, opts.cfgs.items);
+        }
+    }
+    db_config.when.default.debug = opts.debug;
     if (!opts.compile_macro and opts.macro_libs.items.len > 0) {
         const runtime_lib = opts.runtime_lib orelse return error.MissingRuntimeLib;
         const worker = opts.worker orelse return error.MissingWorker;
@@ -631,7 +810,7 @@ fn packageNameMatches(db: *analysis.Database, pkg_id: analysis.PackageId, expect
     return pos == expected.len;
 }
 
-/// 路径是否命中排除列表。
+/// 路径是否命中排除子串列表。
 fn excluded(filters: []const []const u8, path: []const u8) bool {
     for (filters) |filter| {
         if (std.mem.indexOf(u8, path, filter) != null) return true;

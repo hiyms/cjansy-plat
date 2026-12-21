@@ -106,7 +106,7 @@ fn collectProductItems(
         const range = package_mod.unwrapMacroItem(item).range();
         for (substitutions) |sub| {
             if (sub.status != .expanded) continue;
-            if (range.start > sub.product_range.start or sub.product_range.end > range.end) continue;
+            if (range.start >= sub.product_range.end or sub.product_range.start >= range.end) continue;
             try items.append(alloc, common.ItemId.fromIndex(@intCast(index)));
             break;
         }
@@ -202,10 +202,6 @@ pub fn ensureExpansions(db: *Database, file: common.FileId) PlatformError!void {
     const src = db.source.get(file) orelse return error.InvalidFileId;
     const src_version = src.version;
     if (fs.expanded_version) |version| if (version == src_version) return;
-    if (db.config.compile_macro) {
-        fs.expanded_version = src_version;
-        return;
-    }
 
     const lowered = try db.lower(file);
     const item_count = lowered.hir_file.items.len;
@@ -213,6 +209,51 @@ pub fn ensureExpansions(db: *Database, file: common.FileId) PlatformError!void {
     var tmp_state = std.heap.ArenaAllocator.init(db.gpa);
     defer tmp_state.deinit();
     const tmp = tmp_state.allocator();
+
+    // `--compile-macro` 下宏调用不展开、不提交 worker，但属性 token 的转义/裸 `@`
+    // 校验仍按编译器 `CheckAttrTokens` 执行（`macro_expand_invalid_attr_tokens`）。
+    if (db.config.compile_macro) {
+        var compile_pending: std.ArrayListUnmanaged(PendingExpansion) = .empty;
+        var compile_groups = try expansion_mod.collectRootCalls(tmp, lowered);
+        compile_groups = try filterInactiveGroups(db, tmp, file, lowered, compile_groups);
+        for (compile_groups) |group| {
+            for (group.roots) |root| {
+                const attr_range = root.call.attributes orelse continue;
+                var diags: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
+                const source_text = db.fileContent(file) catch "";
+                for (fs.tokens, 0..) |tok, ti| {
+                    if (tok.span.end <= attr_range.start or tok.span.start >= attr_range.end) continue;
+                    if (tok.tag != .at and tok.tag != .at_excl) continue;
+                    if (ti > 0 and fs.tokens[ti - 1].tag == .illegal and
+                        std.mem.eql(u8, common.token.value(source_text, fs.tokens[ti - 1]).text, "\\") and
+                        fs.tokens[ti - 1].span.end == tok.span.start) continue;
+                    try diags.append(tmp, .{
+                        .file = file,
+                        .range = .{ .start = tok.span.start, .end = tok.span.end },
+                        .severity = .err,
+                        .source = .name_res,
+                        .message = "macro attributes contain an unescaped `@`",
+                    });
+                    break;
+                }
+                if (diags.items.len == 0) continue;
+                try compile_pending.append(tmp, .{
+                    .caller_item = group.caller_item,
+                    .unsupported = true,
+                    .substitutions = &.{},
+                    .diagnostics = diags.items,
+                    .macro_name = try expansion_mod.macroFullName(tmp, root.call),
+                    .call_range = root.range,
+                });
+            }
+        }
+        if (compile_pending.items.len == 0) {
+            fs.expanded_version = src_version;
+            return;
+        }
+        try rebuildExpansions(db, file, fs, src_version, item_count, compile_pending.items, &.{});
+        return;
+    }
 
     // 展开过程中会创建合成源，`Source` 的槽位数组可能重新分配，槽位内部的 `File`
     // 随之搬家。文本与行号索引先复制到临时池，避免继续解引用旧指针。
@@ -450,7 +491,7 @@ fn resolveMacroCallsForExpansion(
                 .expect_attributed => res.result = .expect_attributed,
                 .expect_plain => res.result = .expect_plain,
                 .not_found => {
-                    if (call.position != .expr and !call.call.has_parenthesis) {
+                    if (!call.call.has_parenthesis) {
                         const is_same_pkg_anno = path.len == 1 and anno_names.contains(path[0].text);
                         if (is_same_pkg_anno or resolver.isCustomAnnotation(call.call)) {
                             res.result = .custom_annotation;
@@ -573,7 +614,7 @@ fn buildGroupExpansion(
 
     var products: std.ArrayListUnmanaged(expansion_mod.RootProduct) = .empty;
     var diags: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
-    const bindings = try buildMacroBindings(db, tmp, resolutions, group.calls);
+    const bindings = try buildMacroBindings(db, tmp, ctx.file, resolutions, group.calls);
 
     // 准备阶段：不需要提供方的根在这里就产出结尾，其余根构造成请求。
     const preparations = try tmp.alloc(RootPreparation, group.roots.len);
@@ -707,9 +748,10 @@ fn prepareRoot(
         .index_alloc = db.gpa,
         .tree = ctx.tree,
         .file = ctx.file,
+        .lexer_features = db.lexer_features,
     };
     const builtin = try builtinValues(db, tmp, ctx, root.range.start);
-    const request = expansion_mod.buildRequest(tmp, request_ctx, macro_package, root, group.calls, bindings, builtin) catch {
+    var request = expansion_mod.buildRequest(tmp, request_ctx, macro_package, root, group.calls, bindings, builtin) catch {
         try diags.append(tmp, .{
             .file = ctx.file,
             .range = name_range,
@@ -719,6 +761,9 @@ fn prepareRoot(
         });
         return .{ .outcome = .{ .text = "", .status = .failed, .diagnostics = diags.items } };
     };
+    if (db.getDef(found)) |def_entry| {
+        request.root.symbol_name = db.strings.get(def_entry.name);
+    } else |_| {}
     return .{ .request = request };
 }
 
@@ -745,6 +790,13 @@ fn expandRequests(
         if (provider.vtable.expand_many) |expand_many| {
             const products = try tmp.alloc(macro_mod.Product, requests.len);
             expand_many(provider.ptr, db, requests, products) catch |err| {
+                if (err == error.MacroTerminated) {
+                    db.macro_terminated_cleanly = true;
+                    for (outcomes, roots) |*outcome, root| {
+                        outcome.* = try providerTerminatedOutcome(tmp, ctx, root);
+                    }
+                    return;
+                }
                 for (outcomes, roots) |*outcome, root| outcome.* = try providerFailureOutcome(tmp, ctx, root, err);
                 return;
             };
@@ -768,8 +820,13 @@ fn expandRequest(
     root: expansion_mod.RootCall,
     request: macro_mod.Request,
 ) PlatformError!RootOutcome {
-    const product = provider.vtable.expand(provider.ptr, db, request) catch |err|
+    const product = provider.vtable.expand(provider.ptr, db, request) catch |err| {
+        if (err == error.MacroTerminated) {
+            db.macro_terminated_cleanly = true;
+            return providerTerminatedOutcome(tmp, ctx, root);
+        }
         return providerFailureOutcome(tmp, ctx, root, err);
+    };
     return productToOutcome(db, tmp, ctx, root, product);
 }
 
@@ -789,6 +846,18 @@ fn providerFailureOutcome(
         .message = try std.fmt.allocPrint(tmp, "宏展开失败：{s}", .{@errorName(err)}),
     });
     return .{ .text = "", .status = .failed, .diagnostics = diags.items };
+}
+
+/// 宏体主动结束执行进程时一个根的产物：不产生诊断，也不替换调用点文本。
+fn providerTerminatedOutcome(
+    tmp: std.mem.Allocator,
+    ctx: ExpansionContext,
+    root: expansion_mod.RootCall,
+) PlatformError!RootOutcome {
+    _ = tmp;
+    _ = ctx;
+    _ = root;
+    return .{ .text = "", .status = .failed, .diagnostics = &.{} };
 }
 
 /// 一个根的 provider 产物转换成根产物：向下传递该根的展开状态、失败原因与宏体诊断。
@@ -981,19 +1050,40 @@ fn positionRange(
 fn buildMacroBindings(
     db: *Database,
     tmp: std.mem.Allocator,
+    file: common.FileId,
     resolutions: []const file_state_mod.MacroCallResolution,
     calls: []const expansion_mod.RootCall,
 ) PlatformError![]const macro_mod.MacroBinding {
     var out: std.ArrayListUnmanaged(macro_mod.MacroBinding) = .empty;
+    var resolver = try file_resolve_mod.MacroResolver.init(db, tmp, file);
+    defer resolver.deinit(db.gpa);
+    try resolver.collectVisibleBindings(tmp, &out);
     for (calls) |call| {
         const resolution = findResolution(resolutions, .{ .item = call.caller_item, .hir = call.hir }) orelse continue;
         const found = switch (resolution.result) {
             .found => |def| def,
             else => continue,
         };
-        try out.append(tmp, .{
-            .name = try expansion_mod.macroFullName(tmp, call.call),
-            .package = try db.packageFullName(tmp, found.pkg),
+        const entry = db.getDef(found) catch continue;
+        const symbol_name = db.strings.get(entry.name);
+        const package_name = try db.packageFullName(tmp, found.pkg);
+        const full_name = try expansion_mod.macroFullName(tmp, call.call);
+        var exists = false;
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing.name, full_name) and
+                std.mem.eql(u8, existing.package, package_name) and
+                std.mem.eql(u8, existing.symbol_name, symbol_name) and
+                existing.parameter_count == entry.macro_params)
+            {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) try out.append(tmp, .{
+            .name = full_name,
+            .package = package_name,
+            .symbol_name = symbol_name,
+            .parameter_count = entry.macro_params,
         });
     }
     return out.items;
@@ -1029,6 +1119,8 @@ fn rebuildExpansions(
     var tmp_state = std.heap.ArenaAllocator.init(db.gpa);
     defer tmp_state.deinit();
     const tmp = tmp_state.allocator();
+    var anno_names = try @import("../resolve/package.zig").collectPackageAnnotationNames(db, tmp, pkg);
+    defer anno_names.deinit(tmp);
 
     const cloned_resolutions = try a.alloc(file_state_mod.MacroCallResolution, resolutions.len);
     @memcpy(cloned_resolutions, resolutions);
@@ -1059,7 +1151,7 @@ fn rebuildExpansions(
             _ = try db.parse(synthetic);
             const synthetic_lowered = try db.lower(synthetic);
             var residual = false;
-            const product_diags = try collectProductDiagnostics(tmp, a, file, synthetic_lowered, item.substitutions, item.call_range, item.diagnostics, &residual);
+            const product_diags = try collectProductDiagnostics(tmp, a, file, synthetic_lowered, item.substitutions, item.call_range, item.diagnostics, &anno_names, &residual);
             record.* = .{
                 .caller = file,
                 .caller_item = item.caller_item,
@@ -1103,13 +1195,18 @@ fn collectProductDiagnostics(
     substitutions: []const expansion_mod.Substitution,
     fallback: common.TextRange,
     base: []const common.Diagnostic,
+    anno_names: *const std.StringHashMapUnmanaged(void),
     residual_found: *bool,
 ) PlatformError![]const common.Diagnostic {
     const groups = try expansion_mod.collectRootCalls(tmp, lowered);
     var residual: usize = 0;
     for (groups) |group| {
         for (group.calls) |call| {
-            if (expansion_mod.insideExpandedProduct(substitutions, call.range)) residual += 1;
+            if (expansion_mod.insideExpandedProduct(substitutions, call.range) and
+                !(call.call.path.len == 1 and !call.call.has_parenthesis and anno_names.contains(call.call.path[0].text)))
+            {
+                residual += 1;
+            }
         }
     }
     residual_found.* = residual != 0;
@@ -1120,6 +1217,7 @@ fn collectProductDiagnostics(
     for (groups) |group| {
         for (group.calls) |call| {
             if (!expansion_mod.insideExpandedProduct(substitutions, call.range)) continue;
+            if (call.call.path.len == 1 and !call.call.has_parenthesis and anno_names.contains(call.call.path[0].text)) continue;
             const mapped = expansion_mod.mapToOrigin(call.range, substitutions, file) orelse
                 expansion_mod.OriginLocation{ .file = file, .range = fallback };
             out[at] = .{

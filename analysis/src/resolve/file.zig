@@ -20,7 +20,9 @@ const when_mod = @import("../platform/When.zig");
 const member_lookup = @import("../typeck/MemberLookup.zig");
 const literal_mod = @import("../typeck/literal.zig");
 const builtin_type_mod = @import("../typeck/builtin_type.zig");
+const subtype_mod = @import("../typeck/subtype.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
+const macro_provider = @import("../macro/Provider.zig");
 
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
 const BuiltinExtendTarget = pkg_state_mod.BuiltinExtendTarget;
@@ -46,6 +48,7 @@ const ScopeKind = scope_mod.ScopeKind;
 const SymbolKind = ids.SymbolKind;
 const SymbolRef = ids.SymbolRef;
 const TypeId = ids.TypeId;
+const TypeListId = ids.TypeListId;
 const TypeInterner = type_interner_mod.TypeInterner;
 const TypeParamRef = ids.TypeParamRef;
 const TypeParamScope = package_mod.TypeParamScope;
@@ -69,6 +72,8 @@ const FileResolver = struct {
 
     explicit_imports: std.AutoHashMapUnmanaged(InternedId, []const ExportEntry) = .empty,
     explicit_pkg_imports: std.AutoHashMapUnmanaged(InternedId, PackageId) = .empty,
+    ambiguous_pkgs: std.AutoHashMapUnmanaged(InternedId, void) = .empty,
+    ambiguous_names: std.AutoHashMapUnmanaged(InternedId, void) = .empty,
     glob_import_pkgs: std.ArrayListUnmanaged(PackageId) = .empty,
     visible_extends: VisibleExtendIndex = .{},
 
@@ -84,9 +89,13 @@ const FileResolver = struct {
     tp_scopes: std.ArrayListUnmanaged(TypeParamScope) = .empty,
     /// 当前封闭名义类型或扩展链（内层在尾部）。
     enclosing_defs: std.ArrayListUnmanaged(DefId) = .empty,
+    /// 正在解析目标类型的 `type_alias` 自身定义（从类型名查找中排除）。
+    exclude_alias_def: ?DefId = null,
     /// 是否正在早绑定宏调用输入子树：置位时 `@When` 不求值、不诊断（编译器对 `MACRO_EXPAND_*`
     /// 一律 `SKIP_CHILDREN`）。仅顶层循环在处理 `.macro_expand` 项期间置位。
     skip_when: bool = false,
+    /// 是否正在解析函数体内表达式位置上的类型节点（该位置禁用 `This`）。
+    reject_this_type: bool = false,
 
     /// 释放临时缓冲容器（不释放已写入 `arena` 的产物）。
     fn deinit(self: *FileResolver) void {
@@ -123,6 +132,16 @@ const FileResolver = struct {
         return sid;
     }
 
+    /// 构造当前文件导入可见性只读视图，供解析阶段不触发 `db.resolve` 的可见性判定使用。
+    fn importVisibilityView(self: *const FileResolver) access_mod.ImportVisibilityView {
+        return .{
+            .pkg_id = self.pkg_state.pkg_id,
+            .explicit_imports = &self.explicit_imports,
+            .explicit_pkg_imports = &self.explicit_pkg_imports,
+            .glob_import_pkgs = self.glob_import_pkgs.items,
+        };
+    }
+
     /// 构造当前文件的条件编译求值上下文（带诊断收集器）。
     fn whenContext(self: *FileResolver) when_mod.Context {
         return .{ .db = self.db, .file = self.file, .arena = self.arena, .diags = &self.diagnostics, .skip_when = self.skip_when };
@@ -142,6 +161,7 @@ const FileResolver = struct {
             .explicit_pkg_imports = &self.explicit_pkg_imports,
             .glob_import_pkgs = self.glob_import_pkgs.items,
             .enclosing_this = enc,
+            .exclude_type_alias = self.exclude_alias_def,
             .type_param_scopes = self.tp_scopes.items,
         };
     }
@@ -163,6 +183,14 @@ const FileResolver = struct {
         });
     }
 
+    /// 解析表达式位置上的显式类型节点，保证 `This` 类型被拒绝。
+    fn resolveExprTypeNode(self: *FileResolver, item_id: common.ItemId, ht: *const common.HirType) PlatformError!TypeId {
+        const prev = self.reject_this_type;
+        self.reject_this_type = true;
+        defer self.reject_this_type = prev;
+        return self.resolveTypeNode(item_id, ht);
+    }
+
     /// 逐层消解单个 `HirType`、写入 `resolved_types`、记录类型路径段定位并在消解失败时发射诊断。
     fn resolveTypeNode(self: *FileResolver, item_id: common.ItemId, ht: *const common.HirType) PlatformError!TypeId {
         const env = self.currentTypeEnv();
@@ -171,6 +199,15 @@ const FileResolver = struct {
         switch (ht.*) {
             .this => {
                 if (env.enclosing_this) |owner_def| {
+                    if (self.reject_this_type) {
+                        try self.diagnostics.append(self.arena, .{
+                            .file = self.file,
+                            .range = ht.range(),
+                            .severity = .err,
+                            .source = .parser,
+                            .message = "函数体内不能显式使用 This 类型",
+                        });
+                    }
                     ty = try self.db.types.intern(.{ .class_this = owner_def });
                 } else {
                     try self.diagnostics.append(self.arena, .{
@@ -350,6 +387,7 @@ const FileResolver = struct {
             .annotated_ty = annotated_ty,
             .callable_sig_idx = callable_sig_idx,
             .is_block_head_binding = is_block_head,
+            .scope_idx = scope_id.idx,
         });
         try loc_list.append(self.db.gpa, idx);
         try self.recordOcc(name.range, .{ .local = sym_id }, .decl, null);
@@ -440,6 +478,68 @@ const FileResolver = struct {
         };
     }
 
+    /// 追加当前 `extend` 所实现接口（含父接口）的匹配成员候选，解析阶段只读取已构建的 `PackageState` 头表。
+    fn appendExtendInterfaceMembers(
+        self: *FileResolver,
+        ext: ExtendEntry,
+        ext_args: TypeListId,
+        name_id: InternedId,
+        cands: *std.ArrayListUnmanaged(EarlyCandidate),
+        found_non_fn: *?DefId,
+    ) PlatformError!void {
+        if (ext.implemented_interfaces.len == 0) return;
+        var worklist: std.ArrayListUnmanaged(TypeId) = .empty;
+        defer worklist.deinit(self.db.gpa);
+        var visited: std.AutoHashMapUnmanaged(DefId, void) = .empty;
+        defer visited.deinit(self.db.gpa);
+        const ext_arg_list = self.db.types.getList(ext_args);
+        for (ext.implemented_interfaces) |iface_template| {
+            const inst = try subtype_mod.substituteNominalParams(self.db, iface_template, ext.type_params, ext_arg_list);
+            if (self.db.types.get(inst) == .nominal) try worklist.append(self.db.gpa, inst);
+        }
+        while (worklist.pop()) |iface_ty| {
+            const iface_nom = self.db.types.get(iface_ty).nominal;
+            if (visited.contains(iface_nom.def)) continue;
+            try visited.put(self.db.gpa, iface_nom.def, {});
+            const ps = self.db.packageState(iface_nom.def.pkg) catch continue;
+            const iface_entry = ps.getDef(iface_nom.def.idx) orelse continue;
+            const header = ps.nominal_headers.get(iface_nom.def.idx);
+            for (iface_entry.members) |m_def| {
+                const me = self.db.getDef(m_def) catch continue;
+                if (me.declared_vis == .private) continue;
+                if (me.name != name_id) continue;
+                if (me.kind == .primary_ctor or me.kind == .constructor or me.kind == .finalizer) continue;
+                if (me.kind == .method or me.kind == .func_) {
+                    var duplicated = false;
+                    for (cands.items) |existing| {
+                        if (existing.ref == .def and DefId.eql(existing.ref.def, m_def)) {
+                            duplicated = true;
+                            break;
+                        }
+                    }
+                    if (!duplicated) {
+                        try cands.append(self.db.gpa, .{
+                            .ref = .{ .def = m_def },
+                            .scope_level = 1,
+                            .is_reexport = false,
+                            .member_type_params = if (header) |h| h.type_params else &.{},
+                            .member_type_args = iface_nom.args,
+                        });
+                    }
+                } else if (found_non_fn.* == null) {
+                    found_non_fn.* = m_def;
+                }
+            }
+            if (header) |h| {
+                const iface_arg_list = self.db.types.getList(iface_nom.args);
+                for (h.supertypes) |sup_template| {
+                    const sup_inst = try subtype_mod.substituteNominalParams(self.db, sup_template, h.type_params, iface_arg_list);
+                    if (self.db.types.get(sup_inst) == .nominal) try worklist.append(self.db.gpa, sup_inst);
+                }
+            }
+        }
+    }
+
     /// 追加 `ext_defs` 中匹配 `name_id` 的可见 extend 成员候选：函数成员带成员类型形参/目标实参映射加入重载候选，
     /// 首个非函数成员写入 `found_non_fn`；返回是否已找到非函数成员（调用方据此提前结束无限定查找）。
     fn appendExtendMembers(
@@ -459,13 +559,17 @@ const FileResolver = struct {
             const other_ps = self.db.packageState(other_ext_def.pkg) catch continue;
             const other_ext = (other_ps.findExtend(other_ext_def) orelse continue).*;
             if (!self.isExtendVisibleToFile(other_ext_def, other_ext)) continue;
+            const view = self.importVisibilityView();
             const other_rel = self.db.pkg_interner.relation(self.pkg_state.pkg_id, other_ext_def.pkg);
+            // 同目标其它 extend 的接口成员按当前 extend 的目标实参实例化，使泛型形参映射到当前闭包。
+            try self.appendExtendInterfaceMembers(other_ext, target_args, name_id, cands, found_non_fn);
             for (other_oe.members) |om_def| {
                 const ome = self.db.getDef(om_def) catch continue;
                 if (ome.kind == .primary_ctor or ome.kind == .constructor or ome.kind == .finalizer) continue;
                 if (ome.name != name_id) continue;
                 if (ome.declared_vis == .private) continue;
                 if (!access_mod.isVisibleInRelation(ome.declared_vis, other_rel)) continue;
+                if (!try access_mod.isExtendMemberAccessibleWithView(self.db, view, other_ext_def, om_def)) continue;
                 if (ome.kind == .method or ome.kind == .func_) {
                     var duplicated = false;
                     for (cands.items) |existing| {
@@ -589,6 +693,8 @@ const FileResolver = struct {
                                         );
                                     },
                                 }
+                                const ext_args = try self.extendTargetArgs(ext.target_ty);
+                                try self.appendExtendInterfaceMembers(ext.*, ext_args, name_id, &cands, &found_non_fn);
                             }
                             if (found_non_fn) |nf| {
                                 if (cands.items.len == 0) return .{ .single = .{ .def = nf } };
@@ -599,7 +705,7 @@ const FileResolver = struct {
                         }
                         // 沿继承链递归查找父类与父接口成员
                         if (inheritance_root) |root_def| {
-                            if (try member_lookup.collectInheritedForEarlyBind(self.db, self.db.gpa, &self.visible_extends, self.file, root_def, name_id, &cands)) |nf| {
+                            if (try member_lookup.collectInheritedForEarlyBind(self.db, self.db.gpa, &self.visible_extends, self.importVisibilityView(), root_def, name_id, &cands)) |nf| {
                                 if (cands.items.len == 0) return .{ .single = .{ .def = nf } };
                                 return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
                             }
@@ -618,6 +724,8 @@ const FileResolver = struct {
                     if (exp.source_file == null or !common.FileId.eql(exp.source_file.?, self.file)) continue;
                 }
                 const de = self.db.getDef(exp.def) catch continue;
+                // 宏名只存在于宏命名空间，不作为普通值/函数解析。
+                if (de.kind == .macro_) continue;
                 if (de.kind == .func_ or de.kind == .method) {
                     try cands.append(self.db.gpa, .{
                         .ref = .{ .def = exp.def },
@@ -632,6 +740,10 @@ const FileResolver = struct {
                 if (cands.items.len == 0) return .{ .single = .{ .def = nf } };
                 return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
             }
+            if (cands.items.len == 1) {
+                return .{ .single = cands.items[0].ref, .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
+            }
+            if (cands.items.len > 1) return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
         }
 
         // 3. 当前文件显式导入包名
@@ -641,47 +753,59 @@ const FileResolver = struct {
 
         // 4. 当前文件显式具名/别名导入（普通导入 scope_level = -1）
         if (self.explicit_imports.get(name_id)) |entries| {
-            var found_non_fn: ?DefId = null;
             for (entries) |exp| {
                 const de = self.db.getDef(exp.def) catch continue;
+                if (de.kind == .macro_) continue;
+                const level: i32 = if (exp.is_reexport) 0 else -1;
                 if (de.kind == .func_ or de.kind == .method) {
                     try cands.append(self.db.gpa, .{
                         .ref = .{ .def = exp.def },
-                        .scope_level = if (exp.is_reexport) 0 else -1,
+                        .scope_level = level,
                         .is_reexport = exp.is_reexport,
                     });
-                } else if (found_non_fn == null) {
-                    found_non_fn = exp.def;
+                } else {
+                    var dup = false;
+                    for (cands.items) |prev| {
+                        if (prev.ref == .def and DefId.eql(prev.ref.def, exp.def)) dup = true;
+                    }
+                    if (!dup) try cands.append(self.db.gpa, .{
+                        .ref = .{ .def = exp.def },
+                        .scope_level = level,
+                        .is_reexport = exp.is_reexport,
+                    });
                 }
             }
-            if (found_non_fn) |nf| {
-                if (cands.items.len == 0) return .{ .single = .{ .def = nf } };
-                return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
-            }
+            if (cands.items.len == 1) return .{ .single = cands.items[0].ref };
+            if (cands.items.len > 1) return .{ .candidates = try self.arena.dupe(EarlyCandidate, cands.items) };
         }
 
         // 5. 当前文件通配符导入（含隐式 std.core，scope_level = -1）
         {
-            var found_non_fn: ?DefId = null;
             for (self.glob_import_pkgs.items) |gp| {
                 const ps = self.db.packageState(gp) catch continue;
                 const rel = self.db.pkg_interner.relation(self.pkg_state.pkg_id, gp);
                 for (ps.lookupTop(name_id)) |exp| {
                     if (!access_mod.isVisibleInRelation(exp.vis, rel)) continue;
                     const de = self.db.getDef(exp.def) catch continue;
+                    if (de.kind == .macro_) continue;
                     if (de.kind == .func_ or de.kind == .method) {
                         try cands.append(self.db.gpa, .{
                             .ref = .{ .def = exp.def },
                             .scope_level = -1,
                             .is_reexport = false,
                         });
-                    } else if (found_non_fn == null) {
-                        found_non_fn = exp.def;
+                    } else {
+                        var dup = false;
+                        for (cands.items) |prev| {
+                            if (prev.ref == .def and DefId.eql(prev.ref.def, exp.def)) dup = true;
+                        }
+                        if (!dup) try cands.append(self.db.gpa, .{
+                            .ref = .{ .def = exp.def },
+                            .scope_level = -1,
+                            .is_reexport = false,
+                        });
                     }
                 }
-            }
-            if (found_non_fn) |nf| {
-                if (cands.items.len == 0) return .{ .single = .{ .def = nf } };
             }
         }
 
@@ -787,7 +911,7 @@ const FileResolver = struct {
                 if (p.segments.len == 0) return;
                 const seg0 = p.segments[0];
                 for (p.segments) |seg| {
-                    for (seg.type_args) |*ta| _ = try self.resolveTypeNode(item_id, ta);
+                    for (seg.type_args) |*ta| _ = try self.resolveExprTypeNode(item_id, ta);
                 }
                 if (!seg0.name.is_raw) {
                     if (PrimKind.fromKeyword(seg0.name.text)) |pk| {
@@ -835,6 +959,15 @@ const FileResolver = struct {
                     try self.recordOcc(seg0.name.range, .{ .type_param = tp }, .type_ref, null);
                     return;
                 }
+                // 带类型实参的路径按类型命名空间优先解析（避免同名全局变量遮蔽泛型类构造）。
+                if (seg0.type_args.len > 0) {
+                    const tenv = self.currentTypeEnv();
+                    if (try package_mod.lookupTypeDefInEnv(&tenv, seg0_id)) |td| {
+                        try self.early_bindings.put(self.arena, .{ .item = item_id, .hir = p.id }, .{ .def = td });
+                        try self.recordOcc(seg0.name.range, .{ .def = td }, .type_ref, null);
+                        return;
+                    }
+                }
                 const res = try self.lookupUnqualified(scope_id, seg0_id, local);
                 if (res.single) |sym| {
                     try self.early_bindings.put(self.arena, .{ .item = item_id, .hir = p.id }, sym);
@@ -857,7 +990,7 @@ const FileResolver = struct {
             },
             .field => |f| {
                 try self.walkExpr(item_id, scope_id, f.base);
-                for (f.type_args) |*ta| _ = try self.resolveTypeNode(item_id, ta);
+                for (f.type_args) |*ta| _ = try self.resolveExprTypeNode(item_id, ta);
             },
             .optional => |o| try self.walkExpr(item_id, scope_id, o.operand),
             .call => |c| {
@@ -887,18 +1020,18 @@ const FileResolver = struct {
             },
             .is_expr => |is_e| {
                 try self.walkExpr(item_id, scope_id, is_e.operand);
-                _ = try self.resolveTypeNode(item_id, is_e.ty);
+                _ = try self.resolveExprTypeNode(item_id, is_e.ty);
             },
             .as_expr => |as_e| {
                 try self.walkExpr(item_id, scope_id, as_e.operand);
-                _ = try self.resolveTypeNode(item_id, as_e.ty);
+                _ = try self.resolveExprTypeNode(item_id, as_e.ty);
             },
             .type_conv => |tc| {
-                _ = try self.resolveTypeNode(item_id, tc.ty);
+                _ = try self.resolveExprTypeNode(item_id, tc.ty);
                 try self.walkExpr(item_id, scope_id, tc.value);
             },
             .varray => |va| {
-                _ = try self.resolveTypeNode(item_id, va.ty);
+                _ = try self.resolveExprTypeNode(item_id, va.ty);
                 for (va.args) |arg| try self.walkExpr(item_id, scope_id, arg.value);
                 if (va.trailing_lambda) |tl| try self.walkExpr(item_id, scope_id, tl);
             },
@@ -911,7 +1044,10 @@ const FileResolver = struct {
             .str_interp => |si| {
                 for (si.parts) |part| {
                     if (part == .interpolation) {
-                        try self.walkBlock(item_id, scope_id, part.interpolation.body, false);
+                        // 字符串插值的 `${...}` 构成独立词法作用域，内部声明的局部符号不污染外层块。
+                        const parent_level = self.scopes.items[scope_id.idx].scope_level;
+                        const interp_scope = try self.pushScope(.local_block, scope_id, null, part.interpolation.range, parent_level + 1);
+                        try self.walkBlock(item_id, interp_scope, part.interpolation.body, false);
                     }
                 }
             },
@@ -1007,7 +1143,7 @@ const FileResolver = struct {
                     if (!try when_mod.isParamActive(self.whenContext(), &param)) continue;
                     if (package_mod.unwrapHirParam(param)) |hp| {
                         var ann_ty: ?TypeId = null;
-                        if (hp.ty) |pt| ann_ty = try self.resolveTypeNode(item_id, pt);
+                        if (hp.ty) |pt| ann_ty = try self.resolveExprTypeNode(item_id, pt);
                         if (hp.name) |pn| {
                             _ = try self.addLocal(lam_scope, global_item, .param, pn, .{ .item = item_id, .hir = hp.id }, pn.range.end, false, ann_ty, null, true);
                         }
@@ -1068,8 +1204,14 @@ const FileResolver = struct {
                         .is_mut = b.kind == .var_,
                         .visible_from = b.range.end,
                     });
+                    if (b.kind == .const_) {
+                        for (self.locals.items[first_new_local..]) |*loc| loc.is_const_binding = true;
+                    }
                     if (b.kind == .let_ and b.init == null) {
                         for (self.locals.items[first_new_local..]) |*loc| loc.is_uninitialized_let = true;
+                    }
+                    if (b.init == null) {
+                        for (self.locals.items[first_new_local..]) |*loc| loc.is_uninitialized_binding = true;
                     }
                     if (ann_ty) |aty| {
                         // 单名绑定回填显式类型注解
@@ -1118,6 +1260,40 @@ const FileResolver = struct {
         }
     }
 
+    /// 建立函数类声明的返回类型与形参作用域，并按声参顺序绑定形参局部符号；返回形参作用域。
+    /// `resolve_types` 为 false 时仅建立形参绑定而跳过类型标注解析（宏声明的参数类型沿用预置解析环境）。
+    fn walkParamScope(
+        self: *FileResolver,
+        item_id: common.ItemId,
+        parent_scope: ScopeId,
+        params: []const common.Param,
+        ret_type: ?*const common.HirType,
+        body_range: common.TextRange,
+        resolve_types: bool,
+    ) PlatformError!ScopeId {
+        const global_item: ids.GlobalItemId = .{ .file = self.file, .item = item_id };
+        if (resolve_types) {
+            if (ret_type) |rt| _ = try self.resolveTypeNode(item_id, rt);
+        }
+        const parent_level = self.scopes.items[parent_scope.idx].scope_level;
+        const param_scope = try self.pushScope(.param_list, parent_scope, null, body_range, parent_level + 1);
+
+        for (params) |param| {
+            if (!try when_mod.isParamActive(self.whenContext(), &param)) continue;
+            if (package_mod.unwrapHirParam(param)) |hp| {
+                var ann_ty: ?TypeId = null;
+                if (resolve_types) {
+                    if (hp.ty) |pt| ann_ty = try self.resolveTypeNode(item_id, pt);
+                }
+                if (hp.default_value) |dv| try self.walkExpr(item_id, param_scope, dv);
+                if (hp.name) |pn| {
+                    _ = try self.addLocal(param_scope, global_item, .param, pn, .{ .item = item_id, .hir = hp.id }, pn.range.end, false, ann_ty, null, true);
+                }
+            }
+        }
+        return param_scope;
+    }
+
     /// 遍历函数/构造器/入口形参表与函数体（形参按从左向右顺序可见，支持 `func f(x: Int64, y!: Int64 = x)`）。
     fn walkFuncBody(
         self: *FileResolver,
@@ -1127,26 +1303,24 @@ const FileResolver = struct {
         ret_type: ?*const common.HirType,
         body: ?*const common.BlockExpr,
     ) PlatformError!void {
-        const global_item: ids.GlobalItemId = .{ .file = self.file, .item = item_id };
-        if (ret_type) |rt| _ = try self.resolveTypeNode(item_id, rt);
         const body_range = if (body) |b| b.range else common.TextRange.zero;
-        const parent_level = self.scopes.items[parent_scope.idx].scope_level;
-        const param_scope = try self.pushScope(.param_list, parent_scope, null, body_range, parent_level + 1);
-
-        for (params) |param| {
-            if (!try when_mod.isParamActive(self.whenContext(), &param)) continue;
-            if (package_mod.unwrapHirParam(param)) |hp| {
-                var ann_ty: ?TypeId = null;
-                if (hp.ty) |pt| ann_ty = try self.resolveTypeNode(item_id, pt);
-                if (hp.default_value) |dv| try self.walkExpr(item_id, param_scope, dv);
-                if (hp.name) |pn| {
-                    _ = try self.addLocal(param_scope, global_item, .param, pn, .{ .item = item_id, .hir = hp.id }, pn.range.end, false, ann_ty, null, true);
-                }
-            }
-        }
+        const param_scope = try self.walkParamScope(item_id, parent_scope, params, ret_type, body_range, true);
         if (body) |b| {
             try self.walkBlock(item_id, param_scope, b, false);
         }
+    }
+
+    /// 遍历宏声明的形参表与宏体表达式（宏体为任意表达式，不仅限于块）。
+    fn walkMacroBody(
+        self: *FileResolver,
+        item_id: common.ItemId,
+        parent_scope: ScopeId,
+        params: []const common.Param,
+        ret_type: ?*const common.HirType,
+        body: *const common.HirExpr,
+    ) PlatformError!void {
+        const param_scope = try self.walkParamScope(item_id, parent_scope, params, ret_type, body.range(), false);
+        try self.walkExpr(item_id, param_scope, body);
     }
 
     /// 模式局部符号绑定选项（替代多个同型布尔参数，明确各标志的语义）。
@@ -1310,15 +1484,80 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
         break :blk try collectImportBindings(db, a, file, caller_lowered.hir_file.imports);
     } else try collectImportBindings(db, a, file, lowered.hir_file.imports);
     defer bindings.deinit(db.gpa);
+    if (bindings.unresolved_imports) {
+        try resolver.diagnostics.append(a, .{
+            .file = file,
+            .range = .{ .start = 0, .end = 1 },
+            .severity = .err,
+            .source = .parser,
+            .message = "导入的目标包不存在",
+        });
+    }
     for (bindings.globs.items) |gp| try resolver.glob_import_pkgs.append(a, gp);
     {
         var it = bindings.explicit.iterator();
         while (it.next()) |kv| try resolver.explicit_imports.put(a, kv.key_ptr.*, kv.value_ptr.*);
         var pkg_it = bindings.explicit_pkgs.iterator();
         while (pkg_it.next()) |kv| try resolver.explicit_pkg_imports.put(a, kv.key_ptr.*, kv.value_ptr.*);
+        var amb_it = bindings.ambiguous_pkgs.keyIterator();
+        while (amb_it.next()) |k| resolver.ambiguous_pkgs.put(a, k.*, {}) catch return error.OutOfMemory;
+        var amb_name_it = bindings.ambiguous_names.keyIterator();
+        while (amb_name_it.next()) |k| resolver.ambiguous_names.put(a, k.*, {}) catch return error.OutOfMemory;
     }
 
     // 2. 构建当前文件 VisibleExtendIndex（本包 + 导入包 + 已引入类型所属包）
+    {
+        const SeenInfo = struct { defs: std.ArrayListUnmanaged(ids.DefId), all_callable: bool };
+        var seen: std.AutoHashMapUnmanaged(InternedId, SeenInfo) = .empty;
+        defer seen.deinit(db.gpa);
+        for (resolver.glob_import_pkgs.items) |gp| {
+            const gps = db.packageState(gp) catch continue;
+            const rel = db.pkg_interner.relation(resolver.pkg_state.pkg_id, gp);
+            var git = gps.top_exports.iterator();
+            while (git.next()) |kv| {
+                var has_local_decl = false;
+                if (resolver.pkg_state.top_exports.get(kv.key_ptr.*)) |cur_entries| {
+                    for (cur_entries) |ce| {
+                        if (!ce.is_reexport) {
+                            has_local_decl = true;
+                            break;
+                        }
+                    }
+                }
+                if (has_local_decl) continue;
+                var any_visible = false;
+                for (kv.value_ptr.*) |ee| {
+                    if (!access_mod.isVisibleInRelation(ee.vis, rel)) continue;
+                    any_visible = true;
+                    break;
+                }
+                if (!any_visible) continue;
+                const gop = try seen.getOrPut(db.gpa, kv.key_ptr.*);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .{ .defs = .empty, .all_callable = true };
+                }
+                for (kv.value_ptr.*) |ee| {
+                    if (!access_mod.isVisibleInRelation(ee.vis, rel)) continue;
+                    const ek = if (db.getDef(ee.def)) |fe| fe.kind else |_| null;
+                    if (ek == null or (ek.? != .func_ and ek.? != .macro_)) gop.value_ptr.all_callable = false;
+                    var exists = false;
+                    for (gop.value_ptr.defs.items) |d| if (ids.DefId.eql(d, ee.def)) {
+                        exists = true;
+                        break;
+                    };
+                    if (!exists) try gop.value_ptr.defs.append(a, ee.def);
+                }
+            }
+        }
+        // 合并结果：仅当同一名称对应多个不同声明且并非全部为可调用重载时判二义性；
+        // 多个包通过 public import 重导出同一声明（相同 DefId）不构成二义性。
+        var seen_it = seen.iterator();
+        while (seen_it.next()) |kv| {
+            if (kv.value_ptr.defs.items.len > 1 and !kv.value_ptr.all_callable) {
+                try resolver.ambiguous_names.put(a, kv.key_ptr.*, {});
+            }
+        }
+    }
     try buildVisibleExtendIndex(&resolver);
 
     // 3. 建立本文件所有包级 DefId 的当前版本 DefSourceInfo 与声明标识符定位
@@ -1369,6 +1608,8 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
         .def_source_infos = resolver.def_source_infos,
         .explicit_imports = resolver.explicit_imports,
         .explicit_pkg_imports = resolver.explicit_pkg_imports,
+        .ambiguous_pkgs = resolver.ambiguous_pkgs,
+        .ambiguous_names = resolver.ambiguous_names,
         .glob_import_pkgs = try resolver.glob_import_pkgs.toOwnedSlice(a),
         .visible_extends = resolver.visible_extends,
         .resolved_types = resolver.resolved_types,
@@ -1386,12 +1627,17 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
 const ImportBindings = struct {
     explicit: std.AutoHashMapUnmanaged(InternedId, []const ExportEntry) = .empty,
     explicit_pkgs: std.AutoHashMapUnmanaged(InternedId, PackageId) = .empty,
+    ambiguous_pkgs: std.AutoHashMapUnmanaged(InternedId, void) = .empty,
+    ambiguous_names: std.AutoHashMapUnmanaged(InternedId, void) = .empty,
     globs: std.ArrayListUnmanaged(PackageId) = .empty,
+    unresolved_imports: bool = false,
 
-    /// 释放三个容器；内部切片分配在构建用的 `arena`。
+    /// 释放导入绑定容器；内部切片分配在构建用的 `arena`。
     fn deinit(self: *ImportBindings, gpa: std.mem.Allocator) void {
         self.explicit.deinit(gpa);
         self.explicit_pkgs.deinit(gpa);
+        self.ambiguous_pkgs.deinit(gpa);
+        self.ambiguous_names.deinit(gpa);
         self.globs.deinit(gpa);
     }
 };
@@ -1434,6 +1680,8 @@ fn collectImportBindings(
         if (fi.kind == .glob) {
             if (as_pkg) |tp| {
                 if (tp != caller_pkg) try out.globs.append(db.gpa, tp);
+            } else {
+                out.unresolved_imports = true;
             }
             continue;
         }
@@ -1462,15 +1710,37 @@ fn collectImportBindings(
                 } else |_| {}
             }
         }
-        if (!matched_member) {
-            if (as_pkg) |ip| {
-                if (ip != caller_pkg) try out.explicit_pkgs.put(db.gpa, bind_name, ip);
+        // `import a.X` 同时可能命中包 `a` 的符号 `X` 与子包 `a.X`：两者都登记，
+        // `@X` 走显式符号、`@X.X` 走包别名前缀，互不排斥。
+        if (as_pkg) |ip| {
+            if (ip != caller_pkg) {
+                if (out.explicit_pkgs.get(bind_name)) |existing| {
+                    if (existing != ip) try out.ambiguous_pkgs.put(db.gpa, bind_name, {});
+                } else {
+                    try out.explicit_pkgs.put(db.gpa, bind_name, ip);
+                }
             }
+        } else if (!matched_member) {
+            out.unresolved_imports = true;
         }
     }
     var it = exp_acc.iterator();
     while (it.next()) |kv| {
         try out.explicit.put(db.gpa, kv.key_ptr.*, kv.value_ptr.items);
+        var first_def: ?DefId = null;
+        var all_callable = true;
+        var multi_def = false;
+        for (kv.value_ptr.items) |entry| {
+            if (db.getDef(entry.def)) |de| {
+                if (de.kind != .func_ and de.kind != .macro_) all_callable = false;
+            } else |_| all_callable = false;
+            if (first_def) |fd| {
+                if (!ids.DefId.eql(fd, entry.def)) multi_def = true;
+            } else {
+                first_def = entry.def;
+            }
+        }
+        if (multi_def and !all_callable) try out.ambiguous_names.put(db.gpa, kv.key_ptr.*, {});
     }
     return out;
 }
@@ -1546,7 +1816,7 @@ pub const MacroResolver = struct {
             for (self.bindings.globs.items) |pkg| {
                 self.collectInPackage(pkg, name, want_params, &matched, &all_same_name);
             }
-            if (db.packages.get(self.caller_pkg)) |ps| {
+            if (db.packageState(self.caller_pkg) catch null) |ps| {
                 self.collectMacroInState(ps, name, want_params, &matched, &all_same_name);
             }
         } else {
@@ -1647,7 +1917,7 @@ pub const MacroResolver = struct {
         all_same_name: *std.ArrayListUnmanaged(DefId),
     ) void {
         for (ps.lookupTop(name)) |entry| {
-            const def = ps.getDef(entry.def.idx) orelse continue;
+            const def = self.db.getDef(entry.def) catch continue;
             if (def.kind != .macro_) continue;
             self.collectCandidate(entry.def, want_params, matched, all_same_name);
         }
@@ -1668,7 +1938,7 @@ pub const MacroResolver = struct {
             for (self.bindings.globs.items) |pkg| {
                 if (self.hasAnnotationClassInPackage(pkg, name)) return true;
             }
-            if (db.packages.get(self.caller_pkg)) |ps| {
+            if (db.packageState(self.caller_pkg) catch null) |ps| {
                 if (self.hasAnnotationClassInState(ps, name)) return true;
             }
             return false;
@@ -1697,11 +1967,9 @@ pub const MacroResolver = struct {
         return false;
     }
 
-    /// 判定定义是否为 `@Annotation` 修饰的自定义注解类。
+    /// 判定定义是否为 `@Annotation` 修饰的自定义注解类（沿 `type_alias` 追到目标类）。
     fn isAnnotationClassDef(self: *const MacroResolver, def: DefId) bool {
-        const ps = self.db.packages.get(def.pkg) orelse (self.db.packageState(def.pkg) catch return false);
-        const entry = ps.getDef(def.idx) orelse return false;
-        return entry.kind == .class_ and entry.annotation.is_annotation_class;
+        return annotationClassTargetOf(self.db, def) != null;
     }
 
     /// 判定指定外部包的导出表中是否存在同名自定义注解类。
@@ -1717,6 +1985,80 @@ pub const MacroResolver = struct {
             if (self.isAnnotationClassDef(entry.def)) return true;
         }
         return false;
+    }
+
+    /// 收集当前文件可见的全部宏名绑定，供 worker 解析嵌套调用/别名与重导出。
+    ///
+    /// `name` 是调用点可见拼写（别名、重导出名或 `<包别名>.<宏名>`），
+    /// `symbol_name` 是宏定义声明原名末段，`parameter_count` 为 1/2 形参版本。
+    /// 同一可见名的不同包/不同形参候选全部保留，按 `(name, package, symbol_name, param_count)` 去重。
+    pub fn collectVisibleBindings(
+        self: *const MacroResolver,
+        arena: std.mem.Allocator,
+        out: *std.ArrayListUnmanaged(macro_provider.MacroBinding),
+    ) PlatformError!void {
+        const db = self.db;
+        var exp_it = self.bindings.explicit.iterator();
+        while (exp_it.next()) |kv| {
+            const visible_name = db.strings.get(kv.key_ptr.*);
+            for (kv.value_ptr.*) |entry| {
+                try self.appendVisibleBinding(arena, out, visible_name, entry.def, entry.exported_name);
+            }
+        }
+        for (self.bindings.globs.items) |pkg| {
+            const ps = db.packageState(pkg) catch continue;
+            var it = ps.top_exports.iterator();
+            while (it.next()) |kv| {
+                const exported = db.strings.get(kv.key_ptr.*);
+                for (kv.value_ptr.*) |entry| {
+                    try self.appendVisibleBinding(arena, out, exported, entry.def, entry.exported_name);
+                }
+            }
+        }
+        var pkg_it = self.bindings.explicit_pkgs.iterator();
+        while (pkg_it.next()) |kv| {
+            const alias = db.strings.get(kv.key_ptr.*);
+            const pkg = kv.value_ptr.*;
+            if (pkg == self.caller_pkg) continue;
+            const ps = db.packageState(pkg) catch continue;
+            var it = ps.top_exports.iterator();
+            while (it.next()) |ekv| {
+                const exported = db.strings.get(ekv.key_ptr.*);
+                const qualified = try std.fmt.allocPrint(arena, "{s}.{s}", .{ alias, exported });
+                for (ekv.value_ptr.*) |entry| {
+                    try self.appendVisibleBinding(arena, out, qualified, entry.def, entry.exported_name);
+                }
+            }
+        }
+    }
+
+    /// 把单个导出条目转换为可见绑定并去重追加。
+    fn appendVisibleBinding(
+        self: *const MacroResolver,
+        arena: std.mem.Allocator,
+        out: *std.ArrayListUnmanaged(macro_provider.MacroBinding),
+        visible_name: []const u8,
+        def: DefId,
+        exported_name: InternedId,
+    ) PlatformError!void {
+        _ = exported_name;
+        const db = self.db;
+        const entry = db.getDef(def) catch return;
+        if (entry.kind != .macro_) return;
+        const symbol_name = db.strings.get(entry.name);
+        const package_name = try db.packageFullName(arena, def.pkg);
+        for (out.items) |existing| {
+            if (std.mem.eql(u8, existing.name, visible_name) and
+                std.mem.eql(u8, existing.package, package_name) and
+                std.mem.eql(u8, existing.symbol_name, symbol_name) and
+                existing.parameter_count == entry.macro_params) continue;
+        }
+        try out.append(arena, .{
+            .name = visible_name,
+            .symbol_name = symbol_name,
+            .package = package_name,
+            .parameter_count = entry.macro_params,
+        });
     }
 };
 
@@ -1798,6 +2140,7 @@ fn resolveCustomAnnotations(
         const call: *const common.MacroCall = switch (node) {
             .item => |it| if (it.* == .macro_expand) &it.macro_expand.call else continue,
             .stmt => |st| if (st.* == .item and st.item == .macro_expand) &st.item.macro_expand.call else continue,
+            .expr => |e| if (e.* == .macro_call) &e.macro_call.call else continue,
             .param => |p| if (p.* == .macro_call) &p.macro_call.call else continue,
             .variant => |v| if (v.* == .macro_call) &v.macro_call.call else continue,
             else => continue,
@@ -1862,7 +2205,7 @@ fn resolveCustomAnnotationDef(r: *FileResolver, path: []const common.Name) Platf
         if (findAnnotationClassInState(db, r.pkg_state, name)) |d| return d;
         if (r.explicit_imports.get(name)) |entries| {
             for (entries) |entry| {
-                if (isDefAnnotationClass(db, entry.def)) return entry.def;
+                if (annotationClassTargetOf(db, entry.def)) |target| return target;
             }
         }
         for (r.glob_import_pkgs.items) |pkg| {
@@ -1894,16 +2237,41 @@ fn resolveCustomAnnotationDef(r: *FileResolver, path: []const common.Name) Platf
     return null;
 }
 
-/// 判定 `def_id` 是否为 `@Annotation` 修饰的自定义注解类。
+/// 沿 `type_alias` 链解析定义最终指向的 `@Annotation` 类；不是注解类或循环别名返回 `null`。
+///
+/// 最多跟随 32 层；用已访问数组防护自引用/循环别名，不分配堆内存。
+fn annotationClassTargetOf(db: *Database, def_id: DefId) ?DefId {
+    var cur = def_id;
+    var visited: [32]DefId = undefined;
+    var depth: usize = 0;
+    while (depth < 32) : (depth += 1) {
+        for (visited[0..depth]) |v| {
+            if (DefId.eql(v, cur)) return null;
+        }
+        visited[depth] = cur;
+        const entry = db.getDef(cur) catch return null;
+        if (entry.kind == .type_alias) {
+            const target_ty = db.typeAliasTargetOf(cur) catch return null;
+            const data = db.types.get(target_ty);
+            if (data != .nominal) return null;
+            cur = data.nominal.def;
+            continue;
+        }
+        if (entry.kind == .class_ and entry.annotation.is_annotation_class) return cur;
+        return null;
+    }
+    return null;
+}
+
+/// 判定 `def_id` 是否为 `@Annotation` 修饰的自定义注解类（含类型别名目标）。
 fn isDefAnnotationClass(db: *Database, def_id: DefId) bool {
-    const entry = db.getDef(def_id) catch return false;
-    return entry.kind == .class_ and entry.annotation.is_annotation_class;
+    return annotationClassTargetOf(db, def_id) != null;
 }
 
 /// 在包状态 `ps` 的顶层符号表中查找名为 `name` 的自定义注解类。
 fn findAnnotationClassInState(db: *Database, ps: *const PackageState, name: InternedId) ?DefId {
     for (ps.lookupTop(name)) |entry| {
-        if (isDefAnnotationClass(db, entry.def)) return entry.def;
+        if (annotationClassTargetOf(db, entry.def)) |target| return target;
     }
     return null;
 }
@@ -2210,6 +2578,9 @@ fn resolveTopItem(
             defer if (entry.type_param_names.len > 0) {
                 _ = r.tp_scopes.pop();
             };
+            const prev_exclude = r.exclude_alias_def;
+            r.exclude_alias_def = def_id;
+            defer r.exclude_alias_def = prev_exclude;
             _ = try r.resolveTypeNode(item_id, ta.target);
         },
         .func => |f| {
@@ -2232,6 +2603,9 @@ fn resolveTopItem(
         },
         .main => |m| {
             try r.walkFuncBody(item_id, root_scope, m.params, m.ret_type, m.body);
+        },
+        .macro_ => |mc| {
+            try r.walkMacroBody(item_id, root_scope, mc.params, mc.ret_type, mc.body);
         },
         .binding => |b| {
             if (b.ty) |t| _ = try r.resolveTypeNode(item_id, t);
