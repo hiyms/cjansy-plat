@@ -58,7 +58,7 @@ pub const all_specs: std.EnumArray(Id, Spec) = blk: {
         errSpec(.parse_unexpected_const_modifier_on_variable, "parse_unexpected_const_modifier_on_variable", "const 不能与 let 或 var 同时修饰变量声明"),
         errSpec(.parse_expected_static_for_const_member_var, "parse_expected_static_for_const_member_var", "const 成员变量必须同时使用 static 修饰"),
         errSpec(.parse_this_type_not_allow, "parse_this_type_not_allow", "This 类型不允许出现在当前位置"),
-        errSpec(.sema_regular_param_before_member_param, "parse_regular_param_before_member_param", "普通形参必须位于成员变量形参之前"),
+        errSpec(.sema_regular_param_before_member_param, "parse_member_parameter_after_regular", "普通形参必须位于成员变量形参之前"),
         errSpec(.sema_unnamed_before_named, "parse_unnamed_param_before_named_param", "无名形参必须位于具名形参之前"),
         errSpec(.sema_multiple_primary_ctor, "parse_duplicate_primary_ctor", "同一类型内最多只能声明一个主构造器"),
         errSpec(.sema_static_init_param, "parse_static_init_param", "静态初始化器不允许声明形参"),
@@ -66,7 +66,7 @@ pub const all_specs: std.EnumArray(Id, Spec) = blk: {
         errSpec(.sema_ctor_default_value_ref, "sema_ctor_default_value_ref", "构造器默认形参值不允许引用实例成员、this 或 super"),
         errSpec(.sema_main_param_type, "sema_main_param_type", "main 函数形参类型必须为 Array<String>"),
         errSpec(.sema_main_return_type, "sema_main_return_type", "main 函数返回类型必须为 Unit 或整数类型"),
-        errSpec(.sema_main_missing, "sema_main_missing", "可执行包缺少 main 入口函数"),
+        errSpec(.sema_main_missing, "sema_missing_entry", "可执行包缺少 main 入口函数"),
         errSpec(.sema_property_must_have_accessors, "sema_property_must_have_accessors", "属性声明必须提供访问器实现"),
         errSpec(.sema_duplicated_accessor, "parse_duplicated_accessor", "属性声明中存在重复的 get 或 set 访问器"),
         errSpec(.sema_duplicated_enum_ctor, "sema_redefinition", "枚举内存在重名构造器"),
@@ -75,7 +75,7 @@ pub const all_specs: std.EnumArray(Id, Spec) = blk: {
         errSpec(.sema_duplicated_package_decl, "parse_duplicated_package_decl", "同一源文件不允许出现多个 package 声明"),
         errSpec(.sema_package_import_self, "sema_package_import_self", "禁止使用 import 导入当前包自身"),
         errSpec(.sema_package_header_module_mismatch, "sema_package_header_module_mismatch", "源文件的 package 头与模块名不一致"),
-        errSpec(.sema_optional_param_in_abstract, "sema_optional_param_in_abstract", "抽象或接口函数形参不允许带默认值"),
+        errSpec(.sema_optional_param_in_abstract, "sema_cannot_have_default_param", "抽象或接口函数形参不允许带默认值"),
         errSpec(.sema_variadic_outside_foreign, "parse_variadic_outside_foreign", "变长形参只能出现在 foreign 函数声明中"),
         errSpec(.sema_cfunc_unit_param, "sema_cfunc_unit_param", "CFunc 形参类型不能为 Unit"),
         errSpec(.sema_where_in_non_generic, "parse_where_in_non_generic", "非泛型声明不允许携带 where 约束子句"),
@@ -156,6 +156,7 @@ pub const all_specs: std.EnumArray(Id, Spec) = blk: {
         errSpec(.sema_invalid_extend_target, "sema_invalid_extend_target", "该类型不支持 extend 扩展声明"),
         errSpec(.sema_mut_in_immutable_extend, "sema_mut_in_immutable_extend", "不可变类型的 extend 中不允许声明 mut 成员"),
         errSpec(.sema_extend_member_shadow, "sema_extend_member_shadow", "extend 成员不能遮蔽目标类型已有成员"),
+        errSpec(.sema_extend_function_cannot_overridden, "sema_extend_function_cannot_overridden", "不能覆写父类型 extend 提供的成员"),
         errSpec(.sema_extension_order_ambiguous, "sema_extension_order_ambiguous", "多个扩展声明之间存在二义性"),
         errSpec(.sema_extension_export_dependence, "sema_extension_export_dependence", "扩展导出依赖的接口或约束类型不可见"),
         errSpec(.sema_value_type_recursive, "sema_value_type_recursive", "值类型不能直接或间接递归包含自身"),
@@ -181,7 +182,7 @@ pub const all_specs: std.EnumArray(Id, Spec) = blk: {
         errSpec(.sema_illegal_usage_of_member, "sema_illegal_usage_of_member", "成员变量在初始化之前不允许被读取"),
         errSpec(.sema_illegal_place_of_calling_this_or_super, "sema_illegal_place_of_calling_this_or_super", "this(...) 或 super(...) 必须位于构造器体的首个表达式位置"),
         errSpec(.sema_member_in_ctor_args, "sema_member_in_ctor_args", "this(...) 或 super(...) 实参中不能引用实例成员"),
-        errSpec(.sema_this_or_super_not_allowed_to_initialize_non_static, "sema_this_or_super_not_allowed_to_initialize_non_static", "不允许通过 super 初始化非静态成员"),
+        errSpec(.sema_this_or_super_not_allowed_to_initialize_non_static, "sema_this_or_super_not_allowed_to_initialize_non_static_member", "不允许通过 super 初始化非静态成员"),
         errSpec(.sema_this_or_super_not_allowed_to_initialize_static_member, "sema_this_or_super_not_allowed_to_initialize_static_member", "不允许通过 this 或 super 初始化静态成员"),
         errSpec(.sema_no_non_param_constructor_in_super_class, "sema_no_non_param_constructor_in_super_class", "父类不存在无参构造器，必须显式调用 super(...)"),
         errSpec(.sema_recursive_constructor_call, "sema_recursive_constructor_call", "检测到构造器递归委托调用"),
@@ -194,6 +195,7 @@ pub const all_specs: std.EnumArray(Id, Spec) = blk: {
         errSpec(.sema_member_used_before_init, "sema_member_used_before_init", "成员变量初始化表达式引用了尚未初始化的成员"),
         errSpec(.sema_global_var_used_before_initialization, "sema_global_var_used_before_initialization", "顶层变量初始化表达式引用了尚未初始化的顶层变量"),
         errSpec(.sema_member_variable_can_not_shadow, "sema_member_variable_can_not_shadow", "构造器局部变量不能遮蔽父类型成员"),
+        errSpec(.sema_field_shadow_member, "sema_field_shadow_member", "子类型字段不能遮蔽父类型字段"),
         errSpec(.sema_assign_to_invalid_lvalue, "sema_cannot_assign_to_immutable", "赋值左侧必须为可修改的左值表达式"),
         errSpec(.sema_assign_immutable, "sema_cannot_assign_to_immutable", "不能对不可变变量或字段赋值"),
 
@@ -339,13 +341,81 @@ pub const all_specs: std.EnumArray(Id, Spec) = blk: {
 
         // --- FFI / C 互操作 ---
         errSpec(.sema_cfunc_signature_not_ctype, "sema_cfunc_signature_not_ctype", "CFunc 形参与返回类型必须满足 CType 约束"),
-        errSpec(.sema_cfunc_named_arg, "sema_cfunc_named_arg", "CFunc 不支持命名形参"),
+        errSpec(.sema_cfunc_named_arg, "sema_cfunc_cannot_have_named_args", "CFunc 不支持命名形参"),
         errSpec(.sema_inout_arg_type, "sema_inout_arg_type", "'inout' 操作数的类型必须满足 CType 约束"),
+        errSpec(.sema_inout_can_only_used_in_cfunc_calling, "sema_inout_can_only_used_in_cfunc_calling", "'inout' 只能在调用 CFunc 时使用"),
+        errSpec(.sema_static_function_cannot_access_non_static_member, "sema_static_function_cannot_access_non_static_member", "静态函数不能访问非静态成员"),
+        errSpec(.sema_cannot_convert_literal, "sema_cannot_convert_literal", "不能将字面量转换为目标类型"),
         errSpec(.sema_c_member_not_ctype, "sema_c_member_not_ctype", "@C 结构体成员类型必须满足 CType 约束"),
         errSpec(.sema_c_struct_constraint, "sema_c_struct_constraint", "@C 结构体违反 C 互操作约束"),
         errSpec(.sema_cpointer_usage, "sema_cpointer_usage", "CPointer 使用方式不合法"),
         errSpec(.sema_cstring_usage, "sema_cstring_usage", "CString 使用方式不合法"),
         errSpec(.sema_raw_array_usage, "sema_raw_array_usage", "RawArray 使用方式不合法"),
+
+        // --- 声明形态规则补登记 ---
+        errSpec(.parse_deprecated_invalid_target, "parse_deprecated_invalid_target", "非命名参数不能使用 @Deprecated 注解"),
+        errSpec(.parse_expected_character, "parse_expected_character", "命名参数不能使用通配符"),
+        errSpec(.parse_expected_dot_lparen, "parse_expected_dot_lparen", "expected ',' or ')', found '='"),
+        errSpec(.parse_foreign_function_with_body, "parse_foreign_function_with_body", "foreign 函数不能包含函数体"),
+        errSpec(.parse_foreign_func_must_declare_return_type, "parse_foreign_func_must_declare_return_type", "foreign 函数必须显式声明返回类型"),
+        errSpec(.parse_illegal_declaration_pattern, "parse_illegal_declaration_pattern", "类或结构体成员变量只能使用绑定模式"),
+        errSpec(.parse_expected_decl, "parse_expected_decl", "expected declaration"),
+        errSpec(.sema_cannot_have_default_param, "sema_cannot_have_default_param", "open 函数不允许使用默认参数"),
+        errSpec(.sema_not_a_type, "sema_not_a_type", "该标识符不是类型声明"),
+        errSpec(.sema_prop_method_target_type_mismatch, "sema_prop_method_target_type_mismatch", "setter 形参类型必须与属性类型一致"),
+        errSpec(.sema_apilevel_invalid_version_format, "sema_apilevel_invalid_version_format", "@!APILevel 的 since 版本格式非法"),
+        errSpec(.sema_invalid_return, "sema_invalid_return", "'return' 必须位于函数体内"),
+        errSpec(.sema_const_func_no_type_conversion, "sema_const_func_no_type_conversion", "const 函数内不允许使用类型转换表达式"),
+        errSpec(.sema_iflet_type_conv_paren, "sema_iflet_type_conv_paren", "if-let 条件中的类型转换需要额外括号"),
+        errSpec(.sema_nothing_type_not_allowed, "sema_nothing_type_not_allowed", "Nothing 类型不能用于该位置"),
+        errSpec(.sema_quote_requires_ast_import, "sema_quote_requires_ast_import", "使用 quote 表达式需要导入 std.ast"),
+        errSpec(.sema_synchronized_requires_sync_import, "sema_synchronized_requires_sync_import", "使用 synchronized 表达式需要导入 std.sync"),
+        errSpec(.sema_cannot_capture_cstruct, "sema_cannot_capture_cstruct", "函数捕获的局部变量不能为 @C 结构体类型"),
+        errSpec(.sema_variadic_func_as_value, "sema_variadic_func_as_value", "变长 foreign 函数不能作为值使用"),
+        errSpec(.sema_ambiguous_import, "sema_ambiguous_import", "导入的声明存在二义性"),
+        errSpec(.sema_access_hidden_member, "sema_access_hidden_member", "引用了被 @!Hide 隐藏的成员"),
+        errSpec(.sema_apilevel_ref_higher, "sema_apilevel_ref_higher", "引用了高于当前作用域 API 级别的声明"),
+        errSpec(.sema_hide_mismatch, "sema_hide_mismatch", "隐藏成员实现或覆写时基成员必须同样标记 @!Hide 且 isChecked 一致"),
+        errSpec(.sema_hide_extend_checked_mismatch, "sema_hide_extend_checked_mismatch", "成员 @!Hide 的 isChecked 参数必须与所属 extend 一致"),
+        errSpec(.sema_flow_expr_no_this_super, "sema_flow_expr_no_this_super", "流表达式中不能使用 this 或 super"),
+        errSpec(.sema_fail_flow_expr_operand_has_named_param, "sema_fail_flow_expr_operand_has_named_param", "流表达式操作数不能包含命名参数"),
+
+        // --- 宏展开与词法/语法规则补登记（p1_macro_parser） ---
+        errSpec(.lex_expected_quote_in_raw_string, "lex_expected_quote_in_raw_string", "expected '#' or '\"' in raw string"),
+        errSpec(.parse_package_name_has_backtick, "parse_package_name_has_backtick", "cannot using '`' in package name"),
+        errSpec(.parse_expected_public_before_macro_decl, "parse_expected_public_before_macro_decl", "macro declaration must be modified with 'public'"),
+        errSpec(.parse_illegal_macro_expand_input_args_without_paren, "parse_illegal_macro_expand_input_args_without_paren", "unexpected parameters for macro invocation here"),
+        errSpec(.parse_illegal_macro_expand_input_args, "parse_illegal_macro_expand_input_args", "illegal macro expand input arguments"),
+        errSpec(.parse_illegal_macro_expand_attr_args, "parse_illegal_macro_expand_attr_args", "illegal macro expand attr arguments"),
+        errSpec(.parse_invalid_incre_expr, "parse_invalid_incre_expr", "cannot increment a un-assignable expression"),
+        errSpec(.parse_expected_expression, "parse_expected_expression", "expected expression"),
+        errSpec(.parse_expected_token, "parse_expected_token", "expected token"),
+        errSpec(.parse_expected_type, "parse_expected_type", "expected type"),
+        errSpec(.parse_expected_identifier, "parse_expected_identifier", "expected identifier"),
+        errSpec(.parse_expected_item, "parse_expected_item", "expected declaration or item"),
+        errSpec(.parse_unclosed_delimiter, "parse_unclosed_delimiter", "unclosed delimiter"),
+        errSpec(.parse_illegal_token, "parse_illegal_token", "illegal token"),
+        errSpec(.parse_expected_operator_or_end, "parse_expected_operator_or_end", "expected operator or end of expression"),
+        errSpec(.parse_duplicated_annotation, "parse_duplicated_annotation", "duplicated annotation"),
+        errSpec(.parse_trailing_closure_only_follow_name, "parse_trailing_closure_only_follow_name", "trailing closure can only follow a name, call, array literal, or macro expand expression"),
+        warnSpec(.parse_dangling_doc_comment, "parse_dangling_doc_comment", "dangling doc comment has no target declaration"),
+        errSpec(.macro_expect_one_expr, "macro_expect_one_expr", "expected one expr, but found exprs or other node"),
+        errSpec(.macro_expand_invalid_attr_tokens, "macro_expand_invalid_attr_tokens", "illegal attribute tokens in macro call"),
+        errSpec(.macro_expand_invalid_escape, "macro_expand_invalid_escape", "invalid escape in macro call"),
+        errSpec(.macro_expand_invalid_input_tokens, "macro_expand_invalid_input_tokens", "illegal input tokens in macro call"),
+        errSpec(.macro_ambiguous_match, "macro_ambiguous_match", "ambiguous macro match"),
+        errSpec(.macro_undeclared_identifier, "macro_undeclared_identifier", "macro call is not expanded"),
+        errSpec(.macro_build_in_unexpect_params_attrs, "macro_build_in_unexpect_params_attrs", "built-in macro does not accept attributes"),
+        errSpec(.macro_build_in_unexpect_params, "macro_build_in_unexpect_params", "built-in macro does not accept parameters"),
+        errSpec(.sema_invalid_mut_modifier_extend_of_struct, "sema_invalid_mut_modifier_extend_of_struct", "只有 struct 及其扩展成员允许使用 mut 修饰符（prop 除外）"),
+        errSpec(.sema_cannot_instantiated_by_incomplete_type, "sema_cannot_instantiated_by_incomplete_type", "泛型类型实参不能是缺少静态成员实现的接口类型"),
+        errSpec(.sema_hide_at_func_param, "sema_hide_at_func_param", "函数形参不能标注 @!Hide"),
+        errSpec(.sema_use_expr_without_import, "sema_use_expr_without_import", "使用该表达式需要导入对应包"),
+        errSpec(.sema_ambiguous_use, "sema_ambiguous_use", "标识符存在二义性使用"),
+        errSpec(.sema_core_object_not_found_when_no_prelude, "sema_core_object_not_found_when_no_prelude", "使用 --no-prelude 时必须存在 std.core.Object"),
+        errSpec(.sema_invalid_override_or_redefine_member_in_interface, "sema_invalid_override_or_redefine_member_in_interface", "不能用 abstract 成员覆写已实现接口成员"),
+        errSpec(.sema_used_before_initialization, "sema_used_before_initialization", "变量使用前尚未初始化"),
+        errSpec(.sema_illegal_usage_of_super_member, "sema_illegal_usage_of_super_member", "调用 super() 前不能使用父类成员"),
     };
     for (entries) |spec| {
         arr.set(spec.id, spec);
@@ -552,6 +622,68 @@ pub fn inferIdFromMessage(msg: []const u8) ?Id {
         .{ "目标成员在当前作用域不可访问", .sema_inaccessible_symbol },
         .{ "目标枚举类型中不存在该构造器", .sema_enum_ctor_not_found },
         .{ "目标标识符在当前作用域不可访问", .sema_inaccessible_symbol },
+        .{ "该标识符不是类型声明", .sema_not_a_type },
+        .{ "'inout' 操作数不能为尺寸为零的类型", .sema_inout_arg_type },
+        .{ "'return' 必须位于函数体内", .sema_invalid_return },
+        .{ "C 函数变长实参类型必须满足 CType 约束", .sema_cfunc_signature_not_ctype },
+        .{ "CFunc Lambda 不能捕获外层变量", .sema_cfunc_cannot_capture_var },
+        .{ "Unit 不能作为 CFunc 变长实参类型", .sema_cfunc_unit_param },
+        .{ "const 函数内不允许使用类型转换表达式", .sema_const_func_no_type_conversion },
+        .{ "for-in 模式必须为不可反驳模式", .sema_pattern_irrefutable },
+        .{ "if-let 条件中的类型转换需要额外括号", .sema_iflet_type_conv_paren },
+        .{ "match 表达式缺少 default 分支", .sema_nonexhaustive_patterns },
+        .{ "return type of 'main' is not 'Integer' or 'Unit'", .sema_main_return_type },
+        .{ "this/super 构造器委托调用必须是构造器函数体的第一条语句", .sema_illegal_place_of_calling_this_or_super },
+        .{ "throw 表达式的值类型不能为 Nothing", .sema_nothing_type_not_allowed },
+        .{ "下标表达式类型不能为 Nothing", .sema_nothing_type_not_allowed },
+        .{ "不允许单独使用 super 表达式", .sema_invalid_super_expression },
+        .{ "不完整区间下标中不允许指定步长", .sema_range_type_invalid },
+        .{ "不能在变量初始化之前捕获该变量", .sema_capture_before_initialization },
+        .{ "不能对 const 绑定的成员或元素赋值", .sema_assign_immutable },
+        .{ "使用 quote 表达式需要导入 std.ast", .sema_quote_requires_ast_import },
+        .{ "使用 synchronized 表达式需要导入 std.sync", .sema_synchronized_requires_sync_import },
+        .{ "元组不能作为 C 函数变长参数", .sema_cfunc_signature_not_ctype },
+        .{ "函数捕获的局部变量不能为 @C 结构体类型", .sema_cannot_capture_cstruct },
+        .{ "函数组合运算符 ~> 两侧可调用对象存在多个单参数重载，存在二义性", .sema_ambiguous_operator },
+        .{ "区间表达式元素类型不能为浮点类型", .sema_range_type_invalid },
+        .{ "变量在初始化之前被读取", .sema_var_used_before_init },
+        .{ "变长 foreign 函数不能作为值使用", .sema_variadic_func_as_value },
+        .{ "同一作用域内局部函数存在重载冲突", .sema_overload_conflict },
+        .{ "字符串插值类型必须实现 ToString 接口", .sema_missing_tostring },
+        .{ "导入的包名或包别名存在二义性", .sema_ambiguous_import },
+        .{ "导入的声明存在二义性", .sema_ambiguous_import },
+        .{ "尾随闭包调用缺少必需实参", .sema_call_arg_count },
+        .{ "局部函数与顶层同名函数使用时存在二义性", .sema_ambiguous_match },
+        .{ "局部函数与顶层同名函数存在二义性", .sema_ambiguous_match },
+        .{ "常量模式类型与选择器类型不匹配", .sema_pattern_mismatch },
+        .{ "引用了被 @!Hide 隐藏的成员", .sema_access_hidden_member },
+        .{ "引用了高于当前作用域 API 级别的声明", .sema_apilevel_ref_higher },
+        .{ "成员 @!Hide 的 isChecked 参数必须与所属 extend 一致", .sema_hide_extend_checked_mismatch },
+        .{ "成员类型实参个数与类型形参个数不匹配", .sema_wrong_type_arg_count },
+        .{ "整数字面量扩展成员调用存在二义性", .sema_ambiguous_match },
+        .{ "整数字面量超出 Int64 范围", .sema_int_literal_out_of_range },
+        .{ "文件间全局变量初始化存在循环依赖", .sema_cyclic_var_init },
+        .{ "构造器委托调用的实参不能使用 this/super 或实例成员", .sema_member_in_ctor_args },
+        .{ "枚举构造器包含载荷时必须传入实参", .sema_enum_ctor_arg_count },
+        .{ "枚举模式缺少构造器参数", .sema_enum_ctor_arg_count },
+        .{ "枚举类型实参后不能再给枚举构造器指定类型实参", .sema_non_generic_type_args },
+        .{ "此处需要编译期常量表达式", .sema_const_expr_required },
+        .{ "泛型实例化后函数签名冲突", .sema_overload_conflict },
+        .{ "泛型实例化导致同名成员函数签名冲突", .sema_overload_conflict },
+        .{ "泛型枚举构造器使用时必须提供枚举类型实参", .sema_generic_type_without_type_argument },
+        .{ "泛型枚举类型作为限定前缀时必须提供类型实参", .sema_generic_type_without_type_argument },
+        .{ "泛型类型使用时必须提供类型实参", .sema_generic_type_without_type_argument },
+        .{ "派生函数返回类型与被覆写成员不兼容", .sema_return_type_incompatible },
+        .{ "该类型未定义下标索引运算符 []", .sema_index_not_supported },
+        .{ "构造器存在递归调用依赖", .sema_recursive_constructor_call },
+        .{ "泛型类型实参不能是该约束自身的接口类型", .sema_generic_arg_constraint_mismatch },
+        .{ "流水线运算符右侧必须为函数值，不能为类型名", .sema_invalid_pipeline_rhs },
+        .{ "流表达式中不能使用 this 或 super", .sema_flow_expr_no_this_super },
+        .{ "流表达式操作数不能包含命名参数", .sema_fail_flow_expr_operand_has_named_param },
+        .{ "隐藏成员实现/覆写时基成员必须同样标记 @!Hide 且 isChecked 一致", .sema_hide_mismatch },
+        .{ "隐藏成员覆写时基成员必须同样标记 @!Hide 且 isChecked 一致", .sema_hide_mismatch },
+        .{ "顶层变量在定义之前使用", .sema_var_used_before_defined },
+        .{ "不能直接覆写父类型通过 extend 提供的接口默认实现", .sema_extend_function_cannot_overridden },
         .{ "目标类型别名不支持直接调用", .sema_not_callable },
         .{ "目标类型别名不是可构造类型", .sema_no_matching_constructor },
         .{ "目标表达式不是可调用类型", .sema_not_callable },
@@ -598,6 +730,33 @@ pub fn inferIdFromMessage(msg: []const u8) ?Id {
         .{ "macro package is not resolved for this call", .sema_macro_package_unresolved },
     });
     if (exact.get(msg)) |id| return id;
+    if (std.mem.startsWith(u8, msg, "未定义的标识符")) return .sema_undeclared_identifier;
+    if (std.mem.startsWith(u8, msg, "expected expression")) return .parse_expected_expression;
+    if (std.mem.startsWith(u8, msg, "expected token")) return .parse_expected_token;
+    if (std.mem.startsWith(u8, msg, "expected type")) return .parse_expected_type;
+    if (std.mem.startsWith(u8, msg, "expected identifier")) return .parse_expected_identifier;
+    if (std.mem.startsWith(u8, msg, "expected declaration or item")) return .parse_expected_decl;
+    if (std.mem.startsWith(u8, msg, "expected declaration, found")) return .parse_expected_decl;
+    if (std.mem.startsWith(u8, msg, "variable declaration")) return .sema_binding_needs_type_or_init;
+    if (std.mem.startsWith(u8, msg, "expected operator or end")) return .parse_expected_operator_or_end;
+    if (std.mem.startsWith(u8, msg, "unclosed delimiter")) return .parse_unclosed_delimiter;
+    if (std.mem.startsWith(u8, msg, "illegal token")) return .parse_illegal_token;
+    if (std.mem.startsWith(u8, msg, "declaration is not allowed in this position")) return .parse_illegal_token;
+    if (std.mem.startsWith(u8, msg, "dangling doc comment")) return .parse_dangling_doc_comment;
+    if (std.mem.startsWith(u8, msg, "trailing closure can only")) return .parse_trailing_closure_only_follow_name;
+    if (std.mem.startsWith(u8, msg, "cannot using '`' in package name")) return .parse_package_name_has_backtick;
+    if (std.mem.startsWith(u8, msg, "macro declaration must be modified with 'public'")) return .parse_expected_public_before_macro_decl;
+    if (std.mem.startsWith(u8, msg, "unexpected parameters for macro invocation")) return .parse_illegal_macro_expand_input_args_without_paren;
+    if (std.mem.startsWith(u8, msg, "illegal macro expand input arguments")) return .parse_illegal_macro_expand_input_args;
+    if (std.mem.startsWith(u8, msg, "illegal macro expand attr arguments")) return .parse_illegal_macro_expand_attr_args;
+    if (std.mem.startsWith(u8, msg, "cannot increment a un-assignable expression") or
+        std.mem.startsWith(u8, msg, "cannot decrement a un-assignable expression")) return .parse_invalid_incre_expr;
+    if (std.mem.startsWith(u8, msg, "macro attributes contain an unescaped")) return .macro_expand_invalid_attr_tokens;
+    if (std.mem.startsWith(u8, msg, "expected one expr, but found exprs")) return .macro_expect_one_expr;
+    if (std.mem.startsWith(u8, msg, "expected '#' or '\"' in raw string")) return .lex_expected_quote_in_raw_string;
+    if (std.mem.startsWith(u8, msg, "undeclared identifier")) return .macro_undeclared_identifier;
+    if (std.mem.startsWith(u8, msg, "duplicated annotation")) return .parse_duplicated_annotation;
+    if (std.mem.startsWith(u8, msg, "macro definition not found")) return .macro_undeclared_identifier;
     if (std.mem.startsWith(u8, msg, "条件编译不支持条件键")) return .sema_when_unknown_key;
     if (std.mem.startsWith(u8, msg, "宏展开失败")) return .sema_macro_expansion_failed;
     return null;
