@@ -1,0 +1,27 @@
+# 冻结的 cjc 诊断 kind 与频次，来源于 scratch/lint_mismatches_summary.json。
+# 每行格式：<cjc_kind> <count>
+chir_dce_unreachable 15
+chir_dce_unreachable_block_in_expression 2197
+chir_dce_unreachable_expression 194
+chir_dce_unreachable_expression_hint 187
+chir_dce_unreachable_function 16
+chir_dce_unused_expression 696
+chir_dce_unused_function 2305
+chir_dce_unused_function_main 38
+chir_dce_unused_operator 132
+chir_dce_unused_variable 57011
+chir_unreachable_pattern 757
+lex_unsecure_unicode 25
+macro_is_deprecated_warning 1
+package_conflict_import 14
+package_shadowed_import 4
+parse_nl_warning 577
+parse_redundant_modifier 4
+sema_capture_has_shadow_variable 19
+sema_deprecated_warning 131
+sema_float_literal_too_small 10
+sema_ignore_open 44
+sema_unreachable_pattern 452
+sema_unused_import 183
+sema_useless_exception_type 5
+typealias_unused_type_parameters 39

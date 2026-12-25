@@ -1,0 +1,26 @@
+{
+  "enabled": true,
+  "global_default": "warning",
+  "cap_lints": "err",
+  "enable": [],
+  "disable": [],
+  "sets": {
+    "opencj::set_default": "warning",
+    "opencj::set_refactor": "warning",
+    "opencj::set_readability": "warning"
+  },
+  "categories": {
+    "opencj::unused": "warning",
+    "opencj::suspicious": "warning",
+    "opencj::deprecated": "warning",
+    "opencj::style": "warning"
+  },
+  "rules": {},
+  "overrides": [
+    {
+      "path_glob": "**/generated/**",
+      "disable": ["opencj::set_dead_code"],
+      "rules": { "opencj::style_confusing_newline": "off" }
+    }
+  ]
+}
