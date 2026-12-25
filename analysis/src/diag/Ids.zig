@@ -10,7 +10,6 @@ pub const Id = enum(u16) {
     // --- 修饰符与声明形态 (decl) ---
     parse_unexpected_modifier,
     parse_modifier_conflict,
-    parse_redundant_modifier,
     parse_duplicate_modifier,
     parse_unexpected_const_modifier_on_variable,
     parse_expected_static_for_const_member_var,

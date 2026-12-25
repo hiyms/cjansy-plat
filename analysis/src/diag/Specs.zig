@@ -53,7 +53,6 @@ pub const all_specs: std.EnumArray(Id, Spec) = blk: {
         // --- 修饰符与声明形态 ---
         errSpec(.parse_unexpected_modifier, "parse_unexpected_modifier", "修饰符不允许出现在当前声明位置"),
         errSpec(.parse_modifier_conflict, "parse_conflict_modifier", "声明上存在相互冲突的修饰符"),
-        warnSpec(.parse_redundant_modifier, "parse_redundant_modifier", "声明上存在冗余修饰符"),
         errSpec(.parse_duplicate_modifier, "parse_duplicate_modifier", "声明上存在重复修饰符"),
         errSpec(.parse_unexpected_const_modifier_on_variable, "parse_unexpected_const_modifier_on_variable", "const 不能与 let 或 var 同时修饰变量声明"),
         errSpec(.parse_expected_static_for_const_member_var, "parse_expected_static_for_const_member_var", "const 成员变量必须同时使用 static 修饰"),

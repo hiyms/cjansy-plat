@@ -32,13 +32,14 @@ const ImportPlan = struct {
 
 /// 为“未定义名字”类诊断追加方案：先补导入，再就近更正。
 ///
-/// 补导入只在候选包恰有一个时产出；就近更正只在可见符号里存在唯一最小码点编辑距离
-/// （1 到 2）的候选时产出。两个方案互相独立，可以同时存在。
+/// 补导入只在候选包恰有一个时产出，标记为 `.machine_applicable`；就近更正只在可见符号里
+/// 存在唯一最小码点编辑距离（1 到 2）的候选时产出，因可能猜错作者意图标记为
+/// `.maybe_incorrect`。两个方案互相独立，可以同时存在。
 pub fn appendSchemes(
     db: *Database,
     alloc: std.mem.Allocator,
     diagnostic: common.Diagnostic,
-    schemes: *Schemes.SchemeList,
+    schemes: *Schemes.QuickFixSchemeList,
 ) PlatformError!void {
     const spec = specs.byName(diagnostic.id.?) orelse return;
     const content = try db.fileContent(diagnostic.file);
@@ -54,14 +55,14 @@ pub fn appendSchemes(
     try appendRenameScheme(db, alloc, diagnostic, written, is_type_position, schemes);
 }
 
-/// 追加补导入方案：候选包恰有一个时写入一条导入语句。
+/// 追加补导入方案：候选包恰有一个时写入一条导入语句，方案适用度为 `.machine_applicable`。
 fn appendImportScheme(
     db: *Database,
     alloc: std.mem.Allocator,
     diagnostic: common.Diagnostic,
     written: []const u8,
     is_type_position: bool,
-    schemes: *Schemes.SchemeList,
+    schemes: *Schemes.QuickFixSchemeList,
 ) PlatformError!void {
     var packages: std.ArrayListUnmanaged(PackageId) = .empty;
     defer packages.deinit(db.gpa);
@@ -114,10 +115,15 @@ fn appendImportScheme(
 
     if (plans.items.len != 1) return;
     const plan = plans.items[0];
-    var scheme: Schemes.Scheme = .empty;
-    errdefer Schemes.deinitScheme(alloc, &scheme);
-    try Imports.appendImportEdits(db, alloc, diagnostic.file, &.{.{ .pkg = plan.pkg, .name = plan.name }}, &scheme);
-    if (scheme.items.len == 0) return;
+    var scheme: Schemes.QuickFixScheme = .{ .applicability = .machine_applicable };
+    errdefer Schemes.deinitQuickFixScheme(alloc, &scheme);
+    const description = try std.fmt.allocPrint(alloc, "add import for `{s}`", .{plan.name});
+    Schemes.setQuickFixDescriptionOwned(alloc, &scheme, description);
+    try Imports.appendImportEdits(db, alloc, diagnostic.file, &.{.{ .pkg = plan.pkg, .name = plan.name }}, &scheme.edits);
+    if (scheme.edits.items.len == 0) {
+        Schemes.deinitQuickFixScheme(alloc, &scheme);
+        return;
+    }
     try schemes.append(alloc, scheme);
 }
 
@@ -222,13 +228,15 @@ fn isRenameCandidate(kind: SymbolKind) bool {
 }
 
 /// 追加就近更正方案：取可见符号里唯一最小码点编辑距离（1 到 2）的候选作为替换文本。
+///
+/// 最近名称可能不符合作者意图，方案适用度为 `.maybe_incorrect`。
 fn appendRenameScheme(
     db: *Database,
     alloc: std.mem.Allocator,
     diagnostic: common.Diagnostic,
     written: []const u8,
     is_type_position: bool,
-    schemes: *Schemes.SchemeList,
+    schemes: *Schemes.QuickFixSchemeList,
 ) PlatformError!void {
     const scope_view = (try db.scopeAt(diagnostic.file, diagnostic.range.start)) orelse return;
     const visible = try scope_view.collectVisibleSymbols(db.gpa, diagnostic.range.start);
@@ -256,12 +264,18 @@ fn appendRenameScheme(
     }
     if (best_label == null or ambiguous) return;
 
-    var scheme: Schemes.Scheme = .empty;
-    errdefer Schemes.deinitScheme(alloc, &scheme);
-    try scheme.append(alloc, .{
+    var scheme: Schemes.QuickFixScheme = .{ .applicability = .maybe_incorrect };
+    errdefer Schemes.deinitQuickFixScheme(alloc, &scheme);
+    const description = try std.fmt.allocPrint(alloc, "replace `{s}` with `{s}`", .{ written, best_label.? });
+    Schemes.setQuickFixDescriptionOwned(alloc, &scheme, description);
+    const replacement = try alloc.dupe(u8, best_label.?);
+    scheme.edits.append(alloc, .{
         .range = diagnostic.range,
-        .new_text = try alloc.dupe(u8, best_label.?),
-    });
+        .new_text = replacement,
+    }) catch |err| {
+        alloc.free(replacement);
+        return err;
+    };
     try schemes.append(alloc, scheme);
 }
 
@@ -274,8 +288,8 @@ test "唯一导出包命中时补具名导入" {
     const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f() { helper() }\n", .{});
     const span = sourceSpan(try db.fileContent(app), "helper()", 6);
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_identifier",
         .file = app,
@@ -286,7 +300,9 @@ test "唯一导出包命中时补具名导入" {
     }, &schemes);
 
     try std.testing.expectEqual(@as(usize, 1), schemes.items.len);
-    try std.testing.expectEqualStrings("import dep.helper\n", schemes.items[0].items[0].new_text);
+    try std.testing.expectEqual(common.Applicability.machine_applicable, schemes.items[0].applicability);
+    try std.testing.expectEqualStrings("add import for `helper`", schemes.items[0].description);
+    try std.testing.expectEqualStrings("import dep.helper\n", schemes.items[0].edits.items[0].new_text);
 }
 
 test "多个包导出同名符号时不补导入" {
@@ -299,8 +315,8 @@ test "多个包导出同名符号时不补导入" {
     const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f() { helper() }\n", .{});
     const span = sourceSpan(try db.fileContent(app), "helper()", 6);
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_identifier",
         .file = app,
@@ -321,8 +337,8 @@ test "枚举构造器按枚举类型导入" {
     const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f() { Red }\n", .{});
     const span = sourceSpan(try db.fileContent(app), "Red }", 3);
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_identifier",
         .file = app,
@@ -333,7 +349,7 @@ test "枚举构造器按枚举类型导入" {
     }, &schemes);
 
     try std.testing.expectEqual(@as(usize, 1), schemes.items.len);
-    try std.testing.expectEqualStrings("import dep.Color\n", schemes.items[0].items[0].new_text);
+    try std.testing.expectEqualStrings("import dep.Color\n", schemes.items[0].edits.items[0].new_text);
 }
 
 test "类型位置不接受枚举构造器与函数" {
@@ -345,8 +361,8 @@ test "类型位置不接受枚举构造器与函数" {
     const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f(x: Red) {}\n", .{});
     const span = sourceSpan(try db.fileContent(app), "Red)", 3);
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_type_name",
         .file = app,
@@ -371,8 +387,8 @@ test "补导入与就近更正同时产出" {
     );
     const span = sourceSpan(try db.fileContent(app), "helper(", 6);
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_identifier",
         .file = app,
@@ -383,10 +399,14 @@ test "补导入与就近更正同时产出" {
     }, &schemes);
 
     try std.testing.expectEqual(@as(usize, 2), schemes.items.len);
-    try std.testing.expectEqualStrings("import dep.helper\n", schemes.items[0].items[0].new_text);
-    try std.testing.expectEqualStrings("helpe", schemes.items[1].items[0].new_text);
-    try std.testing.expectEqual(span.start, schemes.items[1].items[0].range.start);
-    try std.testing.expectEqual(span.end, schemes.items[1].items[0].range.end);
+    try std.testing.expectEqual(common.Applicability.machine_applicable, schemes.items[0].applicability);
+    try std.testing.expectEqual(common.Applicability.maybe_incorrect, schemes.items[1].applicability);
+    try std.testing.expectEqualStrings("add import for `helper`", schemes.items[0].description);
+    try std.testing.expectEqualStrings("import dep.helper\n", schemes.items[0].edits.items[0].new_text);
+    try std.testing.expectEqualStrings("replace `helper` with `helpe`", schemes.items[1].description);
+    try std.testing.expectEqualStrings("helpe", schemes.items[1].edits.items[0].new_text);
+    try std.testing.expectEqual(span.start, schemes.items[1].edits.items[0].range.start);
+    try std.testing.expectEqual(span.end, schemes.items[1].edits.items[0].range.end);
 }
 
 test "类型位置按唯一导出类型补具名导入" {
@@ -398,8 +418,8 @@ test "类型位置按唯一导出类型补具名导入" {
     const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f(x: Widget) {}\n", .{});
     const span = sourceSpan(try db.fileContent(app), "Widget)", 6);
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_type_name",
         .file = app,
@@ -410,7 +430,8 @@ test "类型位置按唯一导出类型补具名导入" {
     }, &schemes);
 
     try std.testing.expectEqual(@as(usize, 1), schemes.items.len);
-    try std.testing.expectEqualStrings("import dep.Widget\n", schemes.items[0].items[0].new_text);
+    try std.testing.expectEqual(common.Applicability.machine_applicable, schemes.items[0].applicability);
+    try std.testing.expectEqualStrings("import dep.Widget\n", schemes.items[0].edits.items[0].new_text);
 }
 
 test "编辑距离超过阈值时不产出更正方案" {
@@ -421,8 +442,8 @@ test "编辑距离超过阈值时不产出更正方案" {
     const app = try db.addWorkspaceFile("/app/main.cj", "package app\nlet count = 1\nfunc main() { ct }\n", .{});
     const span = sourceSpan(try db.fileContent(app), "ct }", 2);
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_identifier",
         .file = app,
@@ -442,8 +463,8 @@ test "宏名与点分成员不产出方案" {
     const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f() {\n    @Missing\n    x.Missing\n}\n", .{});
     const content = try db.fileContent(app);
 
-    var at_schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &at_schemes);
+    var at_schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &at_schemes);
     const at_span = sourceSpan(content, "Missing\n", 7);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_identifier",
@@ -455,8 +476,8 @@ test "宏名与点分成员不产出方案" {
     }, &at_schemes);
     try std.testing.expectEqual(@as(usize, 0), at_schemes.items.len);
 
-    var dot_schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &dot_schemes);
+    var dot_schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &dot_schemes);
     const dot_span = sourceSpan(content, "Missing\n}\n", 7);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_identifier",
@@ -482,8 +503,8 @@ test "同一包内两个枚举同名构造器时不补导入" {
     const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f() { Red }\n", .{});
     const span = sourceSpan(try db.fileContent(app), "Red }", 3);
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_identifier",
         .file = app,
@@ -504,8 +525,8 @@ test "internal 包与当前包无关系时不补导入" {
     const app = try db.addWorkspaceFile("/app/main.cj", "package app\nfunc f() { helper() }\n", .{});
     const span = sourceSpan(try db.fileContent(app), "helper()", 6);
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, .{
         .id = "sema_undeclared_identifier",
         .file = app,
@@ -515,6 +536,51 @@ test "internal 包与当前包无关系时不补导入" {
         .message = "",
     }, &schemes);
     try std.testing.expectEqual(@as(usize, 0), schemes.items.len);
+}
+
+test "上一行注释以点或 @ 结尾不影响下一行未定义标识符产出方案" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/dep/lib.cj", "package dep\npublic func helper() {}\n", .{});
+    const app = try db.addWorkspaceFile(
+        "/app/comment_prev.cj",
+        "package app\nfunc f() {\n    // trailing dot.\n    helper()\n    // trailing at @\n    helper()\n}\n",
+        .{},
+    );
+    const content = try db.fileContent(app);
+    const first_start: u32 = @intCast(std.mem.indexOf(u8, content, "helper()").?);
+    const first_span: common.TextRange = .{ .start = first_start, .end = first_start + 6 };
+    const second_index = std.mem.indexOfPos(u8, content, first_start + 6, "helper()") orelse return error.TestUnexpectedResult;
+    const second_start: u32 = @intCast(second_index);
+    const second_span: common.TextRange = .{ .start = second_start, .end = second_start + 6 };
+
+    var first_schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &first_schemes);
+    try appendSchemes(&db, gpa, .{
+        .id = "sema_undeclared_identifier",
+        .file = app,
+        .range = first_span,
+        .severity = .err,
+        .source = .name_res,
+        .message = "",
+    }, &first_schemes);
+    try std.testing.expectEqual(@as(usize, 1), first_schemes.items.len);
+    try std.testing.expectEqualStrings("add import for `helper`", first_schemes.items[0].description);
+
+    var second_schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &second_schemes);
+    try appendSchemes(&db, gpa, .{
+        .id = "sema_undeclared_identifier",
+        .file = app,
+        .range = second_span,
+        .severity = .err,
+        .source = .name_res,
+        .message = "",
+    }, &second_schemes);
+    try std.testing.expectEqual(@as(usize, 1), second_schemes.items.len);
+    try std.testing.expectEqualStrings("add import for `helper`", second_schemes.items[0].description);
 }
 
 /// 返回 `needle` 在 `content` 中首次出现处、长度为 `len` 的区间（仅用于构造诊断区间）。

@@ -37,6 +37,24 @@ const TypeInterner = type_interner_mod.TypeInterner;
 const TypeListId = ids.TypeListId;
 
 /// 重载决议输入描述（统一覆盖包级函数、局部函数、方法、构造器、带参枚举构造器与运算符重载）。
+/// 调用返回类型期望的三种形态。
+pub const ExpectedRet = union(enum) {
+    /// 没有返回类型期望。
+    none,
+    /// 参与推导并做返回类型子类型过滤。
+    filter: TypeId,
+    /// 仅参与推导，不执行返回类型子类型过滤。
+    hint: TypeId,
+
+    /// 返回期望类型标识；`.none` 返回 `null`。
+    pub fn typeId(self: ExpectedRet) ?TypeId {
+        return switch (self) {
+            .none => null,
+            .filter, .hint => |ty| ty,
+        };
+    }
+};
+
 pub const CallResolveRequest = struct {
     file: common.FileId,
     access_ctx: AccessContext,
@@ -45,8 +63,9 @@ pub const CallResolveRequest = struct {
     args: []const common.HirCallArg,
     trailing_lambda: ?*const common.HirExpr = null,
     explicit_type_args: []const TypeId = &.{},
-    /// 非空时参与泛型返回类型推导，并对形参匹配通过的候选执行返回类型子类型过滤。
-    expected_ret: ?TypeId = null,
+    /// 返回类型期望：`none` 无期望，`filter` 参与泛型推导并执行返回类型子类型过滤，
+    /// `hint` 仅参与泛型类型实参推导（管道右操作数调用的推导期望）。
+    expected_ret: ExpectedRet = .none,
     /// 成员调用或扩展调用时的接收者类型。
     receiver_ty: ?TypeId = null,
     /// 可选预计算实参类型切片（用于二元运算符重载等已提前求值实参的场景，避免重复综合与重复诊断）。
@@ -105,7 +124,9 @@ const MatchedCandidate = struct {
 /// 执行分级重载决议：
 /// 1. 阶段一仅读取 `CallableHeaderSig` 执行可见性过滤与位置/命名/默认参数匹配；
 /// 2. 按 `scope_level` 降序分批检查：高优先级作用域一旦命中合法候选即停止考察更外层；
-/// 3. 对形参匹配通过且存在 `req.expected_ret` 的候选，按需调用 `returnTypeOf` 完成返回类型过滤；
+/// 3. 对形参匹配通过且存在 `req.expected_ret` 期望的候选：`.filter` 与 `.hint` 都参与泛型类型实参求解
+///    与返回类型推导，但只有 `.filter` 对推导出的返回类型执行子类型过滤；`.hint` 不做返回类型过滤
+///    （仅作为管道右操作数调用的推导期望），`.none` 不参与期望相关推导与过滤；
 /// 4. 普通调用无匹配时回退尝试仓颉变长参数 `Array<T>` 打包；
 /// 5. 多合法候选按最具体排序规则选出唯一胜出者，若含枚举构造器或同等具体则报二义性。
 /// 返回结果中的切片借用自 `checker.scratch` 临时内存池，调用者不得单独释放。
@@ -246,7 +267,7 @@ pub fn resolveCallOverload(
                         if (de.kind == .enum_variant and de.owner != null) {
                             if (db.nominalHeaderOf(de.owner.?) catch null) |nh| {
                                 var args: TypeListId = .empty;
-                                if (req.expected_ret) |er| {
+                                if (req.expected_ret.typeId()) |er| {
                                     const raw = er;
                                     if (db.types.get(raw) == .nominal and DefId.eql(db.types.get(raw).nominal.def, de.owner.?)) {
                                         args = db.types.get(raw).nominal.args;
@@ -786,7 +807,7 @@ fn matchSingleCandidate(
     // `xs |> map { x => ... }` 中 `map` 的返回类型 `(Iterable<T>) -> Iterator<R>` 与 `(Array<Int64>) -> _` 的
     // 管道左操作数反推出 `T = Int64`，再由 Lambda 体解出 `R`。期望类型中的 `quest` 位置只匹配不绑定。
     var prebound_from_expected = false;
-    if (req.expected_ret) |exp_ret| {
+    if (req.expected_ret.typeId()) |exp_ret| {
         var ret_template: TypeId = sig.explicit_ret orelse TypeInterner.quest_ty;
         if (ret_template != TypeInterner.quest_ty and ret_template != TypeInterner.err_ty) {
             ret_template = try subtype_mod.substituteNominalParams(db, ret_template, receiver_tps, receiver_targs);
@@ -947,12 +968,12 @@ fn matchSingleCandidate(
         const eff_arg_tys = try refineContextualArgTys(checker, scratch, req, arg_tys, probe_params);
         const ret_sub = try subtype_mod.substituteNominalParams(db, ret_ty, receiver_tps, receiver_targs);
         const s_ret = try solver.liftFromTypeId(ret_sub, &pack.u2i);
-        const s_exp = if (req.expected_ret) |er| try solver.addSolverTy(.{ .concrete = er }) else null;
+        const s_exp = if (req.expected_ret.typeId()) |er| try solver.addSolverTy(.{ .concrete = er }) else null;
 
         // 声明返回类型为期望返回类型的子类型时（构造器返回构造类型、期望为其父接口或父类），
         // 先沿 `promote` 取前者在期望声明下的具体化形式参与反推，使 `BackwardIterator<K, V>` 这类
         // 返回值也能从 `Iterator<(K, V)>` 提供的期望里绑定类型形参；结果类型仍按原声明返回类型取回。
-        const s_ret_ub = if (req.expected_ret) |er| blk: {
+        const s_ret_ub = if (req.expected_ret.typeId()) |er| blk: {
             const promoted = (try promotedRetForUnify(db, req.file, ret_ty, er)) orelse break :blk s_ret;
             break :blk try solver.liftFromTypeId(promoted, &pack.u2i);
         } else s_ret;
@@ -1040,22 +1061,25 @@ fn matchSingleCandidate(
     }
 
     // 对形参匹配通过且存在外层期望返回类型的候选，按需推导返回类型并做子类型过滤
-    if (req.expected_ret) |exp_ret| {
-        if (ret_ty == TypeInterner.quest_ty and cand.ref == .def) {
-            ret_ty = try checker.queryReturnType(cand.ref.def);
-            if (sig.type_params.len > 0 and resolved_type_args != TypeListId.empty) {
-                ret_ty = try subtype_mod.substituteNominalParams(db, ret_ty, sig.type_params, db.types.getList(resolved_type_args));
+    switch (req.expected_ret) {
+        .none => {},
+        .filter, .hint => |exp_ret| {
+            if (ret_ty == TypeInterner.quest_ty and cand.ref == .def) {
+                ret_ty = try checker.queryReturnType(cand.ref.def);
+                if (sig.type_params.len > 0 and resolved_type_args != TypeListId.empty) {
+                    ret_ty = try subtype_mod.substituteNominalParams(db, ret_ty, sig.type_params, db.types.getList(resolved_type_args));
+                }
+                if (cand.member_type_params.len > 0 and cand.member_type_args != TypeListId.empty) {
+                    ret_ty = try subtype_mod.substituteNominalParams(db, ret_ty, cand.member_type_params, db.types.getList(cand.member_type_args));
+                }
             }
-            if (cand.member_type_params.len > 0 and cand.member_type_args != TypeListId.empty) {
-                ret_ty = try subtype_mod.substituteNominalParams(db, ret_ty, cand.member_type_params, db.types.getList(cand.member_type_args));
+            if (req.expected_ret == .filter and ret_ty != TypeInterner.quest_ty and ret_ty != TypeInterner.err_ty) {
+                if (!try subtype_mod.isSubtype(db, req.file, ret_ty, exp_ret, .{})) {
+                    fail_stats.matched_ignoring_expected_ret = true;
+                    return null;
+                }
             }
-        }
-        if (ret_ty != TypeInterner.quest_ty and ret_ty != TypeInterner.err_ty) {
-            if (!try subtype_mod.isSubtype(db, req.file, ret_ty, exp_ret, .{})) {
-                fail_stats.matched_ignoring_expected_ret = true;
-                return null;
-            }
-        }
+        },
     }
 
     return .{

@@ -4,7 +4,7 @@
 
 //! 宏展开编排：根调用收集、逐根提交 provider、按顶层项组装合成源、登记展开记录与位置回溯。
 //!
-//! `Database` 只保留 `ensureExpansions`/`destroyExpansions`/`mapToOrigin` 三个一行转发入口，
+//! `Database` 只保留 `ensureExpansions`/`destroyExpansions`/`mapToOrigin`/`mapToOriginExact` 四个一行转发入口，
 //! 写路径与 `gcTypes`/`removeFile` 通过本文件推进与销毁合成源。
 
 const std = @import("std");
@@ -43,6 +43,7 @@ const RootOutcome = struct {
     text: []const u8,
     status: expansion_mod.ExpansionStatus,
     diagnostics: []const common.Diagnostic,
+    token_origins: []const expansion_mod.TokenOrigin = &.{},
 };
 
 /// 一个顶层项待登记的展开结果（临时内存池）。
@@ -166,6 +167,8 @@ pub fn destroySyntheticFile(db: *Database, fid: common.FileId) PlatformError!voi
         entry.value.deinit();
         db.gpa.destroy(entry.value);
     }
+    // 合成源文件状态已被移除，同步通过统一通知入口让 lint 会话释放该文件的缓存条目。
+    db.notifyLintForgetFile(fid);
     db.source.remove(fid) catch {};
     std.debug.assert(db.expansion_index.get(fid) == null);
 }
@@ -178,6 +181,12 @@ pub fn mapToOrigin(db: *Database, file: common.FileId, range: common.TextRange) 
     return mapToOriginDepth(db, file, range, 0);
 }
 
+/// 严格映射：产物内区间必须由产物 token 精确映射，映射不唯一、只包含生成文本或缺失
+/// `expansion_index` 记录时返回 `null`。
+pub fn mapToOriginExact(db: *Database, file: common.FileId, range: common.TextRange) ?expansion_mod.OriginLocation {
+    return mapToOriginDepthExact(db, file, range, 0);
+}
+
 /// 逐级向上映射；产物本身还可以是合成源（多级展开），因此映射结果需要继续回溯。
 fn mapToOriginDepth(db: *Database, file: common.FileId, range: common.TextRange, depth: usize) ?expansion_mod.OriginLocation {
     if (depth > max_mapping_depth) return null;
@@ -186,6 +195,19 @@ fn mapToOriginDepth(db: *Database, file: common.FileId, range: common.TextRange,
         return mapToOriginDepth(db, origin.file, origin.call_range, depth + 1);
     const mapped = expansion_mod.mapToOrigin(range, record.substitutions, origin.file) orelse return null;
     return mapToOriginDepth(db, mapped.file, mapped.range, depth + 1);
+}
+
+/// 逐级严格映射；任一产物内部区间无法按 token 原始位置精确表示时返回 `null`。
+///
+/// 缺失 `expansion_index` 记录时不能把任意区间回退成整个 `origin.call_range`：那会把 lint
+/// 诊断扩大到宏调用全区间，违背逐级严格映射约定，因此直接返回 `null`。
+fn mapToOriginDepthExact(db: *Database, file: common.FileId, range: common.TextRange, depth: usize) ?expansion_mod.OriginLocation {
+    if (depth > max_mapping_depth) return null;
+    const origin = db.source.expansionOrigin(file) orelse return .{ .file = file, .range = range };
+    const record = db.expansion_index.get(file) orelse return null;
+    const text: ?[]const u8 = db.fileContent(file) catch null;
+    const mapped = expansion_mod.mapToOriginExact(range, record.substitutions, origin.file, text) orelse return null;
+    return mapToOriginDepthExact(db, mapped.file, mapped.range, depth + 1);
 }
 
 /// 确保文件展开已完成：收集根调用、逐个提交 provider、按顶层项组装合成文本并登记合成源。
@@ -248,6 +270,15 @@ pub fn ensureExpansions(db: *Database, file: common.FileId) PlatformError!void {
             }
         }
         if (compile_pending.items.len == 0) {
+            const had_expansions = fs.expansions.len != 0 or fs.macro_calls.len != 0;
+            try destroyExpansions(db, file);
+            fs.expansions = &.{};
+            fs.macro_calls = &.{};
+            fs.expanded_version = null;
+            _ = fs.expansion_arena.reset(.retain_capacity);
+            if (had_expansions and db.source.expansionOrigin(file) == null) {
+                try db.invalidatePackageDecls(try db.packageOfFile(file));
+            }
             fs.expanded_version = src_version;
             return;
         }
@@ -292,7 +323,7 @@ pub fn ensureExpansions(db: *Database, file: common.FileId) PlatformError!void {
         }
     }
 
-    if (expansionsMatch(db, fs, pending.items, resolutions)) {
+    if (expansionsMatch(db, tmp, fs, pending.items, resolutions)) {
         fs.expanded_version = src_version;
         return;
     }
@@ -302,9 +333,10 @@ pub fn ensureExpansions(db: *Database, file: common.FileId) PlatformError!void {
 /// 过滤非活跃 `@When` 子树中的宏根调用，就地压缩 `groups` 并返回保留部分。
 ///
 /// 条件编译先于宏展开：非活跃的顶层声明、嵌套声明、绑定语句、形参与枚举构造器整棵子树
-/// 被编译器删除，其内部宏调用不能进入名字解析或 worker。宏展开项自身的注解按
-/// `When.isItemActive` 求值，但它包裹的子树按编译器 `SKIP_CHILDREN` 规则不求值，
-/// 因此先收集全部宏展开项区间并在求值时排除。
+/// 被编译器删除，其内部宏调用不能进入名字解析或 worker。非活跃区间由
+/// `When.collectInactiveRanges` 统一收集，覆盖项、语句项、表达式、形参与枚举构造器位置的
+/// 宏展开节点及其输入子树，并直接复用 `When.rangeInsideAny` 判断区间包含，避免与 `When`
+/// 侧维护两套分叉的 `SKIP_CHILDREN` 判定与区间辅助函数。
 ///
 /// 展开期求值静默（`Context.diags` 为 `null`），不发射诊断；包级消解与类型检查会再求值一次。
 ///
@@ -320,65 +352,19 @@ fn filterInactiveGroups(
 ) PlatformError![]expansion_mod.RootGroup {
     const when_ctx: when_mod.Context = .{ .db = db, .file = file, .arena = alloc };
     var inactive: std.ArrayListUnmanaged(common.TextRange) = .empty;
-    defer inactive.deinit(db.gpa);
-    var skip: std.ArrayListUnmanaged(common.TextRange) = .empty;
-    defer skip.deinit(db.gpa);
+    defer inactive.deinit(alloc);
 
     var kept: usize = 0;
     for (groups) |*group| {
         const li = lowered.lowered_items[group.caller_item.index()];
         inactive.clearRetainingCapacity();
-        skip.clearRetainingCapacity();
-
-        if (!try when_mod.isItemActive(when_ctx, li.item)) continue;
-
-        // 第一遍：宏展开项包裹的子树不求值 @When（编译器对 MACRO_EXPAND_* 一律 SKIP_CHILDREN）。
-        for (li.nodes) |node| {
-            switch (node) {
-                .item => |it| if (it.* == .macro_expand) try skip.append(db.gpa, it.range()),
-                else => {},
-            }
-        }
-        if (li.item.* == .macro_expand) try appendRangeOnce(db.gpa, &skip, li.item.range());
-
-        // 第二遍：收集非活跃节点的区间。宏展开项自身先于包裹子树求值。
-        for (li.nodes) |node| {
-            // 已落在非活跃子树内的节点不再求值（编译器在条件编译阶段已删除整棵子树）。
-            if (rangeInsideAny(node.range(), inactive.items)) continue;
-            if (node == .item and node.item.* == .macro_expand) {
-                // 处于外层宏输入子树中的嵌套宏展开项不求值（编译器 SKIP_CHILDREN）。
-                if (rangeInsideOuter(node.item.range(), skip.items)) continue;
-                if (!try when_mod.isItemActive(when_ctx, node.item)) {
-                    try appendRangeOnce(db.gpa, &inactive, node.item.range());
-                }
-                continue;
-            }
-            if (rangeInsideAny(node.range(), skip.items)) continue;
-            switch (node) {
-                .item => |it| {
-                    if (!try when_mod.isItemActive(when_ctx, it)) try inactive.append(db.gpa, it.range());
-                },
-                .stmt => |st| switch (st.*) {
-                    .binding => |*b| {
-                        if (!try when_mod.isBindingActive(when_ctx, b)) try inactive.append(db.gpa, b.range);
-                    },
-                    else => {},
-                },
-                .param => |p| {
-                    if (!try when_mod.isParamActive(when_ctx, p)) try inactive.append(db.gpa, p.range());
-                },
-                .variant => |v| {
-                    if (!try when_mod.isVariantActive(when_ctx, v)) try inactive.append(db.gpa, v.range());
-                },
-                else => {},
-            }
-        }
+        try when_mod.collectInactiveRanges(when_ctx, alloc, li, &inactive);
 
         if (inactive.items.len > 0) {
             const roots = try alloc.alloc(expansion_mod.RootCall, group.roots.len);
             var n: usize = 0;
             for (group.roots) |root| {
-                if (rangeInsideAny(root.range, inactive.items)) continue;
+                if (when_mod.rangeInsideAny(root.range, inactive.items)) continue;
                 roots[n] = root;
                 n += 1;
             }
@@ -386,7 +372,7 @@ fn filterInactiveGroups(
             const calls = try alloc.alloc(expansion_mod.RootCall, group.calls.len);
             n = 0;
             for (group.calls) |call| {
-                if (rangeInsideAny(call.range, inactive.items)) continue;
+                if (when_mod.rangeInsideAny(call.range, inactive.items)) continue;
                 calls[n] = call;
                 n += 1;
             }
@@ -399,56 +385,14 @@ fn filterInactiveGroups(
     return groups[0..kept];
 }
 
-/// 判定 `inner` 是否完整落在 `outer` 内（半开区间）。
-///
-/// 指针内存约定：入参均为值结构，不涉及所有权。
-inline fn rangeCovers(outer: common.TextRange, inner: common.TextRange) bool {
-    return outer.start <= inner.start and inner.end <= outer.end;
-}
-
-/// 判定 `range` 是否完整落在任一区间内。
-///
-/// 指针内存约定：`ranges` 仅作只读借用，不转移所有权。
-fn rangeInsideAny(range: common.TextRange, ranges: []const common.TextRange) bool {
-    for (ranges) |outer| {
-        if (rangeCovers(outer, range)) return true;
-    }
-    return false;
-}
-
-/// 判定 `range` 是否完整落在另一个严格更大的区间内；相同区间视为自身。
-///
-/// 指针内存约定：`outers` 仅作只读借用，不转移所有权。
-fn rangeInsideOuter(range: common.TextRange, outers: []const common.TextRange) bool {
-    for (outers) |outer| {
-        if (!rangeCovers(outer, range)) continue;
-        if (outer.start == range.start and outer.end == range.end) continue;
-        return true;
-    }
-    return false;
-}
-
-/// 追加区间；已存在时不重复追加，供多路径重复收集的宏展开项去重。
-///
-/// 指针内存约定：`out` 由调用方提供并负责释放，`range` 为值结构。
-fn appendRangeOnce(
-    gpa: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(common.TextRange),
-    range: common.TextRange,
-) std.mem.Allocator.Error!void {
-    for (out.items) |existing| {
-        if (existing.start == range.start and existing.end == range.end) return;
-    }
-    try out.append(gpa, range);
-}
-
 /// 解析本文件全部宏调用名，产出本次展开使用的唯一一份解析结果表。
 ///
 /// 单段调用名命中本包宏名时结果为 `.same_package`（编译器不允许宏定义与宏调用位于同一包）；
 /// 非表达式、无括号调用未命中宏定义时，若命中同包或可见导入中的 `@Annotation` 类则标记为
 /// `.custom_annotation`，不参与宏展开。
-/// 解析结果由 `rebuildExpansions` 深拷贝进 `FileQueryState.macro_calls`，`expansionsMatch`
-/// 命中时保留旧表，供 `resolveFile` 写早绑定与诊断。
+/// 解析结果由 `rebuildExpansions` 复制进 `FileQueryState.macro_calls`（命中宏定义时的声明原名
+/// `symbol_name` 借用自 `StringInterner`，无需也不能由展开内存池释放），`expansionsMatch` 命中时
+/// 保留旧表，供 `resolveFile` 写早绑定与诊断。
 ///
 /// 指针内存约定：返回值由 `tmp` 分配，随本次展开的临时内存池释放。
 fn resolveMacroCallsForExpansion(
@@ -486,7 +430,12 @@ fn resolveMacroCallsForExpansion(
             if (path.len == 1 and names.contains(path[0].text)) {
                 res.result = .same_package;
             } else switch (resolver.resolve(call.call)) {
-                .found => |found| res.result = .{ .found = found.def },
+                .found => |found| {
+                    res.result = .{ .found = found.def };
+                    // `symbol_name` 借用自 `StringInterner`（随 `Database.deinit` 释放），
+                    // 生命周期覆盖整个数据库；解析临时池只持有切片本身，无需再次深拷贝。
+                    res.symbol_name = found.symbol_name;
+                },
                 .ambiguous => res.result = .ambiguous,
                 .expect_attributed => res.result = .expect_attributed,
                 .expect_plain => res.result = .expect_plain,
@@ -556,12 +505,18 @@ fn filterCustomAnnotationGroups(
     return groups[0..kept];
 }
 
-/// 已有合成源是否与新结果逐项一致（文本相同、未支持标记相同，且解析结果表未变）。
+/// 已有合成源是否与新结果逐项一致（文本、替换表、位置映射、诊断、来源区间与解析表均需相同）。
 ///
 /// 解析结果表也要比较：`expanded_version` 命中时保留旧表，而旧表对应的是上一次 lowering 的
 /// `(item, hir)` 与名字区间，调用点改名但产物文本恰好不变时不能沿用它。
+///
+/// 产物内不含单段无括号调用时，残留宏调用集合不依赖同包 `@Annotation` 类名集合，文本、替换表
+/// 与基础诊断一致即可直接复用旧记录，不再重新推导残留诊断。仅当 `record.annotation_sensitive`
+/// 为真时才加载当前注解名集合，并基于记录中保存的 `product_calls` 描述重新推导诊断与替换标志，
+/// 避免匹配期重新 `lower` 合成源；诊断构造由 `deriveProductDiagnostics` 与重建路径共用。
 fn expansionsMatch(
     db: *Database,
+    tmp: std.mem.Allocator,
     fs: *FileQueryState,
     pending: []const PendingExpansion,
     resolutions: []const file_state_mod.MacroCallResolution,
@@ -570,6 +525,7 @@ fn expansionsMatch(
     for (fs.macro_calls, resolutions) |old, new| {
         if (old.item != new.item or old.hir != new.hir) return false;
         if (old.name_range.start != new.name_range.start or old.name_range.end != new.name_range.end) return false;
+        if (!std.mem.eql(u8, old.symbol_name, new.symbol_name)) return false;
         if (!std.meta.eql(old.result, new.result)) return false;
     }
 
@@ -578,15 +534,216 @@ fn expansionsMatch(
         if (slot != null) existing += 1;
     }
     if (existing != pending.len) return false;
+
+    var anno_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer anno_names.deinit(tmp);
+    var anno_loaded = false;
+    var anno_fingerprint: u64 = 0;
+
     for (pending) |item| {
         if (item.caller_item.index() >= fs.expansions.len) return false;
         const record = fs.expansions[item.caller_item.index()] orelse return false;
+        if (!substitutionsEqual(record.substitutions, item.substitutions)) return false;
+        if (record.base_diagnostic_count != item.diagnostics.len) return false;
+        if (record.diagnostics.len < item.diagnostics.len) return false;
+        if (!diagnosticsEqual(record.diagnostics[0..item.diagnostics.len], item.diagnostics)) return false;
         if (item.unsupported) {
             if (!common.FileId.eql(record.product_file, common.FileId.invalid)) return false;
+            if (record.diagnostics.len != item.diagnostics.len) return false;
             continue;
         }
         const text = db.source.content(record.product_file) catch return false;
         if (!std.mem.eql(u8, text, item.text)) return false;
+        const origin = db.source.expansionOrigin(record.product_file) orelse return false;
+        if (origin.call_range.start != item.call_range.start or origin.call_range.end != item.call_range.end) return false;
+        if (!std.mem.eql(u8, origin.macro_name, item.macro_name)) return false;
+
+        // 产物不含受注解名集合影响的调用时，残留诊断与替换标志不会随注解类变化，直接复用。
+        if (!record.annotation_sensitive) continue;
+
+        if (!anno_loaded) {
+            const pkg = db.packageOfFile(record.caller) catch return false;
+            anno_names = package_mod.collectPackageAnnotationNames(db, tmp, pkg) catch return false;
+            anno_fingerprint = annotationNamesFingerprint(&anno_names);
+            anno_loaded = true;
+        }
+        if (record.annotation_names_fingerprint != anno_fingerprint) return false;
+
+        var match_arena = std.heap.ArenaAllocator.init(db.gpa);
+        defer match_arena.deinit();
+        const derived = deriveProductDiagnostics(
+            match_arena.allocator(),
+            record.caller,
+            record.substitutions,
+            item.call_range,
+            item.diagnostics,
+            record.product_calls,
+            &anno_names,
+        ) catch return false;
+        if (derived.annotation_sensitive != record.annotation_sensitive) return false;
+        if (derived.replaces != record.replaces) return false;
+        if (!diagnosticsEqual(record.diagnostics, derived.diagnostics)) return false;
+    }
+    return true;
+}
+
+/// 计算同包活跃自定义注解类名集合的稳定指纹（与插入顺序无关）。
+///
+/// 集合内容或大小变化都会改变结果：每个名字的 64 位哈希同时异或并按位旋转累加，
+/// 既保证顺序无关，又降低不同名字集合产生相同指纹的概率。
+fn annotationNamesFingerprint(names: *const std.StringHashMapUnmanaged(void)) u64 {
+    var acc: u64 = names.count();
+    var it = names.iterator();
+    while (it.next()) |kv| {
+        const h = std.hash.Wyhash.hash(0xA5A5_5A5A, kv.key_ptr.*);
+        acc ^= h;
+        acc +%= std.math.rotl(u64, h, 29);
+    }
+    return acc;
+}
+
+/// 产物中残留宏调用诊断的固定消息文本（重建与缓存匹配共用同一来源）。
+const product_residual_call_message = "宏展开产物中不允许出现宏调用";
+
+/// 产物内单段无括号调用命中当前同包 `@Annotation` 类名集合时按自定义注解处理，不计入残留。
+inline fn isCustomAnnotationProductCall(
+    call: expansion_mod.ProductCall,
+    anno_names: *const std.StringHashMapUnmanaged(void),
+) bool {
+    const name = call.annotation_name orelse return false;
+    return anno_names.contains(name);
+}
+
+/// 产物残留宏调用诊断的推导结果。
+const ProductDiagnostics = struct {
+    /// 基础诊断前缀 + 按当前注解名集合判定的残留宏调用诊断后缀，由调用方传入的分配器分配。
+    diagnostics: []const common.Diagnostic,
+    /// 产物中不存在残留宏调用，调用点声明可被产物替换。
+    replaces: bool,
+    /// 产物中存在单段无括号调用（可能被自定义注解类名消歧）。
+    annotation_sensitive: bool,
+};
+
+/// 单一的产物残留诊断推导函数：重建记录与缓存匹配都通过本函数计算诊断后缀、`replaces`
+/// 与 `annotation_sensitive`，避免两处维护重复的映射/消息构造逻辑。
+///
+/// `calls` 是产物内全部宏调用的描述（`product_range` 使用产物坐标）；`fallback` 是残留调用
+/// 无法映射回调用点时使用的根调用区间。`base` 逐项深拷贝到 `a` 后追加残留诊断。
+///
+/// 指针内存约定：返回值切片及其文本由 `a` 分配，调用方不得单独释放；`base`、`calls`、
+/// `substitutions` 与 `anno_names` 仅作只读借用。
+fn deriveProductDiagnostics(
+    a: std.mem.Allocator,
+    file: common.FileId,
+    substitutions: []const expansion_mod.Substitution,
+    fallback: common.TextRange,
+    base: []const common.Diagnostic,
+    calls: []const expansion_mod.ProductCall,
+    anno_names: *const std.StringHashMapUnmanaged(void),
+) std.mem.Allocator.Error!ProductDiagnostics {
+    var residual: usize = 0;
+    var sensitive = false;
+    for (calls) |call| {
+        if (call.annotation_name != null) sensitive = true;
+        if (isCustomAnnotationProductCall(call, anno_names)) continue;
+        residual += 1;
+    }
+
+    const out = try a.alloc(common.Diagnostic, base.len + residual);
+    try cloneDiagnosticsInto(a, out[0..base.len], base);
+    var at: usize = base.len;
+    for (calls) |call| {
+        if (isCustomAnnotationProductCall(call, anno_names)) continue;
+        const mapped = expansion_mod.mapToOrigin(call.range, substitutions, file) orelse
+            expansion_mod.OriginLocation{ .file = file, .range = fallback };
+        out[at] = .{
+            .file = file,
+            .range = mapped.range,
+            .severity = .err,
+            .source = .name_res,
+            .message = try a.dupe(u8, product_residual_call_message),
+        };
+        at += 1;
+    }
+    return .{
+        .diagnostics = out,
+        .replaces = residual == 0,
+        .annotation_sensitive = sensitive,
+    };
+}
+
+/// 从产物 `lowered` 收集已完成替换区间内的全部宏调用描述。
+///
+/// `tmp` 用于临时分组收集；返回的描述切片与其中 `annotation_name` 文本由 `out_alloc` 分配，
+/// 随记录所在的展开内存池释放。遍历顺序与 `collectRootCalls` 一致，保证残留诊断后缀顺序稳定。
+fn collectProductCallDescriptors(
+    tmp: std.mem.Allocator,
+    out_alloc: std.mem.Allocator,
+    lowered: *const frontend.LoweredFile,
+    substitutions: []const expansion_mod.Substitution,
+) std.mem.Allocator.Error![]const expansion_mod.ProductCall {
+    const groups = try expansion_mod.collectRootCalls(tmp, lowered);
+    var count: usize = 0;
+    for (groups) |group| {
+        for (group.calls) |call| {
+            if (expansion_mod.insideExpandedProduct(substitutions, call.range)) count += 1;
+        }
+    }
+    const out = try out_alloc.alloc(expansion_mod.ProductCall, count);
+    var at: usize = 0;
+    for (groups) |group| {
+        for (group.calls) |call| {
+            if (!expansion_mod.insideExpandedProduct(substitutions, call.range)) continue;
+            const sensitive_name: ?[]const u8 = if (call.call.path.len == 1 and !call.call.has_parenthesis)
+                try out_alloc.dupe(u8, call.call.path[0].text)
+            else
+                null;
+            out[at] = .{ .range = call.range, .annotation_name = sensitive_name };
+            at += 1;
+        }
+    }
+    return out;
+}
+
+/// 比较两份替换表及其中全部 token 原始位置映射。
+fn substitutionsEqual(a: []const expansion_mod.Substitution, b: []const expansion_mod.Substitution) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x.call_range.start != y.call_range.start or x.call_range.end != y.call_range.end) return false;
+        if (x.product_range.start != y.product_range.start or x.product_range.end != y.product_range.end) return false;
+        if (x.status != y.status) return false;
+        if (x.token_origins.len != y.token_origins.len) return false;
+        for (x.token_origins, y.token_origins) |ox, oy| {
+            if (ox.product_range.start != oy.product_range.start or ox.product_range.end != oy.product_range.end) return false;
+            if (ox.origin_range.start != oy.origin_range.start or ox.origin_range.end != oy.origin_range.end) return false;
+        }
+    }
+    return true;
+}
+
+/// 比较两份诊断切片的文件、区间、级别、来源与文本。
+fn diagnosticsEqual(a: []const common.Diagnostic, b: []const common.Diagnostic) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!common.FileId.eql(x.file, y.file)) return false;
+        if (x.range.start != y.range.start or x.range.end != y.range.end) return false;
+        if (x.severity != y.severity) return false;
+        if (std.meta.activeTag(x.source) != std.meta.activeTag(y.source)) return false;
+        switch (x.source) {
+            .linter => |lx| {
+                if (!std.mem.eql(u8, lx, y.source.linter)) return false;
+            },
+            else => {},
+        }
+        if (!std.mem.eql(u8, x.message, y.message)) return false;
+        if (x.related.len != y.related.len) return false;
+        for (x.related, y.related) |rx, ry| {
+            if (rx.range.start != ry.range.start or rx.range.end != ry.range.end) return false;
+            if (!std.mem.eql(u8, rx.message, ry.message)) return false;
+            if (rx.file == null or ry.file == null) {
+                if (rx.file != null or ry.file != null) return false;
+            } else if (!common.FileId.eql(rx.file.?, ry.file.?)) return false;
+        }
     }
     return true;
 }
@@ -653,6 +810,7 @@ fn buildGroupExpansion(
             .root = group.roots[index],
             .product_text = outcome.text,
             .status = outcome.status,
+            .token_origins = outcome.token_origins,
         });
         try diags.appendSlice(tmp, outcome.diagnostics);
     }
@@ -903,7 +1061,66 @@ fn productToOutcome(
 
     // provider 的产物文本只在下次 `expand`/`expand_many` 前有效，必须复制到本次展开的内存池。
     const text = if (status == .expanded) try tmp.dupe(u8, product.product_text) else "";
-    return .{ .text = text, .status = status, .diagnostics = diags.items };
+    const origins = if (status == .expanded)
+        try convertProductTokenOrigins(db, tmp, ctx, root, product.product_tokens)
+    else
+        &.{};
+    return .{ .text = text, .status = status, .diagnostics = diags.items, .token_origins = origins };
+}
+
+/// 把 provider 返回的产物 token 坐标换算成调用点文件区间。
+///
+/// 只接受 `file_id` 为 `0` 或等于调用点文件标识（`ctx.file.index`）的 token；其它文件的 token
+/// 即使行列落在 `root.range` 内也不进入映射（`macro-rt` 已将外部文件位置改写为调用点起点，
+/// 此处为自定义 provider 直接构造的 `ProductTokenOrigin` 补充同一约束）。再按起点与标签命中调用点
+/// 词法单元表且完整落在 `root.range` 内的 token 才保留；宏体生成、位置回退到调用点起点的 token、
+/// 位置无效或产物区间倒置的 token 不进入映射，让对应诊断沿用整个根调用区间的粗略映射。
+/// 返回值在写入替换表前按 `product_range.start` 升序排序，满足 `Substitution.token_origins`
+/// 的升序不变量。
+///
+/// 指针内存约定：返回值由 `tmp` 分配，随本次展开的临时内存池释放。
+fn convertProductTokenOrigins(
+    db: *Database,
+    tmp: std.mem.Allocator,
+    ctx: ExpansionContext,
+    root: expansion_mod.RootCall,
+    product_tokens: []const macro_mod.ProductTokenOrigin,
+) PlatformError![]const expansion_mod.TokenOrigin {
+    if (product_tokens.len == 0) return &.{};
+    var origins: std.ArrayListUnmanaged(expansion_mod.TokenOrigin) = .empty;
+    for (product_tokens) |token| {
+        if (token.file_id != 0 and token.file_id != ctx.file.index) continue;
+        if (token.line <= 0 or token.column <= 0) continue;
+        if (token.product_range.start > token.product_range.end) continue;
+        const position: common.Position = .{
+            .line = @intCast(token.line - 1),
+            .column = @intCast(token.column - 1),
+        };
+        const offset = db.source.offsetOf(ctx.file, position) catch continue;
+        if (offset < root.range.start or offset >= root.range.end) continue;
+        const source_token = callerTokenAt(ctx.tokens, offset, token.tag) orelse continue;
+        if (source_token.span.start < root.range.start or source_token.span.end > root.range.end) continue;
+        try origins.append(tmp, .{
+            .product_range = token.product_range,
+            .origin_range = .{ .start = source_token.span.start, .end = source_token.span.end },
+        });
+    }
+    std.mem.sort(expansion_mod.TokenOrigin, origins.items, {}, expansion_mod.tokenOriginOrder);
+    return origins.items;
+}
+
+/// 在调用点词法单元表中按起点与标签查找 token；不存在时返回 `null`。
+fn callerTokenAt(tokens: []const common.Token, offset: u32, tag: common.TokenTag) ?common.Token {
+    var lo: usize = 0;
+    var hi: usize = tokens.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (tokens[mid].span.start < offset) lo = mid + 1 else hi = mid;
+    }
+    while (lo < tokens.len and tokens[lo].span.start == offset) : (lo += 1) {
+        if (tokens[lo].tag == tag) return tokens[lo];
+    }
+    return null;
 }
 
 /// 展开内置宏：把调用点直接换成字面量，不进入宏名解析与 provider。
@@ -1094,8 +1311,8 @@ fn buildMacroBindings(
 /// 工作区与外部文件还要失效本包及下游的包声明（新产物的声明集会变）；合成源是别的文件展开的
 /// 产物，包声明由调用点文件负责，因此它只销毁自己和后代。
 ///
-/// `resolutions` 是本文件的宏调用名解析结果表，深拷贝进 `fs.macro_calls`，与 `expansions`
-/// 同属 `expansion_arena`。
+/// `resolutions` 是本文件的宏调用名解析结果表，元素数组复制进 `fs.macro_calls`（与 `expansions`
+/// 同属 `expansion_arena`）；其中 `symbol_name` 文本借用自全局 `StringInterner`，随数据库释放。
 fn rebuildExpansions(
     db: *Database,
     file: common.FileId,
@@ -1121,9 +1338,11 @@ fn rebuildExpansions(
     const tmp = tmp_state.allocator();
     var anno_names = try @import("../resolve/package.zig").collectPackageAnnotationNames(db, tmp, pkg);
     defer anno_names.deinit(tmp);
+    const anno_fingerprint = annotationNamesFingerprint(&anno_names);
 
-    const cloned_resolutions = try a.alloc(file_state_mod.MacroCallResolution, resolutions.len);
-    @memcpy(cloned_resolutions, resolutions);
+    // `symbol_name` 借用自 `StringInterner`（生命周期覆盖整个 `Database`），
+    // 复制元素本身即可，无需把声明名文本再深拷贝进 `expansion_arena`。
+    const cloned_resolutions = try a.dupe(file_state_mod.MacroCallResolution, resolutions);
 
     const slots = try a.alloc(?*const ExpansionRecord, item_count);
     @memset(slots, null);
@@ -1135,9 +1354,10 @@ fn rebuildExpansions(
                 .caller = file,
                 .caller_item = item.caller_item,
                 .product_file = common.FileId.invalid,
-                .substitutions = try a.dupe(expansion_mod.Substitution, item.substitutions),
+                .substitutions = try cloneSubstitutions(a, item.substitutions),
                 .product_items = &.{},
                 .diagnostics = try cloneDiagnostics(a, item.diagnostics),
+                .base_diagnostic_count = @intCast(item.diagnostics.len),
             };
         } else {
             const synthetic = try db.source.addExpansion(item.text, .{
@@ -1150,16 +1370,28 @@ fn rebuildExpansions(
             synthetic_state.last_pkg = pkg;
             _ = try db.parse(synthetic);
             const synthetic_lowered = try db.lower(synthetic);
-            var residual = false;
-            const product_diags = try collectProductDiagnostics(tmp, a, file, synthetic_lowered, item.substitutions, item.call_range, item.diagnostics, &anno_names, &residual);
+            const product_calls = try collectProductCallDescriptors(tmp, a, synthetic_lowered, item.substitutions);
+            const derived = try deriveProductDiagnostics(
+                a,
+                file,
+                item.substitutions,
+                item.call_range,
+                item.diagnostics,
+                product_calls,
+                &anno_names,
+            );
             record.* = .{
                 .caller = file,
                 .caller_item = item.caller_item,
                 .product_file = synthetic,
-                .substitutions = try a.dupe(expansion_mod.Substitution, item.substitutions),
+                .substitutions = try cloneSubstitutions(a, item.substitutions),
                 .product_items = try collectProductItems(a, synthetic_lowered, item.substitutions),
-                .diagnostics = product_diags,
-                .replaces = !residual,
+                .diagnostics = derived.diagnostics,
+                .replaces = derived.replaces,
+                .base_diagnostic_count = @intCast(item.diagnostics.len),
+                .annotation_sensitive = derived.annotation_sensitive,
+                .annotation_names_fingerprint = anno_fingerprint,
+                .product_calls = product_calls,
             };
             try db.expansion_index.put(db.gpa, synthetic, record);
         }
@@ -1171,63 +1403,18 @@ fn rebuildExpansions(
     fs.expanded_version = version;
 }
 
-/// 合并调用点诊断与产物里残留宏调用的诊断。
+/// 深拷贝替换表及其每个替换的 token 原始位置映射。
 ///
-/// 编译器对重解析后仍含宏调用的产物报错并放弃替换（`HasMacroCallInNode`）；这里同样只报错、
-/// 不再递归展开合成源。残留调用的区间按替换表映射回调用点，映射失败时退回本组的根调用区间。
-///
-/// 指针内存约定：返回值与其内部消息文本由 `a` 分配，随记录所在的展开内存池释放。
-/// `residual_found` 返回产物里是否还有宏调用，供调用方标记记录不替换调用点声明。
-/// 合并调用点诊断与产物里残留宏调用的诊断。
-///
-/// 编译器只检查宏体产出的新节点里是否还有宏调用（`HasMacroCallInNode`）；调用点输入里因为
-/// 兄弟根失败而保留的调用不是产物残留，它已经由该根自己的失败诊断覆盖。因此这里只判定区间
-/// 落在已完成替换的产物区间内的调用。残留调用的区间按替换表映射回调用点，映射失败时退回
-/// 本组的根调用区间。
-///
-/// 指针内存约定：返回值与其内部消息文本由 `a` 分配，随记录所在的展开内存池释放。
-/// `residual_found` 返回产物里是否还有宏调用，供调用方标记记录不替换调用点声明。
-fn collectProductDiagnostics(
-    tmp: std.mem.Allocator,
+/// 指针内存约定：返回值与嵌套切片均由 `a` 分配，随 `ExpansionRecord` 所在的展开内存池释放。
+fn cloneSubstitutions(
     a: std.mem.Allocator,
-    file: common.FileId,
-    lowered: *const frontend.LoweredFile,
-    substitutions: []const expansion_mod.Substitution,
-    fallback: common.TextRange,
-    base: []const common.Diagnostic,
-    anno_names: *const std.StringHashMapUnmanaged(void),
-    residual_found: *bool,
-) PlatformError![]const common.Diagnostic {
-    const groups = try expansion_mod.collectRootCalls(tmp, lowered);
-    var residual: usize = 0;
-    for (groups) |group| {
-        for (group.calls) |call| {
-            if (expansion_mod.insideExpandedProduct(substitutions, call.range) and
-                !(call.call.path.len == 1 and !call.call.has_parenthesis and anno_names.contains(call.call.path[0].text)))
-            {
-                residual += 1;
-            }
-        }
-    }
-    residual_found.* = residual != 0;
-
-    const out = try a.alloc(common.Diagnostic, base.len + residual);
-    try cloneDiagnosticsInto(a, out[0..base.len], base);
-    var at: usize = base.len;
-    for (groups) |group| {
-        for (group.calls) |call| {
-            if (!expansion_mod.insideExpandedProduct(substitutions, call.range)) continue;
-            if (call.call.path.len == 1 and !call.call.has_parenthesis and anno_names.contains(call.call.path[0].text)) continue;
-            const mapped = expansion_mod.mapToOrigin(call.range, substitutions, file) orelse
-                expansion_mod.OriginLocation{ .file = file, .range = fallback };
-            out[at] = .{
-                .file = file,
-                .range = mapped.range,
-                .severity = .err,
-                .source = .name_res,
-                .message = "宏展开产物中不允许出现宏调用",
-            };
-            at += 1;
+    items: []const expansion_mod.Substitution,
+) std.mem.Allocator.Error![]const expansion_mod.Substitution {
+    const out = try a.alloc(expansion_mod.Substitution, items.len);
+    for (items, 0..) |item, index| {
+        out[index] = item;
+        if (item.token_origins.len != 0) {
+            out[index].token_origins = try a.dupe(expansion_mod.TokenOrigin, item.token_origins);
         }
     }
     return out;
@@ -1265,6 +1452,26 @@ test "内置宏字符串字面量转义反斜杠、引号与控制字符" {
     const literal = try cangjieStringLiteral(gpa, "a\\b\"c\nd\re\tf\x01g");
     defer gpa.free(literal);
     try std.testing.expectEqualStrings("\"a\\\\b\\\"c\\nd\\re\\tf\\u{1}g\"", literal);
+}
+
+test "严格映射在缺失展开记录时返回 null 而普通映射保留回退" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const caller = try db.addWorkspaceFile("/strict/missing.cj", "public class Base {}", .{});
+    const synthetic = try db.source.addExpansion("public class Product {}", .{
+        .file = caller,
+        .call_range = .{ .start = 0, .end = 10 },
+        .macro_name = "strict.M",
+        .expansion_id = 0,
+    }, .{});
+    _ = try db.createFileState(synthetic);
+
+    const loose = db.mapToOrigin(synthetic, .{ .start = 2, .end = 5 }) orelse return error.TestExpectedOrigin;
+    try std.testing.expect(common.FileId.eql(caller, loose.file));
+    try std.testing.expectEqual(common.TextRange{ .start = 0, .end = 10 }, loose.range);
+    try std.testing.expect(db.mapToOriginExact(synthetic, .{ .start = 2, .end = 5 }) == null);
 }
 
 test "非活跃 @When 声明里的宏调用不参与展开解析" {
@@ -1347,4 +1554,52 @@ test "活跃声明内被 @When 过滤的成员宏调用不参与展开解析" {
     try std.testing.expectEqual(@as(usize, 1), not_found);
     const active_fs = db.file_states.get(active_file) orelse return error.MissingFileState;
     try std.testing.expectEqual(@as(usize, 1), active_fs.macro_calls.len);
+}
+
+test "语句位置宏展开项自身的 @When 决定宏调用是否参与展开" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const inactive_src =
+        \\package demo.stmt_inactive
+        \\
+        \\func f(): Unit {
+        \\    @When[os == "Windows"]
+        \\    @UnknownStmtMacro()
+        \\}
+    ;
+    const inactive_file = try db.addWorkspaceFile("/demo/stmt_inactive.cj", inactive_src, .{});
+    const inactive_fs = db.file_states.get(inactive_file) orelse return error.MissingFileState;
+    try std.testing.expectEqual(@as(usize, 0), inactive_fs.macro_calls.len);
+
+    const active_src =
+        \\package demo.stmt_active
+        \\
+        \\func f(): Unit {
+        \\    @When[os == "Linux"]
+        \\    @UnknownStmtMacro()
+        \\}
+    ;
+    const active_file = try db.addWorkspaceFile("/demo/stmt_active.cj", active_src, .{});
+    const active_fs = db.file_states.get(active_file) orelse return error.MissingFileState;
+    try std.testing.expectEqual(@as(usize, 1), active_fs.macro_calls.len);
+    try std.testing.expect(active_fs.macro_calls[0].result == .not_found);
+}
+
+test "宏输入子树内的 @When 不误删外层与嵌套宏调用" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    // 形参默认值中的 `@Inner()` 位于形参宏输入子树内；其外层 `@When` 不应被求值，
+    // 否则整棵形参区间被判非活跃并连带删除内部宏调用。
+    const param_src =
+        \\package demo.param_input
+        \\
+        \\func f(@Param @When[os == "Windows"] x: Int64 = @Inner()): Unit {}
+    ;
+    const param_file = try db.addWorkspaceFile("/demo/param_input.cj", param_src, .{});
+    const param_fs = db.file_states.get(param_file) orelse return error.MissingFileState;
+    try std.testing.expectEqual(@as(usize, 2), param_fs.macro_calls.len);
 }

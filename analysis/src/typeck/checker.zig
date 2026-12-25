@@ -74,7 +74,13 @@ const CallReceiverKind = enum(u8) {
     this_or_super,
 };
 
-/// 表达式综合推导位置标记（与 `cangjie_compiler` 的 `SynPos` 一致）。
+/// 表达式综合推导位置标记。
+///
+/// 在 `cangjie_compiler`（`src/Sema/TypeCheckerImpl.h`）的 `SynPos { NONE, EXPR_ARG,
+/// IMPLICIT_RETURN, LEFT_VALUE, UNUSED }` 基础上扩展：将 `LEFT_VALUE` 拆分为
+/// `left_value_write`（普通赋值左值）与 `left_value_read_write`（复合赋值/自增自减左值）
+/// 以区分 `ReferenceKind.write` 与 `ReferenceKind.read_write`；枚举成员顺序与 cjc 不同，
+/// 不保证二者数值对应。
 pub const SynPos = enum(u8) {
     none,
     expr_arg,
@@ -82,8 +88,44 @@ pub const SynPos = enum(u8) {
     unused,
     /// 语句块末尾表达式位置。
     implicit_return,
-    /// 赋值左值位置。
-    left_value,
+    /// 普通赋值左值位置（覆盖写）。
+    left_value_write,
+    /// 复合赋值与自增自减左值位置（读后写）。
+    left_value_read_write,
+
+    /// 判断位置是否属于赋值或自增自减的左值。
+    pub fn isLeftValue(self: SynPos) bool {
+        return switch (self) {
+            .left_value_write, .left_value_read_write => true,
+            else => false,
+        };
+    }
+
+    /// 返回该位置表达式求值产生的引用种类。
+    pub fn refUse(self: SynPos) ReferenceKind {
+        return switch (self) {
+            .left_value_write => .write,
+            .left_value_read_write => .read_write,
+            else => .read,
+        };
+    }
+};
+
+/// 管道右操作数期望信息。
+const PipelineExpect = struct {
+    /// 约束被调用者本身的期望函数类型，不参与调用结果期望类型判定。
+    callee: ?TypeId = null,
+    /// 被调用结果返回函数的纯推导期望，仅用于被调用者泛型类型实参推导。
+    inference: ?TypeId = null,
+    /// 管道左侧已综合出的类型，供合成调用复用，避免左操作数二次综合。
+    lhs_ty: ?TypeId = null,
+
+    /// 取出并清空当前期望，避免泄漏到嵌套调用。
+    fn take(self: *PipelineExpect) PipelineExpect {
+        const taken = self.*;
+        self.* = .{};
+        return taken;
+    }
 };
 
 /// 跨项对外引用边（供 `references`、`rename`、`callHierarchy` 与静态检查使用）。
@@ -233,10 +275,8 @@ pub const ItemChecker = struct {
     reported_infer_cycle: bool = false,
     /// 当前是否正处于函数实参位置的 Lambda 检查深度。
     in_func_arg_lambda_depth: u32 = 0,
-    /// 管道 `lhs |> rhs(...)` 中右操作数调用表达式的目标函数类型（仅用于约束被调用者，不参与调用结果期望类型）。
-    pipeline_callee_expected: ?TypeId = null,
-    /// 管道左侧已综合出的类型，供合成调用复用，避免左操作数二次综合。
-    pipeline_lhs_ty: ?TypeId = null,
+    /// 管道 `lhs |> rhs(...)` 右操作数的期望信息；取出后立即清空，不泄漏到嵌套调用。
+    pipeline_expect: PipelineExpect = .{},
     /// 当前是否在循环体内（检查 `break`/`continue`）。
     loop_depth: u32 = 0,
     /// 当前作为直接调用被调用者检查的 Lambda 节点下标（允许它被直接调用）。
@@ -1413,7 +1453,7 @@ pub const ItemChecker = struct {
                 return syn;
             },
             .path => |p| {
-                const syn = try self.resolvePathExpr(&p, expected, false, false);
+                const syn = try self.resolvePathExpr(&p, expected, false, false, .read);
                 try self.checkAssignable(p.range, syn, expected);
                 return syn;
             },
@@ -1490,16 +1530,16 @@ pub const ItemChecker = struct {
             .bool_lit => return TypeInterner.bool_ty,
             .unit_lit => return TypeInterner.unit_ty,
             .wildcard => |w| {
-                if (pos != .left_value) {
+                if (!pos.isLeftValue()) {
                     try self.emitDiag(w.range, .err, "通配符 _ 不能作为表达式值使用");
                 }
                 return TypeInterner.err_ty;
             },
             .path => |p| {
                 const prev_left = self.left_value_path;
-                self.left_value_path = pos == .left_value;
+                self.left_value_path = pos.isLeftValue();
                 defer self.left_value_path = prev_left;
-                return self.resolvePathExpr(&p, null, false, false);
+                return self.resolvePathExpr(&p, null, false, false, pos.refUse());
             },
             .field => |f| return self.resolveFieldExpr(&f, null, pos),
             .optional => |o| {
@@ -1513,7 +1553,7 @@ pub const ItemChecker = struct {
             .call => |c| return self.checkCallExpr(&c, null, pos),
             .index => |idx| return self.checkIndexExpr(&idx, pos),
             .inc_dec => |id_e| {
-                const op_ty = try self.synthExpr(id_e.operand, .left_value);
+                const op_ty = try self.synthExpr(id_e.operand, .left_value_read_write);
                 try self.checkAssignableLValue(id_e.operand, false);
                 if (op_ty != TypeInterner.err_ty) {
                     const d = db.types.get(op_ty);
@@ -1563,7 +1603,7 @@ pub const ItemChecker = struct {
                         break :blk_lhs set_ty;
                     }
                     break :blk_lhs try operators_mod.resolveIndexGet(self, base_ty, lhs_idx);
-                } else try self.synthExpr(asg.lhs, .left_value);
+                } else try self.synthExpr(asg.lhs, if (asg.op == .assign) .left_value_write else .left_value_read_write);
                 if (asg.op != .assign and asg.lhs.* == .path and asg.lhs.path.segments.len == 1) {
                     const lkey0: common.HirKey = .{ .item = self.global_item.item, .hir = asg.lhs.path.id };
                     if (self.resolve_data.early_bindings.get(lkey0)) |lb0| {
@@ -2016,7 +2056,7 @@ pub const ItemChecker = struct {
                     self.setNodeType(el.id(), elem_rhs_ty);
                 },
                 else => {
-                    const el_ty = try self.synthExpr(el, .left_value);
+                    const el_ty = try self.synthExpr(el, .left_value_write);
                     try self.checkAssignableLValue(el, true);
                     if (el_ty != TypeInterner.err_ty and elem_rhs_ty != TypeInterner.err_ty) {
                         try self.checkAssignable(el.range(), elem_rhs_ty, el_ty);
@@ -3516,12 +3556,8 @@ pub const ItemChecker = struct {
                     .trailing_lambda = null,
                     .range = b.range,
                 };
-                const prev_callee_expected = self.pipeline_callee_expected;
-                const prev_lhs_ty = self.pipeline_lhs_ty;
-                defer {
-                    self.pipeline_callee_expected = prev_callee_expected;
-                    self.pipeline_lhs_ty = prev_lhs_ty;
-                }
+                const prev_pipeline_expect = self.pipeline_expect;
+                defer self.pipeline_expect = prev_pipeline_expect;
                 if (b.rhs.* == .call) {
                     const lhs_ty = blk: {
                         const prev_suppress = self.suppressing_diags;
@@ -3530,12 +3566,14 @@ pub const ItemChecker = struct {
                         break :blk try self.synthExpr(b.lhs, .none);
                     };
                     if (lhs_ty != TypeInterner.err_ty) {
-                        self.pipeline_lhs_ty = lhs_ty;
-                        self.pipeline_callee_expected = try db.types.intern(.{ .func = .{
-                            .params = try db.types.internList(&.{lhs_ty}),
-                            .ret = TypeInterner.quest_ty,
-                            .is_cfunc = false,
-                        } });
+                        self.pipeline_expect = .{
+                            .lhs_ty = lhs_ty,
+                            .callee = try db.types.intern(.{ .func = .{
+                                .params = try db.types.internList(&.{lhs_ty}),
+                                .ret = TypeInterner.quest_ty,
+                                .is_cfunc = false,
+                            } }),
+                        };
                     }
                 }
                 return self.checkCallExpr(&synth_call, expected, .none);
@@ -3992,7 +4030,7 @@ pub const ItemChecker = struct {
             const idx_ty = self.nodeTypeOf(idx.indices[0].id()) orelse TypeInterner.int64_ty;
             try const_domain_mod.checkIndexBounds(self, idx.base, raw_base, &idx.indices[0], idx_ty, idx.range);
         }
-        const wrap_opt = is_opt_chain and !self.in_optional_chain and pos != .left_value;
+        const wrap_opt = is_opt_chain and !self.in_optional_chain and !pos.isLeftValue();
         return if (wrap_opt) try db.types.internOption(elem_res) else elem_res;
     }
 
@@ -4051,6 +4089,7 @@ pub const ItemChecker = struct {
         expected: ?TypeId,
         allow_type_or_pkg: bool,
         member_base: bool,
+        use: ReferenceKind,
     ) PlatformError!TypeId {
         const db = self.db;
         if (p.segments.len == 0) return TypeInterner.err_ty;
@@ -4095,7 +4134,7 @@ pub const ItemChecker = struct {
                         .is_cfunc_lambda = self.cfunc_lambda_range != null,
                     }, seg0.name.range);
                 }
-                return self.resolveRemainingSegments(p.id, this_ty, p.segments[1..], expected, false, true);
+                return self.resolveRemainingSegments(p.id, this_ty, p.segments[1..], expected, false, true, use);
             }
             if (std.mem.eql(u8, seg0.name.text, "super")) {
                 if (self.frame.owner != null and self.frame.isStatic()) {
@@ -4111,7 +4150,7 @@ pub const ItemChecker = struct {
                     try self.emitDiag(p.range, .err, "不允许单独使用 super 表达式");
                     return TypeInterner.err_ty;
                 }
-                return self.resolveRemainingSegments(p.id, super_ty, p.segments[1..], expected, false, true);
+                return self.resolveRemainingSegments(p.id, super_ty, p.segments[1..], expected, false, true, use);
             }
         }
 
@@ -4228,7 +4267,7 @@ pub const ItemChecker = struct {
                     try self.outgoing_refs.append(self.arena, .{
                         .target = sym.def,
                         .range = seg0.name.range,
-                        .kind = .read,
+                        .kind = use,
                     });
                 }
                 return cur_ty;
@@ -4282,12 +4321,13 @@ pub const ItemChecker = struct {
                     return TypeInterner.err_ty;
                 }
                 if (p.segments.len == 2 and !allow_type_or_pkg) try self.checkUnsafeFunctionValue(seg1.name.range, target_sym);
-                try self.recordLateRef(p.id, seg1.name.range, target_sym, .read);
+                const seg1_use: ReferenceKind = if (p.segments.len == 2) use else .read;
+                try self.recordLateRef(p.id, seg1.name.range, target_sym, seg1_use);
                 cur_ty = try self.typeOfSymbolRef(target_sym, seg1.type_args, expected, seg1.name.range);
                 next_is_type_recv = try self.isTypeReceiverSymbol(target_sym);
                 seg_start = 2;
             }
-            return self.resolveRemainingSegments(p.id, cur_ty, p.segments[seg_start..], expected, next_is_type_recv, false);
+            return self.resolveRemainingSegments(p.id, cur_ty, p.segments[seg_start..], expected, next_is_type_recv, false, use);
         }
 
         // 若为重载函数组（作为高阶函数值使用）
@@ -4297,12 +4337,12 @@ pub const ItemChecker = struct {
                     .resolved => |cand| {
                         const c_ref = cand.ref;
                         if (p.segments.len == 1 and !allow_type_or_pkg) try self.checkUnsafeFunctionValue(seg0.name.range, c_ref);
-                        try self.recordLateRef(p.id, seg0.name.range, c_ref, .read);
+                        try self.recordLateRef(p.id, seg0.name.range, c_ref, if (p.segments.len == 1) use else .read);
                         if (c_ref == .local and self.captured_mut_local_funcs.contains(c_ref.local.idx)) {
                             try self.emitId(seg0.name.range, .sema_use_func_capture_var_alone);
                         }
                         const fn_ty = try self.typeOfSymbolRef(c_ref, seg0.type_args, expected, seg0.name.range);
-                        return self.resolveRemainingSegments(p.id, fn_ty, p.segments[1..], expected, false, false);
+                        return self.resolveRemainingSegments(p.id, fn_ty, p.segments[1..], expected, false, false, use);
                     },
                     .ambiguous => {
                         try self.emitDiag(seg0.name.range, .err, "重载函数作为值使用时存在二义性");
@@ -4325,7 +4365,7 @@ pub const ItemChecker = struct {
             defer db.gpa.free(enum_cands);
             if (enum_cands.len == 1) {
                 const cdef = enum_cands[0];
-                try self.recordLateRef(p.id, seg0.name.range, .{ .def = cdef }, .read);
+                try self.recordLateRef(p.id, seg0.name.range, .{ .def = cdef }, if (p.segments.len == 1) use else .read);
                 if (p.segments.len == 1 and seg0.type_args.len == 0 and !self.suppressing_diags) {
                     const ce = db.getDef(cdef) catch null;
                     if (ce) |xe| if (xe.owner) |owner| {
@@ -4344,7 +4384,7 @@ pub const ItemChecker = struct {
                 }
                 const enum_ty = try self.instantiateEnumCtorValueType(cdef, seg0.type_args, expected, seg0.name.range);
                 if (p.segments.len > 1) {
-                    return self.resolveRemainingSegments(p.id, enum_ty, p.segments[1..], expected, false, false);
+                    return self.resolveRemainingSegments(p.id, enum_ty, p.segments[1..], expected, false, false, use);
                 }
                 return enum_ty;
             } else if (enum_cands.len > 1) {
@@ -4708,12 +4748,14 @@ pub const ItemChecker = struct {
         expected: ?TypeId,
         first_is_type_recv: bool,
         first_is_this_or_super: bool,
+        use: ReferenceKind,
     ) PlatformError!TypeId {
         var cur_ty = start_ty;
         for (segs, 0..) |seg, i| {
             const is_type_recv = if (i == 0) first_is_type_recv else false;
             const is_this_super = if (i == 0) first_is_this_or_super else false;
-            cur_ty = try self.lookupMemberType(hir_id, cur_ty, seg.name, seg.type_args, expected, false, is_type_recv, is_this_super);
+            const seg_use: ReferenceKind = if (i + 1 == segs.len) use else .read;
+            cur_ty = try self.lookupMemberType(hir_id, cur_ty, seg.name, seg.type_args, expected, false, is_type_recv, is_this_super, seg_use);
         }
         return cur_ty;
     }
@@ -4725,8 +4767,8 @@ pub const ItemChecker = struct {
             try self.synthOptionalChainOperand(f.base)
         else
             try self.synthExpr(f.base, .none);
-        const wrap_opt = is_opt_chain and !self.in_optional_chain and pos != .left_value;
-        return self.lookupMemberType(f.id, raw_base, f.name, f.type_args, expected, wrap_opt, false, false);
+        const wrap_opt = is_opt_chain and !self.in_optional_chain and !pos.isLeftValue();
+        return self.lookupMemberType(f.id, raw_base, f.name, f.type_args, expected, wrap_opt, false, false, pos.refUse());
     }
 
     /// 按接收者类型与成员名称查找字段、属性、方法或枚举构造器并记录晚绑定。
@@ -4740,6 +4782,7 @@ pub const ItemChecker = struct {
         wrap_option_result: bool,
         is_type_receiver: bool,
         is_this_or_super: bool,
+        use: ReferenceKind,
     ) PlatformError!TypeId {
         const db = self.db;
         if (recv_ty == TypeInterner.err_ty) return TypeInterner.err_ty;
@@ -4942,7 +4985,7 @@ pub const ItemChecker = struct {
                 }
             }
         }
-        try self.recordLateRef(hir_id, member_name.range, chosen.ref, .read);
+        try self.recordLateRef(hir_id, member_name.range, chosen.ref, use);
         try capture_mod.checkMutableFuncAsValue(db, &self.diagnostics, self.arena, self.global_item.file, member_name.range, chosen.ref, recv_ty);
         try self.checkApiLevelAccess(chosen.ref.def, member_name.range);
 
@@ -5666,15 +5709,14 @@ pub const ItemChecker = struct {
     fn checkCallExpr(self: *ItemChecker, c: *const common.CallExpr, expected: ?TypeId, pos: SynPos) PlatformError!TypeId {
         const db = self.db;
         const scratch = self.scratch.allocator();
-        // 管道右操作数期望类型仅用于本层被调用者（`lhs |> callee` 中 `callee` 的期望类型），
-        // 取出后立即清空，避免泄漏到被调用者内部或实参中的嵌套调用而误判类型
-        const pipeline_callee_expected = self.pipeline_callee_expected;
-        const pipeline_lhs_ty = self.pipeline_lhs_ty;
-        self.pipeline_callee_expected = null;
-        self.pipeline_lhs_ty = null;
+        // 管道右操作数期望仅作用于本层调用，取出后立即清空，避免泄漏到被调用者内部或实参中的嵌套调用。
+        const pipeline_expect = self.pipeline_expect.take();
+        const pipeline_callee_expected = pipeline_expect.callee;
+        const pipeline_lhs_ty = pipeline_expect.lhs_ty;
+        const inference_expected = pipeline_expect.inference;
         const key_callee: common.HirKey = .{ .item = self.global_item.item, .hir = c.callee.id() };
         const is_opt_chain = self.isOptionalChainBase(c.callee);
-        const wrap_opt = is_opt_chain and !self.in_optional_chain and pos != .left_value;
+        const wrap_opt = is_opt_chain and !self.in_optional_chain and !pos.isLeftValue();
         // `lhs |> callee(...)` 中被调用者返回类型必须是以 `lhs` 类型为形参的函数类型；该期望仅供被调用者
         // 泛型实参推导，调用结果的期望类型仍只按 `expected` 判定。
         const call_expected = if (wrap_opt and expected != null)
@@ -6002,7 +6044,7 @@ pub const ItemChecker = struct {
                                 }
                             } else |_| {}
                         } else {
-                            const rty = try self.resolvePathExpr(&prefix_path, null, true, true);
+                            const rty = try self.resolvePathExpr(&prefix_path, null, true, true, .read);
                             if (rty == TypeInterner.err_ty) {
                                 for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
                                 if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
@@ -6037,7 +6079,7 @@ pub const ItemChecker = struct {
                             }
                         }
                     } else {
-                        const rty = try self.resolvePathExpr(&prefix_path, null, true, true);
+                        const rty = try self.resolvePathExpr(&prefix_path, null, true, true, .read);
                         if (rty == TypeInterner.err_ty) {
                             for (c.args) |arg| _ = try self.synthExpr(arg.value, .expr_arg);
                             if (c.trailing_lambda) |tl| _ = try self.synthExpr(tl, .expr_arg);
@@ -6180,7 +6222,7 @@ pub const ItemChecker = struct {
                 .args = c.args,
                 .trailing_lambda = c.trailing_lambda,
                 .explicit_type_args = explicit_targs.items,
-                .expected_ret = call_expected,
+                .expected_ret = if (call_expected) |ty| .{ .filter = ty } else if (inference_expected) |ty| .{ .hint = ty } else .none,
                 .receiver_ty = receiver_ty,
                 .precomputed_arg_tys = if (pipeline_lhs_ty != null and c.args.len == 1) pipeline_pre_tys[0..1] else null,
             });
@@ -6231,10 +6273,15 @@ pub const ItemChecker = struct {
 
         const callee_ty = if (is_opt_chain)
             try self.synthOptionalChainOperand(c.callee)
-        else if (pipeline_callee_expected) |ce|
-            try self.checkExpr(c.callee, ce)
-        else
-            try self.synthExpr(c.callee, .none);
+        else if (pipeline_callee_expected) |ce| blk: {
+            if (c.callee.* == .call) {
+                const prev_pipeline_expect = self.pipeline_expect;
+                self.pipeline_expect.inference = ce;
+                defer self.pipeline_expect = prev_pipeline_expect;
+                break :blk try self.synthExpr(c.callee, .none);
+            }
+            break :blk try self.checkExpr(c.callee, ce);
+        } else try self.synthExpr(c.callee, .none);
         if (callee_ty == TypeInterner.err_ty) {
             try self.synthArgsOfFailedCall(c);
             return TypeInterner.err_ty;
@@ -6358,7 +6405,7 @@ pub const ItemChecker = struct {
                 .args = c.args,
                 .trailing_lambda = c.trailing_lambda,
                 .explicit_type_args = explicit_targs.items,
-                .expected_ret = call_expected,
+                .expected_ret = if (call_expected) |ty| .{ .filter = ty } else .none,
                 .receiver_ty = callee_ty,
             });
             switch (outcome) {
@@ -6496,7 +6543,7 @@ pub const ItemChecker = struct {
                 .args = c.args,
                 .trailing_lambda = c.trailing_lambda,
                 .explicit_type_args = explicit_targs,
-                .expected_ret = ctor_expected,
+                .expected_ret = if (ctor_expected) |ty| .{ .filter = ty } else .none,
                 .receiver_ty = if (targs_id != TypeListId.empty) constructed_ty else null,
             });
             switch (outcome) {
@@ -9026,7 +9073,7 @@ pub const ItemChecker = struct {
             .args = resolved.args,
             .trailing_lambda = null,
             .explicit_type_args = &.{},
-            .expected_ret = null,
+            .expected_ret = .none,
             .receiver_ty = null,
         });
         switch (outcome) {
@@ -10273,8 +10320,8 @@ test "const 函数体内局部 let 与 const 引用合法，非 const 调用仍�
         \\package const_local_ok
         \\const func f(x: Int64): Int64 {
         \\    let a = x
-        \\    const b = 2
-        \\    a + b
+        \\    const B = 2
+        \\    a + B
         \\}
         \\main() { f(1) }
     ;
@@ -10329,7 +10376,7 @@ test "值类型可选链赋值限制与 Array 引用语义" {
     const ok_src =
         \\package opt_array_ok
         \\main() {
-        \\    var a: Option<Array<Int64>> = Some([1, 2])
+        \\    let a: Option<Array<Int64>> = Some([1, 2])
         \\    a?[0] = 3
         \\}
     ;
@@ -10495,4 +10542,57 @@ test "p2a 二轮回归：接口静态成员缺少实现时仍报错" {
     const d_bad = try db.allDiagnostics(gpa, f_bad);
     defer gpa.free(d_bad);
     try expectErrDiagsContaining("接口静态成员未实现", d_bad, "不能直接调用未实现的接口静态成员", 1);
+}
+
+/// 在按起点排序的出现切片中查找精确覆盖给定字节位置的出现。
+fn occurrenceAtStart(list: []const ResolvedIdentOccurrence, start: u32) ?ResolvedIdentOccurrence {
+    for (list) |occ| {
+        if (occ.range.start == start) return occ;
+    }
+    return null;
+}
+
+test "赋值、复合赋值、自增自减、成员写入与调用记录对应引用种类" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const src =
+        \\class A { var v: Int64 = 1 }
+        \\func h() {}
+        \\func f(a: A, x: Int64): Int64 {
+        \\    x = 1
+        \\    x += 2
+        \\    x++
+        \\    a.v = 3
+        \\    a.v += 4
+        \\    h()
+        \\    return x
+        \\}
+    ;
+    const file = try db.addWorkspaceFile("/refkind/refs.cj", src, .{});
+    const lowered = try db.lower(file);
+    const rd = try db.resolve(file);
+    const item_f = common.ItemId.fromIndex(2);
+    const tc_f = try db.typeCheckItem(.{ .file = file, .item = item_f });
+
+    const x_assign_pos: u32 = @intCast(std.mem.indexOf(u8, src, "x = 1").?);
+    const x_compound_pos: u32 = @intCast(std.mem.indexOf(u8, src, "x += 2").?);
+    const x_inc_pos: u32 = @intCast(std.mem.indexOf(u8, src, "x++").?);
+    const h_call_pos: u32 = @intCast(std.mem.lastIndexOf(u8, src, "h()").?);
+    const field_write_pos: u32 = @intCast(std.mem.indexOf(u8, src, "v = 3").?);
+    const field_compound_pos: u32 = @intCast(std.mem.indexOf(u8, src, "v += 4").?);
+
+    const assign_occ = occurrenceAtStart(rd.early_occurrences, x_assign_pos) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ids.ReferenceKind.write, assign_occ.kind);
+    const compound_occ = occurrenceAtStart(rd.early_occurrences, x_compound_pos) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ids.ReferenceKind.read_write, compound_occ.kind);
+    const inc_occ = occurrenceAtStart(rd.early_occurrences, x_inc_pos) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ids.ReferenceKind.read_write, inc_occ.kind);
+    const call_occ = occurrenceAtStart(rd.early_occurrences, h_call_pos) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ids.ReferenceKind.call, call_occ.kind);
+    const field_write_occ = occurrenceAtStart(tc_f.late_occurrences, field_write_pos) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ids.ReferenceKind.write, field_write_occ.kind);
+    const field_compound_occ = occurrenceAtStart(tc_f.late_occurrences, field_compound_pos) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ids.ReferenceKind.read_write, field_compound_occ.kind);
+    _ = lowered;
 }

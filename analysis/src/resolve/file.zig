@@ -89,6 +89,12 @@ const FileResolver = struct {
     tp_scopes: std.ArrayListUnmanaged(TypeParamScope) = .empty,
     /// 当前封闭名义类型或扩展链（内层在尾部）。
     enclosing_defs: std.ArrayListUnmanaged(DefId) = .empty,
+    /// 词法调用帧表（索引 0 为文件根帧，嵌套可调用体与 lambda 依次追加）。
+    frames: std.ArrayListUnmanaged(scope_mod.FrameInfo) = .empty,
+    /// 形参默认值表达式区间及其所属调用帧。
+    default_value_ranges: std.ArrayListUnmanaged(scope_mod.DefaultValueRange) = .empty,
+    /// 当前正在解析的调用帧序号。
+    current_frame: u32 = 0,
     /// 正在解析目标类型的 `type_alias` 自身定义（从类型名查找中排除）。
     exclude_alias_def: ?DefId = null,
     /// 是否正在早绑定宏调用输入子树：置位时 `@When` 不求值、不诊断（编译器对 `MACRO_EXPAND_*`
@@ -103,6 +109,26 @@ const FileResolver = struct {
         self.scope_local_lists.deinit(self.db.gpa);
         self.tp_scopes.deinit(self.db.gpa);
         self.enclosing_defs.deinit(self.db.gpa);
+        self.frames.deinit(self.db.gpa);
+        self.default_value_ranges.deinit(self.db.gpa);
+    }
+
+    /// 进入新的调用帧并返回帧序号；父帧取当前 `current_frame`，调用方负责在退出时恢复。
+    /// `decl_scope` 为该可调用体声明所在的词法作用域下标，`own_scope` 为形参表与体共享的作用域下标。
+    fn pushFrame(
+        self: *FileResolver,
+        range: common.TextRange,
+        decl_scope: ?u32,
+        own_scope: ?u32,
+    ) std.mem.Allocator.Error!u32 {
+        const idx: u32 = @intCast(self.frames.items.len);
+        try self.frames.append(self.db.gpa, .{
+            .parent = self.current_frame,
+            .range = range,
+            .decl_scope = decl_scope,
+            .own_scope = own_scope,
+        });
+        return idx;
     }
 
     /// 压入新的词法作用域并返回其 `ScopeId`。
@@ -905,11 +931,23 @@ const FileResolver = struct {
         scope_id: ScopeId,
         expr: *const common.HirExpr,
     ) PlatformError!void {
+        return self.walkExprUse(item_id, scope_id, expr, .read);
+    }
+
+    /// 按给定引用种类递归遍历表达式；赋值目标与调用被调用者由外层分派传入对应种类。
+    fn walkExprUse(
+        self: *FileResolver,
+        item_id: common.ItemId,
+        scope_id: ScopeId,
+        expr: *const common.HirExpr,
+        use: ReferenceKind,
+    ) PlatformError!void {
         const global_item: ids.GlobalItemId = .{ .file = self.file, .item = item_id };
         switch (expr.*) {
             .path => |p| {
                 if (p.segments.len == 0) return;
                 const seg0 = p.segments[0];
+                const seg0_use: ReferenceKind = if (p.segments.len == 1) use else .read;
                 for (p.segments) |seg| {
                     for (seg.type_args) |*ta| _ = try self.resolveExprTypeNode(item_id, ta);
                 }
@@ -947,7 +985,7 @@ const FileResolver = struct {
                 if (local.found()) {
                     if (local.single) |sym| {
                         try self.early_bindings.put(self.arena, .{ .item = item_id, .hir = p.id }, sym);
-                        try self.recordOcc(seg0.name.range, sym, .read, null);
+                        try self.recordOcc(seg0.name.range, sym, seg0_use, null);
                     }
                     if (local.candidates.len > 0) {
                         try self.early_overloads.put(self.arena, .{ .item = item_id, .hir = p.id }, .{ .candidates = local.candidates });
@@ -971,7 +1009,7 @@ const FileResolver = struct {
                 const res = try self.lookupUnqualified(scope_id, seg0_id, local);
                 if (res.single) |sym| {
                     try self.early_bindings.put(self.arena, .{ .item = item_id, .hir = p.id }, sym);
-                    try self.recordOcc(seg0.name.range, sym, .read, null);
+                    try self.recordOcc(seg0.name.range, sym, seg0_use, null);
                     // 包限定路径继续向后消解第 2 段
                     if (sym == .pkg and p.segments.len >= 2) {
                         const seg1 = p.segments[1];
@@ -979,7 +1017,8 @@ const FileResolver = struct {
                         if (self.db.packageState(sym.pkg)) |ps| {
                             const exps = ps.lookupTop(seg1_id);
                             if (exps.len == 1) {
-                                try self.recordOcc(seg1.name.range, .{ .def = exps[0].def }, .read, null);
+                                const seg1_use: ReferenceKind = if (p.segments.len == 2) use else .read;
+                                try self.recordOcc(seg1.name.range, .{ .def = exps[0].def }, seg1_use, null);
                             }
                         } else |_| {}
                     }
@@ -994,7 +1033,7 @@ const FileResolver = struct {
             },
             .optional => |o| try self.walkExpr(item_id, scope_id, o.operand),
             .call => |c| {
-                try self.walkExpr(item_id, scope_id, c.callee);
+                try self.walkExprUse(item_id, scope_id, c.callee, .call);
                 for (c.args) |arg| try self.walkExpr(item_id, scope_id, arg.value);
                 if (c.trailing_lambda) |tl| try self.walkExpr(item_id, scope_id, tl);
             },
@@ -1002,7 +1041,7 @@ const FileResolver = struct {
                 try self.walkExpr(item_id, scope_id, idx.base);
                 for (idx.indices) |*i| try self.walkExpr(item_id, scope_id, i);
             },
-            .inc_dec => |id_expr| try self.walkExpr(item_id, scope_id, id_expr.operand),
+            .inc_dec => |id_expr| try self.walkExprUse(item_id, scope_id, id_expr.operand, .read_write),
             .unary => |u| try self.walkExpr(item_id, scope_id, u.operand),
             .binary => |b| {
                 try self.walkExpr(item_id, scope_id, b.lhs);
@@ -1010,7 +1049,8 @@ const FileResolver = struct {
             },
             .let_destructor => |ld| try self.walkExpr(item_id, scope_id, ld.value),
             .assign => |asg| {
-                try self.walkExpr(item_id, scope_id, asg.lhs);
+                const lhs_use: ReferenceKind = if (asg.op == .assign) .write else .read_write;
+                try self.walkExprUse(item_id, scope_id, asg.lhs, lhs_use);
                 try self.walkExpr(item_id, scope_id, asg.rhs);
             },
             .range_expr => |r| {
@@ -1036,7 +1076,7 @@ const FileResolver = struct {
                 if (va.trailing_lambda) |tl| try self.walkExpr(item_id, scope_id, tl);
             },
             .tuple_lit => |t| {
-                for (t.elements) |*el| try self.walkExpr(item_id, scope_id, el);
+                for (t.elements) |*el| try self.walkExprUse(item_id, scope_id, el, use);
             },
             .array_lit => |al| {
                 for (al.elements) |el| try self.walkExpr(item_id, scope_id, el.value);
@@ -1139,6 +1179,10 @@ const FileResolver = struct {
             .lambda => |lam| {
                 const parent_level = self.scopes.items[scope_id.idx].scope_level;
                 const lam_scope = try self.pushScope(.param_list, scope_id, null, lam.range, parent_level + 1);
+                const frame_idx = try self.pushFrame(lam.range, scope_id.idx, lam_scope.idx);
+                const prev_frame = self.current_frame;
+                self.current_frame = frame_idx;
+                defer self.current_frame = prev_frame;
                 for (lam.params) |param| {
                     if (!try when_mod.isParamActive(self.whenContext(), &param)) continue;
                     if (package_mod.unwrapHirParam(param)) |hp| {
@@ -1250,7 +1294,7 @@ const FileResolver = struct {
                                 for (c.bounds) |*b| _ = try self.resolveTypeNode(item_id, b);
                             }
                         }
-                        try self.walkFuncBody(item_id, block_scope, f.params, f.ret_type, f.body);
+                        try self.walkFuncBody(item_id, block_scope, f.params, f.ret_type, f.body, f.range);
                     }
                 },
             }
@@ -1285,7 +1329,10 @@ const FileResolver = struct {
                 if (resolve_types) {
                     if (hp.ty) |pt| ann_ty = try self.resolveTypeNode(item_id, pt);
                 }
-                if (hp.default_value) |dv| try self.walkExpr(item_id, param_scope, dv);
+                if (hp.default_value) |dv| {
+                    try self.default_value_ranges.append(self.db.gpa, .{ .frame = self.current_frame, .range = dv.range() });
+                    try self.walkExpr(item_id, param_scope, dv);
+                }
                 if (hp.name) |pn| {
                     _ = try self.addLocal(param_scope, global_item, .param, pn, .{ .item = item_id, .hir = hp.id }, pn.range.end, false, ann_ty, null, true);
                 }
@@ -1295,6 +1342,7 @@ const FileResolver = struct {
     }
 
     /// 遍历函数/构造器/入口形参表与函数体（形参按从左向右顺序可见，支持 `func f(x: Int64, y!: Int64 = x)`）。
+    /// `callable_range` 为该可调用体声明的完整源码区间，作为新建调用帧的范围。
     fn walkFuncBody(
         self: *FileResolver,
         item_id: common.ItemId,
@@ -1302,15 +1350,22 @@ const FileResolver = struct {
         params: []const common.Param,
         ret_type: ?*const common.HirType,
         body: ?*const common.BlockExpr,
+        callable_range: common.TextRange,
     ) PlatformError!void {
+        const frame_idx = try self.pushFrame(callable_range, parent_scope.idx, null);
+        const prev_frame = self.current_frame;
+        self.current_frame = frame_idx;
+        defer self.current_frame = prev_frame;
         const body_range = if (body) |b| b.range else common.TextRange.zero;
         const param_scope = try self.walkParamScope(item_id, parent_scope, params, ret_type, body_range, true);
+        self.frames.items[frame_idx].own_scope = param_scope.idx;
         if (body) |b| {
             try self.walkBlock(item_id, param_scope, b, false);
         }
     }
 
     /// 遍历宏声明的形参表与宏体表达式（宏体为任意表达式，不仅限于块）。
+    /// `macro_range` 为宏声明的完整源码区间，作为新建调用帧的范围。
     fn walkMacroBody(
         self: *FileResolver,
         item_id: common.ItemId,
@@ -1318,8 +1373,14 @@ const FileResolver = struct {
         params: []const common.Param,
         ret_type: ?*const common.HirType,
         body: *const common.HirExpr,
+        macro_range: common.TextRange,
     ) PlatformError!void {
+        const frame_idx = try self.pushFrame(macro_range, parent_scope.idx, null);
+        const prev_frame = self.current_frame;
+        self.current_frame = frame_idx;
+        defer self.current_frame = prev_frame;
         const param_scope = try self.walkParamScope(item_id, parent_scope, params, ret_type, body.range(), false);
+        self.frames.items[frame_idx].own_scope = param_scope.idx;
         try self.walkExpr(item_id, param_scope, body);
     }
 
@@ -1563,9 +1624,14 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
     // 3. 建立本文件所有包级 DefId 的当前版本 DefSourceInfo 与声明标识符定位
     try collectFileDefSourceInfos(&resolver);
 
-    // 4. 创建文件根包顶层作用域并遍历全部顶层声明项
+    // 4. 创建文件根包顶层作用域与根调用帧并遍历全部顶层声明项
     const content = try db.fileContent(file);
     const root_scope = try resolver.pushScope(.package_top, null, null, .{ .start = 0, .end = @intCast(content.len) }, 0);
+    try resolver.frames.append(db.gpa, .{
+        .parent = null,
+        .range = .{ .start = 0, .end = @intCast(content.len) },
+    });
+    resolver.current_frame = 0;
 
     for (lowered.hir_file.items, 0..) |*item, idx| {
         if (!try when_mod.isItemActive(resolver.whenContext(), item)) continue;
@@ -1605,6 +1671,8 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
         .locals = try resolver.locals.toOwnedSlice(a),
         .scope_local_indices = try flat_indices.toOwnedSlice(a),
         .local_callables = try resolver.local_callables.toOwnedSlice(a),
+        .frames = try a.dupe(scope_mod.FrameInfo, resolver.frames.items),
+        .default_value_ranges = try a.dupe(scope_mod.DefaultValueRange, resolver.default_value_ranges.items),
         .def_source_infos = resolver.def_source_infos,
         .explicit_imports = resolver.explicit_imports,
         .explicit_pkg_imports = resolver.explicit_pkg_imports,
@@ -1747,8 +1815,8 @@ fn collectImportBindings(
 
 /// 宏调用解析结果。
 pub const MacroResolution = union(enum) {
-    /// 解析到唯一的宏定义及其所属包。
-    found: struct { def: DefId, package: PackageId },
+    /// 解析到唯一的宏定义、所属包及声明原名末段。
+    found: struct { def: DefId, package: PackageId, symbol_name: []const u8 },
     /// 恰好两个形参个数相同的同名候选。
     ambiguous,
     /// 单候选形参个数不符：调用无属性但定义需要属性参数。
@@ -1853,17 +1921,24 @@ pub const MacroResolver = struct {
 
         if (matched.items.len == 1) {
             const d = matched.items[0];
-            return .{ .found = .{ .def = d, .package = d.pkg } };
+            return .{ .found = .{ .def = d, .package = d.pkg, .symbol_name = self.symbolNameOf(d) } };
         }
         if (matched.items.len == 2) return .ambiguous;
         if (matched.items.len > 2) {
             const d = matched.items[0];
-            return .{ .found = .{ .def = d, .package = d.pkg } };
+            return .{ .found = .{ .def = d, .package = d.pkg, .symbol_name = self.symbolNameOf(d) } };
         }
         if (all_same_name.items.len == 1) {
             return if (want_params == 2) .expect_plain else .expect_attributed;
         }
         return .not_found;
+    }
+
+    /// 返回宏定义声明原名的末段（借用自 `StringInterner`）；无法读取定义时返回空串。
+    fn symbolNameOf(self: *const MacroResolver, def: DefId) []const u8 {
+        const ps = self.db.packages.get(def.pkg) orelse return "";
+        const entry = ps.getDef(def.idx) orelse return "";
+        return self.db.strings.get(entry.name);
     }
 
     /// 判定定义是否为宏。
@@ -2062,20 +2137,39 @@ pub const MacroResolver = struct {
     }
 };
 
+/// 从 `content` 中取出宏名区间文本；区间倒置或越界时返回 `null`。
+fn macroNameSlice(content: []const u8, range: common.TextRange) ?[]const u8 {
+    if (range.start > range.end or range.end > content.len) return null;
+    return content[range.start..range.end];
+}
+
 /// 宏调用名早绑定：只消费 `FileQueryState.macro_calls`，不再自己解析。
 ///
 /// 解析结果由写路径在 `ensureExpansions` 里一次性写入（`MacroCallResolution`），这里只把
-/// `found` 写进早绑定表与段级定位、把 `ambiguous`/`not_found` 转成诊断。`same_package` 不在
+/// `found` 写进早绑定表与段级定位、把 `ambiguous`/`not_found` 转成诊断。校验宏定义世代时
+/// 使用解析时保存的声明原名 `symbol_name`，别名导入调用（`import p.M as N`）也能命中；
+/// `refreshMacroDefId` 会按该名字在当前包声明表重定位新下标（声明顺序变化仍能命中），
+/// 仅当宏声明已不存在或同名宏无法确定时才返回 `null`，此时该调用点不写早绑定与段级定位。
+/// `same_package` 不在
 /// 这里发诊断：宏定义与宏调用同包由 `buildPackageState` 统一报一次。
 ///
 /// 合成源没有自己的展开推进，它的 `macro_calls` 为空：产物里残留的宏调用已由展开记录报错。
 fn resolveMacroCalls(r: *FileResolver) PlatformError!void {
     const a = r.arena;
     const fs = r.db.file_states.get(r.file) orelse return error.InvalidFileId;
+    const content = try r.db.fileContent(r.file);
     for (fs.macro_calls) |res| switch (res.result) {
         .found => |def| {
-            try r.early_bindings.put(a, .{ .item = res.item, .hir = res.hir }, .{ .def = def });
-            try r.recordOcc(res.name_range, .{ .def = def }, .call, null);
+            // 使用解析时命中的声明原名校验世代；别名导入（`import p.M as N`）下调用点拼写
+            // `N` 与声明原名不同，按调用点拼写比较会让早绑定与段级定位被静默丢弃。
+            const expected_name = if (res.symbol_name.len != 0)
+                res.symbol_name
+            else
+                macroNameSlice(content, res.name_range) orelse continue;
+            if (try r.db.refreshMacroDefId(def, expected_name)) |current| {
+                try r.early_bindings.put(a, .{ .item = res.item, .hir = res.hir }, .{ .def = current });
+                try r.recordOcc(res.name_range, .{ .def = current }, .call, null);
+            }
         },
         .ambiguous => try r.diagnostics.append(a, .{
             .id = "sema_package_name_conflict",
@@ -2507,6 +2601,8 @@ fn itemNameRange(item: *const common.HirItem) common.TextRange {
             .ident, .operator => |n| n.range,
         },
         .primary_ctor => |pc| pc.name.range,
+        .init => |i| i.name_range,
+        .finalizer => |f| f.name_range,
         .macro_ => |mc| mc.name.range,
         else => item.range(),
     };
@@ -2599,13 +2695,13 @@ fn resolveTopItem(
                     for (c.bounds) |*b| _ = try r.resolveTypeNode(item_id, b);
                 }
             }
-            try r.walkFuncBody(item_id, root_scope, f.params, f.ret_type, f.body);
+            try r.walkFuncBody(item_id, root_scope, f.params, f.ret_type, f.body, f.range);
         },
         .main => |m| {
-            try r.walkFuncBody(item_id, root_scope, m.params, m.ret_type, m.body);
+            try r.walkFuncBody(item_id, root_scope, m.params, m.ret_type, m.body, m.range);
         },
         .macro_ => |mc| {
-            try r.walkMacroBody(item_id, root_scope, mc.params, mc.ret_type, mc.body);
+            try r.walkMacroBody(item_id, root_scope, mc.params, mc.ret_type, mc.body, mc.range);
         },
         .binding => |b| {
             if (b.ty) |t| _ = try r.resolveTypeNode(item_id, t);
@@ -2616,7 +2712,7 @@ fn resolveTopItem(
                 if (!try when_mod.isItemActive(r.whenContext(), mem)) continue;
                 if (mem.* == .func) {
                     const f = mem.func;
-                    try r.walkFuncBody(item_id, root_scope, f.params, f.ret_type, null);
+                    try r.walkFuncBody(item_id, root_scope, f.params, f.ret_type, null, f.range);
                 }
             }
         },
@@ -2696,16 +2792,20 @@ fn resolveContainerItem(
                         for (c.bounds) |*b| _ = try r.resolveTypeNode(item_id, b);
                     }
                 }
-                try r.walkFuncBody(item_id, body_scope, f.params, f.ret_type, f.body);
+                try r.walkFuncBody(item_id, body_scope, f.params, f.ret_type, f.body, f.range);
             },
-            .init => |in| try r.walkFuncBody(item_id, body_scope, in.params, null, in.body),
-            .primary_ctor => |pc| try r.walkFuncBody(item_id, body_scope, pc.params, null, pc.body),
-            .finalizer => |fin| try r.walkFuncBody(item_id, body_scope, fin.params, null, fin.body),
+            .init => |in| try r.walkFuncBody(item_id, body_scope, in.params, null, in.body, in.range),
+            .primary_ctor => |pc| try r.walkFuncBody(item_id, body_scope, pc.params, null, pc.body, pc.range),
+            .finalizer => |fin| try r.walkFuncBody(item_id, body_scope, fin.params, null, fin.body, fin.range),
             .prop => |p| {
                 const pty = try r.resolveTypeNode(item_id, p.ty);
                 for (p.accessors) |acc| {
                     const global_item: ids.GlobalItemId = .{ .file = r.file, .item = item_id };
                     const acc_scope = try r.pushScope(.param_list, body_scope, null, acc.range, 2);
+                    const frame_idx = try r.pushFrame(acc.range, body_scope.idx, acc_scope.idx);
+                    const prev_frame = r.current_frame;
+                    r.current_frame = frame_idx;
+                    defer r.current_frame = prev_frame;
                     for (acc.params) |param| {
                         if (!try when_mod.isParamActive(r.whenContext(), &param)) continue;
                         if (package_mod.unwrapHirParam(param)) |hp| {
@@ -2805,6 +2905,57 @@ test "跨包宏调用解析到宏定义" {
         }
     }
     try std.testing.expectEqual(@as(usize, 1), found);
+}
+
+test "别名导入宏调用写早绑定与段级定位" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/macros/alias_m.cj",
+        "macro package demo.macros\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    const caller_src =
+        \\package app
+        \\
+        \\import demo.macros.Derive as Alias
+        \\
+        \\@Alias
+        \\public class C {}
+    ;
+    const caller = try db.addWorkspaceFile("/app/alias_macro.cj", caller_src, .{});
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    try std.testing.expectEqual(@as(usize, 1), fs.macro_calls.len);
+    const res = fs.macro_calls[0];
+    const macro_def = switch (res.result) {
+        .found => |def| def,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("Derive", res.symbol_name);
+
+    const rd = try db.resolve(caller);
+    var has_occ = false;
+    for (rd.early_occurrences) |occ| {
+        if (occ.range.start == res.name_range.start and occ.range.end == res.name_range.end) {
+            has_occ = true;
+            try std.testing.expectEqual(SymbolRef{ .def = macro_def }, occ.target);
+        }
+    }
+    try std.testing.expect(has_occ);
+
+    const view = (try db.symbolAt(caller, res.name_range.start)) orelse return error.TestExpectedSymbolView;
+    try std.testing.expectEqual(SymbolRef{ .def = macro_def }, view.target);
+    try std.testing.expectEqualStrings("Derive", view.name);
+
+    const refs = try db.references(gpa, .{ .def = macro_def }, false);
+    defer gpa.free(refs);
+    var found_ref = false;
+    for (refs) |loc| {
+        if (loc.range.start == res.name_range.start and loc.range.end == res.name_range.end) found_ref = true;
+    }
+    try std.testing.expect(found_ref);
 }
 
 test "public import 重导出类型的定义包扩展参与可见扩展索引" {

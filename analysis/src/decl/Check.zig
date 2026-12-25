@@ -460,10 +460,11 @@ test "declCheck 修饰符允许、冲突、冗余、重复与 const 耦合规则
         \\
     ;
     const ok_diags = try runDeclCheckForTest(alloc, ok_src, .{});
-    // `public` 在 `sealed` 上触发冗余告警，不应触发错误
+    // 冗余修饰符告警由 lint 规则 `opencj::style_redundant_modifier` 承担，`declCheck` 不发射该诊断
     for (ok_diags) |d| {
         try std.testing.expect(d.severity != .err);
     }
+    try std.testing.expect(!hasDiagId(ok_diags, "parse_redundant_modifier"));
 
     // 反例：非法修饰符、冲突修饰符、重复修饰符与 const 成员缺少 static
     const bad_src =

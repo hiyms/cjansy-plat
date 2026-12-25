@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const common = @import("common");
+const modifier_mod = @import("modifier.zig");
 
 const FileId = common.FileId;
 const TextRange = common.TextRange;
@@ -1752,6 +1753,7 @@ pub const Lowerer = struct {
         var params: []const Param = &.{};
         var is_variadic = false;
         var body: ?*const BlockExpr = null;
+        var name_range: ?TextRange = null;
 
         var offset = start_offset;
         for (green.children()) |child| {
@@ -1759,6 +1761,8 @@ pub const Lowerer = struct {
             offset +|= child.text_len;
             if (child.kind == .annotation) {
                 try annos.append(self.gpa, try self.lowerAnnotation(child, c_start));
+            } else if (child.kind == .kw_init) {
+                name_range = .{ .start = c_start, .end = c_start +| child.text_len };
             } else if (modifierFromNode(child)) |m| {
                 try mods.append(self.gpa, m);
             } else if (child.kind == .func_param_list) {
@@ -1779,6 +1783,9 @@ pub const Lowerer = struct {
             .params = params,
             .is_variadic = is_variadic,
             .body = body_ptr,
+            // `name_range` 只表示 `init` 关键字区间；畸形节点缺少该子节点时回退为零宽区间，
+            // 不把整条声明区间当作关键字区间误导下游位置查询。
+            .name_range = name_range orelse .{ .start = r.start, .end = r.start },
             .range = r,
         };
     }
@@ -1800,6 +1807,7 @@ pub const Lowerer = struct {
             .params = init_item.params,
             .is_variadic = init_item.is_variadic,
             .body = init_item.body,
+            .name_range = init_item.name_range,
             .range = init_item.range,
         };
     }
@@ -1829,10 +1837,12 @@ pub const Lowerer = struct {
             offset +|= child.text_len;
             if (child.kind == .annotation) {
                 try annos.append(self.gpa, try self.lowerAnnotation(child, c_start));
-            } else if (name == null and modifierFromNode(child) != null) {
-                try mods.append(self.gpa, modifierFromNode(child).?);
-            } else if (name == null and isNameTokenKind(child.kind)) {
-                name = extractNameFromLeaf(child, c_start);
+            } else if (name == null) {
+                if (modifierFromNode(child)) |m| {
+                    try mods.append(self.gpa, m);
+                } else if (isNameTokenKind(child.kind)) {
+                    name = extractNameFromLeaf(child, c_start);
+                }
             } else if (child.kind == .func_param_list) {
                 const pl = try self.lowerFuncParamList(child, c_start);
                 params = pl.params;
@@ -2014,7 +2024,9 @@ pub const Lowerer = struct {
                     if (child.kind == .block or isExprSyntaxKind(child.kind)) {
                         body = try self.lowerExprNode(child, c_start);
                     } else if (!seen_kw) {
-                        if (modifierFromNode(child)) |m| {
+                        if (isLateMacroModifierNode(child)) {
+                            try mods.append(self.gpa, .late);
+                        } else if (modifierFromNode(child)) |m| {
                             try mods.append(self.gpa, m);
                         }
                     } else if (name == null and isNameTokenKind(child.kind)) {
@@ -5205,39 +5217,20 @@ inline fn emptyNameAt(offset: u32) Name {
     };
 }
 
-/// 将 CST 修饰符关键字标签映射为 `Modifier`。
-inline fn modifierFromSyntaxKind(kind: SyntaxKind) ?Modifier {
-    return switch (kind) {
-        .kw_public => .public,
-        .kw_private => .private,
-        .kw_protected => .protected,
-        .kw_internal => .internal,
-        .kw_static => .static,
-        .kw_open => .open,
-        .kw_sealed => .sealed,
-        .kw_abstract => .abstract,
-        .kw_override => .override,
-        .kw_redef => .redef,
-        .kw_unsafe => .unsafe,
-        .kw_mut => .mut,
-        .kw_operator => .operator,
-        .kw_const => .const_,
-        .kw_common => .common,
-        .kw_specific => .specific,
-        .identifier => null,
-        else => null,
-    };
-}
-
-/// 从修饰符叶子节点提取 `Modifier`（支持以 `.identifier` 形式发射的上下文关键字 `late`）。
+/// 从修饰符叶子节点提取 `Modifier`（与语法解析器共用 `modifier.zig` 的映射）。
 ///
 /// 指针内存约定：`child` 仅作只读借用。
 inline fn modifierFromNode(child: *const GreenNode) ?Modifier {
-    if (modifierFromSyntaxKind(child.kind)) |m| return m;
-    if (child.kind == .identifier) {
-        if (std.mem.eql(u8, child.tokenText() orelse "", "late")) return .late;
-    }
-    return null;
+    return modifier_mod.fromLeaf(child.kind);
+}
+
+/// 判断宏声明 `macro` 关键字前的 `late` 上下文修饰符叶子。
+///
+/// `late` 仍是普通标识符标签；解析器仅在紧跟 `macro` 时把它当修饰符消费，
+/// 降低器据此在关键字出现前按位置识别，不把同名宏名或形参名误判为修饰符。
+/// `child` 仅作只读借用。
+inline fn isLateMacroModifierNode(child: *const GreenNode) bool {
+    return child.kind == .identifier and std.mem.eql(u8, child.tokenText() orelse "", "late");
 }
 
 /// 判定标签是否为可重载的单词法单元运算符。
@@ -6237,6 +6230,47 @@ test "声明项、类型、模式与控制流表达式全量覆盖" {
     try std.testing.expectEqual(.quote, std.meta.activeTag(mac.body.*));
 }
 
+test "lower 主构造器名 common/specific/late 保留且不污染 modifiers" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\class C {
+        \\    common() {}
+        \\    specific() {}
+        \\    late() {}
+        \\    common func f() {}
+        \\    specific func g() {}
+        \\}
+        \\
+    ;
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFile(gpa, alloc, stree, &map);
+    try std.testing.expectEqual(@as(usize, 0), lowered.diagnostics.len);
+    try std.testing.expectEqual(@as(usize, 1), lowered.lowered_items.len);
+
+    const cls = lowered.hir_file.items[0].class;
+    try std.testing.expectEqual(@as(usize, 5), cls.members.len);
+    const expected_names = [_][]const u8{ "common", "specific", "late" };
+    for (expected_names, 0..) |name, idx| {
+        try std.testing.expectEqual(.primary_ctor, std.meta.activeTag(cls.members[idx]));
+        const ctor = cls.members[idx].primary_ctor;
+        try std.testing.expectEqualStrings(name, ctor.name.text);
+        try std.testing.expectEqual(@as(usize, 0), ctor.modifiers.len);
+    }
+
+    // 上下文关键字修饰符仍按关键字标签映射到 `common`/`specific`。
+    const common_func = cls.members[3].func;
+    try std.testing.expectEqual(@as(usize, 1), common_func.modifiers.len);
+    try std.testing.expectEqual(Modifier.common, common_func.modifiers[0]);
+    const specific_func = cls.members[4].func;
+    try std.testing.expectEqual(@as(usize, 1), specific_func.modifiers.len);
+    try std.testing.expectEqual(Modifier.specific, specific_func.modifiers[0]);
+}
+
 test "P0-7 容错纪律：非法字面量与 error_node 包裹的错位声明产生诊断或占位节点并继续降低" {
     const gpa = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -6792,4 +6826,173 @@ test "parseAndLowerAnnotationArgs 解析自定义注解位置与命名实参" {
     try std.testing.expect(!tuple_res.has_parse_error);
     try std.testing.expectEqual(@as(usize, 1), tuple_res.args.len);
     try std.testing.expect(tuple_res.next_hir_index > 10);
+}
+
+test "func 换行与反引号类型形参保留泛型标记与原始名字" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\open class C {
+        \\    init() {}
+        \\    func
+        \\    nsQbfU28<`T`>(
+        \\        `wOmo`: Rune, OV: Float64
+        \\    ) {}
+        \\}
+        \\
+    ;
+
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFile(gpa, alloc, stree, &map);
+
+    try std.testing.expectEqual(@as(usize, 1), lowered.hir_file.items.len);
+    const class_item = lowered.hir_file.items[0];
+    try std.testing.expect(class_item == .class);
+    try std.testing.expectEqual(@as(usize, 2), class_item.class.members.len);
+    const func_item = class_item.class.members[1];
+    try std.testing.expect(func_item == .func);
+    const f = func_item.func;
+    try std.testing.expectEqualStrings("nsQbfU28", f.name.ident.text);
+    try std.testing.expectEqual(@as(usize, 1), f.type_params.len);
+    try std.testing.expectEqualStrings("T", f.type_params[0].text);
+    try std.testing.expect(f.type_params[0].is_raw);
+    try std.testing.expectEqual(@as(usize, 2), f.params.len);
+    const p0 = switch (f.params[0]) {
+        .param => |value| value,
+        .macro_call => return error.UnexpectedParam,
+    };
+    try std.testing.expect(p0.name != null);
+    try std.testing.expectEqualStrings("wOmo", p0.name.?.text);
+    try std.testing.expect(p0.name.?.is_raw);
+    const p1 = switch (f.params[1]) {
+        .param => |value| value,
+        .macro_call => return error.UnexpectedParam,
+    };
+    try std.testing.expect(p1.name != null);
+    try std.testing.expectEqualStrings("OV", p1.name.?.text);
+    try std.testing.expect(!p1.name.?.is_raw);
+}
+
+test "break 与 continue 作为调用实参降低为 call 实参 jump 节点" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const source =
+        \\func f(n: Nothing): Unit {}
+        \\main() {
+        \\    while (true) {
+        \\        f(break)
+        \\        f(continue)
+        \\    }
+        \\}
+        \\
+    ;
+
+    const stree = try parseTestTree(gpa, alloc, source);
+    var map: GreenToHirMap = .empty;
+    const lowered = try lowerFile(gpa, alloc, stree, &map);
+    try std.testing.expectEqual(@as(usize, 2), lowered.lowered_items.len);
+
+    var break_args: usize = 0;
+    var continue_args: usize = 0;
+    for (lowered.lowered_items[1].exprs) |expr| {
+        if (expr.* != .call) continue;
+        const call = expr.call;
+        if (call.args.len != 1) continue;
+        const arg = call.args[0].value;
+        if (arg.* != .jump) continue;
+        switch (arg.jump.op) {
+            .break_ => break_args += 1,
+            .continue_ => continue_args += 1,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), break_args);
+    try std.testing.expectEqual(@as(usize, 1), continue_args);
+}
+
+test "畸形 init_decl 与 finalizer_decl 缺少 init 关键字时 name_range 回退为零宽区间" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const start_offset: u32 = 12;
+    var map: GreenToHirMap = .empty;
+
+    {
+        const modifier_leaf = try alloc.create(GreenNode);
+        modifier_leaf.* = .{ .kind = .kw_public, .text_len = 6, .payload = .{ .leaf = "public" } };
+        const init_green = try alloc.create(GreenNode);
+        init_green.* = .{
+            .kind = .init_decl,
+            .text_len = 6,
+            .payload = .{ .tree = try alloc.dupe(*const GreenNode, &.{modifier_leaf}) },
+        };
+        const li = try lowerItem(
+            gpa,
+            alloc,
+            .{ .index = 0, .generation = 0 },
+            .fromIndex(0),
+            init_green,
+            start_offset,
+            &map,
+        );
+        try assertLoweredItemInvariants(li);
+        try std.testing.expectEqual(
+            TextRange{ .start = start_offset, .end = start_offset + 6 },
+            li.item.init.range,
+        );
+        try std.testing.expectEqual(
+            TextRange{ .start = start_offset, .end = start_offset },
+            li.item.init.name_range,
+        );
+    }
+
+    {
+        const tilde_leaf = try alloc.create(GreenNode);
+        tilde_leaf.* = .{ .kind = .bit_not, .text_len = 1, .payload = .{ .leaf = "~" } };
+        const finalizer_green = try alloc.create(GreenNode);
+        finalizer_green.* = .{
+            .kind = .finalizer_decl,
+            .text_len = 1,
+            .payload = .{ .tree = try alloc.dupe(*const GreenNode, &.{tilde_leaf}) },
+        };
+        const li = try lowerItem(
+            gpa,
+            alloc,
+            .{ .index = 0, .generation = 0 },
+            .fromIndex(0),
+            finalizer_green,
+            start_offset,
+            &map,
+        );
+        try assertLoweredItemInvariants(li);
+        try std.testing.expectEqual(
+            TextRange{ .start = start_offset, .end = start_offset + 1 },
+            li.item.finalizer.range,
+        );
+        try std.testing.expectEqual(
+            TextRange{ .start = start_offset, .end = start_offset },
+            li.item.finalizer.name_range,
+        );
+    }
+
+    {
+        // 正常声明仍精确定位 `init` 关键字区间。
+        const source = "class A {\n    init() {}\n}\n";
+        const stree = try parseTestTree(gpa, alloc, source);
+        var normal_map: GreenToHirMap = .empty;
+        const lowered = try lowerFile(gpa, alloc, stree, &normal_map);
+        const cls = lowered.hir_file.items[0].class;
+        const init_pos: u32 = @intCast(std.mem.indexOf(u8, source, "init").?);
+        try std.testing.expectEqual(
+            TextRange{ .start = init_pos, .end = init_pos + 4 },
+            cls.members[0].init.name_range,
+        );
+    }
 }

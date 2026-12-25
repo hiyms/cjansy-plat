@@ -5010,6 +5010,7 @@ pub fn resolveCallableParams(
                 .ty = pty,
                 .is_named = hp.is_named,
                 .has_default = hp.default_value != null,
+                .is_raw = if (hp.name) |n| n.is_raw else false,
             });
         }
     }

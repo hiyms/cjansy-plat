@@ -399,6 +399,53 @@ fn parseExprWithRestrictions(p: *Parser, r: parser_mod.Restrictions) std.mem.All
     return parseExprBp(p, Prec.lowest);
 }
 
+/// 在解析器跨过至少一个换行后调用语法 lint 钩子，发射 `opencj::style_confusing_newline` 诊断。
+///
+/// `p.sig_no_nl_idx` 指向首个被跳过的 `nl` 词法单元，`p.sig_idx` 指向续接词法单元；
+/// 提示区间取 `[前一个非换行词法单元起点, 续接词法单元终点)`。
+fn reportConfusingNewline(p: *Parser) std.mem.Allocator.Error!void {
+    const hook = p.lint_hook orelse return;
+    if (p.sig_no_nl_idx >= p.tokens.len or p.tokens[p.sig_no_nl_idx].tag != .nl) return;
+    if (p.sig_idx >= p.tokens.len) return;
+
+    const nl_range = p.safeRange(p.tokens[p.sig_no_nl_idx].span);
+    const first_nl_range: common.TextRange = .{
+        .start = p.globalPos(nl_range.start),
+        .end = p.globalPos(nl_range.end),
+    };
+
+    var prev_idx: ?usize = null;
+    var idx = p.sig_no_nl_idx;
+    while (idx > 0) {
+        idx -= 1;
+        const tag = p.tokens[idx].tag;
+        if (tag == .nl or tag == .comment) continue;
+        prev_idx = idx;
+        break;
+    }
+    const hint_start = if (prev_idx) |prev| blk: {
+        const prev_range = p.safeRange(p.tokens[prev].span);
+        break :blk p.globalPos(prev_range.start);
+    } else first_nl_range.start;
+    const next_count: usize = if (p.combinedOpAt(p.sig_idx)) |comb| comb.token_count else 1;
+    const last_next_idx = @min(p.sig_idx + next_count - 1, p.tokens.len - 1);
+    const first_lookahead = p.safeRange(p.tokens[p.sig_idx].span);
+    const lookahead_range = p.safeRange(p.tokens[last_next_idx].span);
+    // 外部传入的畸形词法单元可能出现倒置或乱序 span；取首尾安全区间的最大终点，
+    // 保证续接文本切片有序且不越界，同时让起止区间与提示区间使用同一坐标系。
+    const next_end = @max(first_lookahead.start, @max(first_lookahead.end, lookahead_range.end));
+    const next_range: common.TextRange = .{ .start = first_lookahead.start, .end = next_end };
+    const hint_end = p.globalPos(next_range.end);
+    const hint_range: common.TextRange = .{
+        .start = hint_start,
+        .end = @max(hint_start, hint_end),
+    };
+    const prev_text = if (prev_idx) |prev| p.tokenText(p.tokens[prev]) else "";
+    const next_text = p.source[next_range.start..next_range.end];
+    hook.confusingNewline(p.file, first_nl_range, hint_range, prev_text, next_text) catch |err|
+        return parser_mod.lintErrorToAllocatorError(err);
+}
+
 /// Pratt 表达式核心：按最小绑定强度 `min_prec` 解析表达式并返回最外层左侧状态。
 fn parseExprBp(p: *Parser, min_prec: u8) std.mem.Allocator.Error!LhsKind {
     if (!try p.enterDepth()) return .missing;
@@ -424,6 +471,10 @@ fn parseExprBp(p: *Parser, min_prec: u8) std.mem.Allocator.Error!LhsKind {
             try p.emitError(err_code);
         } else if (info.prec < min_prec) {
             break;
+        }
+
+        if (p.peekNoNl() == .nl) {
+            try reportConfusingNewline(p);
         }
 
         switch (info.kind) {
@@ -1763,10 +1814,12 @@ fn parseReturnExpr(p: *Parser) std.mem.Allocator.Error!void {
     try p.emitLeadingTrivia(false);
     try p.bump(); // return
     // 按最长匹配原则，`return` 后可跨换行接表达式；声明起点、分号、闭定界符与 `case` 仍终止
+    const crossed_newline = p.peekNoNl() == .nl;
     const next = p.peek();
     if (!p.isNewlineDeclBoundary() and next != .semi and next != .r_curl and
         next != .r_paren and next != .r_square and next != .end and next != .comma and next != .kw_case)
     {
+        if (crossed_newline) try reportConfusingNewline(p);
         try parseExpr(p);
     }
     try p.finishNode();

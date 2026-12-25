@@ -17,6 +17,7 @@
 
 const std = @import("std");
 const common = @import("common");
+const lint_hook = @import("lint_hook.zig");
 const TokenTag = common.TokenTag;
 const SyntaxKind = common.SyntaxKind;
 
@@ -136,6 +137,18 @@ pub const Parser = struct {
     lexer_features: common.features.PartTable = common.features.default_lexer_table,
     /// 生效的 feature 总表，内置注解识别与字符串插值共用同一份总表。
     features: common.features.FeatureSet = common.features.default_set,
+    /// 可选前端 lint 钩子；为 `null` 时语法钩子直接跳过，不产生额外分配。
+    ///
+    /// 钩子的 `ctx` 与回调函数指针仅借用，调用方须保证在 `Parser` 全部使用期间持续有效。
+    lint_hook: ?lint_hook.LintHook = null,
+    /// 当前源码对应的文件标识，写入语法钩子产生的诊断。
+    ///
+    /// 构造时传入的 `file` 原样保存，即使未启用 lint 钩子也不改写；未启用钩子时不会发射诊断。
+    file: common.FileId = common.FileId.invalid,
+    /// 当前正在解析的 interface 关键字节区间，供接口成员冗余修饰符诊断关联外层 interface。
+    interface_decl_range: ?common.TextRange = null,
+    /// 当前正在解析的成员所属类是否带 `abstract` 修饰符，供成员冗余修饰符检查使用。
+    owner_abstract: bool = false,
 
     /// 用默认 feature 总表创建语法解析器，此时尚未解析。
     ///
@@ -146,10 +159,17 @@ pub const Parser = struct {
         source: []const u8,
         tokens: []const common.Token,
     ) Parser {
-        return initWithFeatures(allocator, source, tokens, common.features.default_set);
+        return initWithFeatures(
+            allocator,
+            source,
+            tokens,
+            common.features.default_set,
+            null,
+            common.FileId.invalid,
+        );
     }
 
-    /// 用 feature 总表 `set` 创建语法解析器。
+    /// 用 feature 总表 `set` 创建语法解析器，不启用 lint 钩子。
     ///
     /// 总表是唯一来源：lexer 部分表在构造时从它派生。`source` 与 `tokens` 借用约定与 `new` 相同。
     pub fn newWithFeatures(
@@ -158,15 +178,37 @@ pub const Parser = struct {
         tokens: []const common.Token,
         set: common.features.FeatureSet,
     ) Parser {
-        return initWithFeatures(allocator, source, tokens, set);
+        return initWithFeatures(allocator, source, tokens, set, null, common.FileId.invalid);
     }
 
-    /// 唯一构造点：保存总表并派生 lexer 部分表，然后同步前瞻状态。
+    /// 用 feature 总表 `set` 与前端 lint 钩子 `hook` 创建语法解析器。
+    ///
+    /// `hook` 为 `null` 时全部语法钩子跳过；`file` 写入每条语法阶段诊断，
+    /// 且即使 `hook` 为 `null` 也原样保留在 `Parser.file` 字段中；
+    /// `source` 与 `tokens` 借用约定与 `new` 相同。
+    ///
+    /// 指针内存约定：`hook.ctx` 与回调函数指针仅作借用，调用方须保证其生命周期覆盖
+    /// 本 `Parser` 的全部使用期间（包括全部 `parse` 调用）；钩子内保存裸指针指向的状态时，
+    /// 调用方须保证该状态在整个期间保持有效且不被提前释放或移动。
+    pub fn newWithFeaturesAndLint(
+        allocator: std.mem.Allocator,
+        source: []const u8,
+        tokens: []const common.Token,
+        set: common.features.FeatureSet,
+        hook: ?lint_hook.LintHook,
+        file: common.FileId,
+    ) Parser {
+        return initWithFeatures(allocator, source, tokens, set, hook, file);
+    }
+
+    /// 唯一构造点：保存总表、lint 钩子与文件标识并派生 lexer 部分表，然后同步前瞻状态。
     fn initWithFeatures(
         allocator: std.mem.Allocator,
         source: []const u8,
         tokens: []const common.Token,
         set: common.features.FeatureSet,
+        hook: ?lint_hook.LintHook,
+        file: common.FileId,
     ) Parser {
         const clamped_len: u32 = @intCast(@min(source.len, std.math.maxInt(u32)));
         var p: Parser = .{
@@ -176,6 +218,8 @@ pub const Parser = struct {
             .source_len = clamped_len,
             .features = set,
             .lexer_features = set.part(.lexer),
+            .lint_hook = hook,
+            .file = file,
         };
         p.syncLookahead();
         return p;
@@ -1165,6 +1209,15 @@ pub const Parser = struct {
 
 /// 对外导出的语法解析器类型别名，指向 `Parser`。
 pub const t = Parser;
+
+/// 将前端 lint 钩子返回的 `lint_hook.Error` 收敛到解析器的分配错误集合。
+///
+/// 委托 `lint_hook.toAllocatorError` 统一处理：`OutOfMemory` 原样返回；其余错误表示钩子状态非法、
+/// 收到非法区间或配置错误，属于调用方装配错误，按 fail-fast 在调用点直接 panic。
+/// 该函数为公开入口并从 `frontend` 根模块重新导出，供外部调用方复用以保持同一错误语义。
+pub fn lintErrorToAllocatorError(err: lint_hook.Error) std.mem.Allocator.Error {
+    return lint_hook.toAllocatorError(err, "parser");
+}
 
 // ---------------- 测试辅助与单元测试 ----------------
 
@@ -3466,4 +3519,588 @@ test "换行后初始化器、语句宏调用与泛型实参内逗号的括号�
     defer coalesce_res.deinit(gpa);
     try std.testing.expectEqual(@as(usize, 0), coalesce_res.errors.items.len);
     try std.testing.expect(coalesce_res.root.hasKind(.binary_expr));
+}
+
+/// 测试钩子记录的一次跨行续接回调参数。
+const TestNewlineCall = struct {
+    file: common.FileId,
+    first_nl_range: common.TextRange,
+    hint_range: common.TextRange,
+    prev_text: []const u8,
+    next_text: []const u8,
+};
+
+/// 测试钩子记录的一次冗余修饰符回调参数。
+const TestModifierCall = struct {
+    file: common.FileId,
+    decl_kind: common.SyntaxKind,
+    scope: lint_hook.ModifierScope,
+    owner_abstract: bool,
+    modifiers: [8]common.Modifier = undefined,
+    mod_ranges: [8]common.TextRange = undefined,
+    modifier_count: usize = 0,
+    decl_range: common.TextRange,
+};
+
+/// 测试用前端 lint 钩子桩：记录语法回调参数，供解析器钩子测试断言调用参数与次数。
+const TestParserHook = struct {
+    newline_calls: std.ArrayListUnmanaged(TestNewlineCall) = .empty,
+    modifier_calls: std.ArrayListUnmanaged(TestModifierCall) = .empty,
+
+    /// 释放回调记录列表与复制的源码文本。
+    fn deinit(self: *TestParserHook) void {
+        for (self.newline_calls.items) |call| {
+            std.testing.allocator.free(call.prev_text);
+            std.testing.allocator.free(call.next_text);
+        }
+        self.newline_calls.deinit(std.testing.allocator);
+        self.modifier_calls.deinit(std.testing.allocator);
+    }
+
+    /// 记录一次跨行续接回调，深拷贝前后词法单元文本。
+    fn onNewline(
+        ctx: *anyopaque,
+        file: common.FileId,
+        first_nl_range: common.TextRange,
+        hint_range: common.TextRange,
+        prev_text: []const u8,
+        next_text: []const u8,
+    ) lint_hook.Error!void {
+        const self: *TestParserHook = @ptrCast(@alignCast(ctx));
+        const prev = std.testing.allocator.dupe(u8, prev_text) catch return error.OutOfMemory;
+        errdefer std.testing.allocator.free(prev);
+        const next = std.testing.allocator.dupe(u8, next_text) catch return error.OutOfMemory;
+        errdefer std.testing.allocator.free(next);
+        try self.newline_calls.append(std.testing.allocator, .{
+            .file = file,
+            .first_nl_range = first_nl_range,
+            .hint_range = hint_range,
+            .prev_text = prev,
+            .next_text = next,
+        });
+    }
+
+    /// 记录一次冗余修饰符回调，复制修饰符与区间列表前至多 8 项。
+    fn onModifier(
+        ctx: *anyopaque,
+        file: common.FileId,
+        decl_kind: common.SyntaxKind,
+        modifier_scope: lint_hook.ModifierScope,
+        owner_abstract: bool,
+        modifiers: []const common.Modifier,
+        mod_ranges: []const common.TextRange,
+        decl_range: common.TextRange,
+    ) lint_hook.Error!void {
+        const self: *TestParserHook = @ptrCast(@alignCast(ctx));
+        const count = @min(modifiers.len, 8);
+        var call: TestModifierCall = .{
+            .file = file,
+            .decl_kind = decl_kind,
+            .scope = modifier_scope,
+            .owner_abstract = owner_abstract,
+            .decl_range = decl_range,
+        };
+        for (0..count) |i| {
+            call.modifiers[i] = modifiers[i];
+            call.mod_ranges[i] = mod_ranges[i];
+        }
+        call.modifier_count = count;
+        try self.modifier_calls.append(std.testing.allocator, call);
+    }
+
+    /// 构造绑定本测试桩的前端 lint 钩子。
+    fn hook(self: *TestParserHook) lint_hook.LintHook {
+        return .{
+            .ctx = @ptrCast(self),
+            .check_unsecure_unicode = onUnicodeInParserTest,
+            .check_confusing_newline = onNewline,
+            .check_redundant_modifier = onModifier,
+        };
+    }
+
+    /// 词法回调在语法测试中不应被触发。
+    fn onUnicodeInParserTest(_: *anyopaque, _: common.FileId, _: u21, _: common.TextRange) lint_hook.Error!void {}
+};
+
+/// 语法 lint 钩子测试结果：事件数与解析错误数。
+const LintParseOutcome = struct {
+    event_count: usize,
+    error_count: usize,
+};
+
+/// 用测试钩子解析源码，所有回调记录写入 `state`。
+fn parseWithHook(source: []const u8, state: *TestParserHook) !LintParseOutcome {
+    var tokens: std.ArrayList(common.Token) = .empty;
+    defer tokens.deinit(std.testing.allocator);
+    var lex = try lexer.Lexer.newWithFeatures(source, common.features.default_set);
+    while (true) {
+        const tok = try lex.gen();
+        try tokens.append(std.testing.allocator, tok);
+        if (tok.tag == .end) break;
+    }
+
+    const file = common.FileId{ .index = 0, .generation = 0 };
+    var p = Parser.newWithFeaturesAndLint(
+        std.testing.allocator,
+        source,
+        tokens.items,
+        common.features.default_set,
+        state.hook(),
+        file,
+    );
+    defer p.deinit();
+    try p.parse();
+    return .{
+        .event_count = p.events.items.len,
+        .error_count = p.errors.items.len,
+    };
+}
+
+test "Parser confusing_newline 钩子在跨行续接处传入首个换行区间与提示区间" {
+    {
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook("let x = 1\n+ 2\n", &state);
+        try std.testing.expectEqual(@as(usize, 0), state.modifier_calls.items.len);
+        try std.testing.expectEqual(@as(usize, 1), state.newline_calls.items.len);
+        const call = state.newline_calls.items[0];
+        try std.testing.expectEqual(common.FileId{ .index = 0, .generation = 0 }, call.file);
+        try std.testing.expectEqual(common.TextRange{ .start = 9, .end = 10 }, call.first_nl_range);
+        try std.testing.expectEqual(common.TextRange{ .start = 8, .end = 11 }, call.hint_range);
+        try std.testing.expectEqualStrings("1", call.prev_text);
+        try std.testing.expectEqualStrings("+", call.next_text);
+    }
+
+    {
+        const return_src = "func f() {\n    return\n    1\n}\n";
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(return_src, &state);
+        try std.testing.expectEqual(@as(usize, 1), state.newline_calls.items.len);
+        const return_pos = std.mem.indexOf(u8, return_src, "return").?;
+        const return_nl = return_pos + "return".len;
+        const one_pos = std.mem.indexOfPos(u8, return_src, return_nl + 1, "1").?;
+        const call = state.newline_calls.items[0];
+        try std.testing.expectEqual(common.TextRange{
+            .start = @intCast(return_nl),
+            .end = @intCast(return_nl + 1),
+        }, call.first_nl_range);
+        try std.testing.expectEqual(common.TextRange{
+            .start = @intCast(return_pos),
+            .end = @intCast(one_pos + 1),
+        }, call.hint_range);
+        try std.testing.expectEqualStrings("return", call.prev_text);
+        try std.testing.expectEqualStrings("1", call.next_text);
+    }
+
+    // 声明边界终止的 `return`、跨行 `-` 与无表达式 `return` 均不触发钩子。
+    const no_warning_cases = [_][]const u8{
+        "func f() {\n    return\n}\n",
+        "func f() {\n    return\n    let x = 1\n}\n",
+        "func f() {\n    var a = 1\n    a\n    - 1\n}\n",
+    };
+    for (no_warning_cases) |src| {
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(src, &state);
+        try std.testing.expectEqual(@as(usize, 0), state.newline_calls.items.len);
+    }
+}
+
+test "Parser redundant_modifier 钩子按声明类别、作用域与抽象性传入完整修饰符序列" {
+    {
+        const interface_src = "open interface A {\n}\n";
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(interface_src, &state);
+        try std.testing.expectEqual(@as(usize, 1), state.modifier_calls.items.len);
+        const call = state.modifier_calls.items[0];
+        try std.testing.expectEqual(common.SyntaxKind.interface_decl, call.decl_kind);
+        try std.testing.expectEqual(lint_hook.ModifierScope.top_level, call.scope);
+        try std.testing.expect(!call.owner_abstract);
+        try std.testing.expectEqual(@as(usize, 1), call.modifier_count);
+        try std.testing.expectEqual(common.Modifier.open, call.modifiers[0]);
+        try std.testing.expectEqual(common.TextRange{ .start = 0, .end = 4 }, call.mod_ranges[0]);
+        try std.testing.expectEqual(common.TextRange{ .start = 5, .end = 14 }, call.decl_range);
+    }
+
+    {
+        const func_src = "public interface I1 {\n    public func foo(): Int64\n}\n";
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(func_src, &state);
+        try std.testing.expectEqual(@as(usize, 2), state.modifier_calls.items.len);
+        const inner_public = std.mem.indexOfPos(u8, func_src, std.mem.indexOf(u8, func_src, "{").?, "public").?;
+        const interface_kw = std.mem.indexOf(u8, func_src, "interface").?;
+        const outer = state.modifier_calls.items[0];
+        try std.testing.expectEqual(lint_hook.ModifierScope.top_level, outer.scope);
+        try std.testing.expectEqual(common.SyntaxKind.interface_decl, outer.decl_kind);
+        const inner = state.modifier_calls.items[1];
+        try std.testing.expectEqual(common.SyntaxKind.func_decl, inner.decl_kind);
+        try std.testing.expectEqual(lint_hook.ModifierScope.interface_body, inner.scope);
+        try std.testing.expect(!inner.owner_abstract);
+        try std.testing.expectEqual(@as(usize, 1), inner.modifier_count);
+        try std.testing.expectEqual(common.Modifier.public, inner.modifiers[0]);
+        try std.testing.expectEqual(common.TextRange{
+            .start = @intCast(inner_public),
+            .end = @intCast(inner_public + "public".len),
+        }, inner.mod_ranges[0]);
+        try std.testing.expectEqual(common.TextRange{
+            .start = @intCast(interface_kw),
+            .end = @intCast(interface_kw + "interface".len),
+        }, inner.decl_range);
+    }
+
+    {
+        const prop_src = "interface I {\n    public prop p: Int64\n}\n";
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(prop_src, &state);
+        try std.testing.expectEqual(@as(usize, 1), state.modifier_calls.items.len);
+        const call = state.modifier_calls.items[0];
+        try std.testing.expectEqual(common.SyntaxKind.prop_decl, call.decl_kind);
+        try std.testing.expectEqual(lint_hook.ModifierScope.interface_body, call.scope);
+        try std.testing.expectEqual(common.Modifier.public, call.modifiers[0]);
+    }
+
+    {
+        const abstract_src = "abstract class A {\n    open abstract func f()\n}\n";
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(abstract_src, &state);
+        try std.testing.expectEqual(@as(usize, 2), state.modifier_calls.items.len);
+        const top = state.modifier_calls.items[0];
+        try std.testing.expectEqual(common.SyntaxKind.class_decl, top.decl_kind);
+        try std.testing.expectEqual(lint_hook.ModifierScope.top_level, top.scope);
+        const open_pos = std.mem.indexOf(u8, abstract_src, "open").?;
+        const abstract_pos = std.mem.indexOfPos(u8, abstract_src, open_pos, "abstract").?;
+        const inner = state.modifier_calls.items[1];
+        try std.testing.expectEqual(common.SyntaxKind.func_decl, inner.decl_kind);
+        try std.testing.expectEqual(lint_hook.ModifierScope.class_body, inner.scope);
+        try std.testing.expect(inner.owner_abstract);
+        try std.testing.expectEqual(@as(usize, 2), inner.modifier_count);
+        try std.testing.expectEqual(common.Modifier.open, inner.modifiers[0]);
+        try std.testing.expectEqual(common.Modifier.abstract, inner.modifiers[1]);
+        try std.testing.expectEqual(common.TextRange{
+            .start = @intCast(open_pos),
+            .end = @intCast(open_pos + "open".len),
+        }, inner.mod_ranges[0]);
+        try std.testing.expectEqual(common.TextRange{
+            .start = @intCast(abstract_pos),
+            .end = @intCast(abstract_pos + "abstract".len),
+        }, inner.mod_ranges[1]);
+    }
+
+    {
+        const sealed_src = "public sealed class A {\n}\n";
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(sealed_src, &state);
+        try std.testing.expectEqual(@as(usize, 1), state.modifier_calls.items.len);
+        const call = state.modifier_calls.items[0];
+        try std.testing.expectEqual(common.SyntaxKind.class_decl, call.decl_kind);
+        try std.testing.expectEqual(@as(usize, 2), call.modifier_count);
+        try std.testing.expectEqual(common.Modifier.public, call.modifiers[0]);
+        try std.testing.expectEqual(common.Modifier.sealed, call.modifiers[1]);
+    }
+
+    // 非抽象类体中的 abstract 不使 owner_abstract 为真，完整修饰符仍按源码顺序传入。
+    {
+        const non_abstract_src = "class A {\n    open abstract func f() {}\n}\n";
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(non_abstract_src, &state);
+        try std.testing.expectEqual(@as(usize, 1), state.modifier_calls.items.len);
+        const call = state.modifier_calls.items[0];
+        try std.testing.expectEqual(common.SyntaxKind.func_decl, call.decl_kind);
+        try std.testing.expectEqual(lint_hook.ModifierScope.class_body, call.scope);
+        try std.testing.expect(!call.owner_abstract);
+        try std.testing.expectEqual(@as(usize, 2), call.modifier_count);
+        try std.testing.expectEqual(common.Modifier.open, call.modifiers[0]);
+        try std.testing.expectEqual(common.Modifier.abstract, call.modifiers[1]);
+    }
+}
+
+test "Parser 语法 lint 钩子关闭与启用状态保持解析结果一致" {
+    const source = "open interface A {\n    public func f()\n}\n";
+    var tokens: std.ArrayList(common.Token) = .empty;
+    defer tokens.deinit(std.testing.allocator);
+    var lex = try lexer.Lexer.newWithFeatures(source, common.features.default_set);
+    while (true) {
+        const tok = try lex.gen();
+        try tokens.append(std.testing.allocator, tok);
+        if (tok.tag == .end) break;
+    }
+
+    var disabled = Parser.newWithFeatures(
+        std.testing.allocator,
+        source,
+        tokens.items,
+        common.features.default_set,
+    );
+    defer disabled.deinit();
+    try std.testing.expect(disabled.lint_hook == null);
+    try std.testing.expectEqual(common.FileId.invalid, disabled.file);
+    try disabled.parse();
+
+    var state: TestParserHook = .{};
+    defer state.deinit();
+    const enabled = try parseWithHook(source, &state);
+    try std.testing.expectEqual(@as(usize, 2), state.modifier_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.newline_calls.items.len);
+    try std.testing.expectEqual(disabled.events.items.len, enabled.event_count);
+    try std.testing.expectEqual(disabled.errors.items.len, enabled.error_count);
+}
+
+test "Parser 乱序畸形 span 词法单元报 confused_newline 不越界且事件流保持平衡" {
+    const gpa = std.testing.allocator;
+    const source = "let x = a\n>>        ";
+    const source_len: u32 = @intCast(source.len);
+    const tokens = [_]common.Token{
+        .{ .tag = .kw_let, .span = .{ .start = 0, .end = 3 } },
+        .{ .tag = .identifier, .span = .{ .start = 4, .end = 5 } },
+        .{ .tag = .assign, .span = .{ .start = 6, .end = 7 } },
+        .{ .tag = .identifier, .span = .{ .start = 8, .end = 9 } },
+        .{ .tag = .nl, .span = .{ .start = 9, .end = 10 } },
+        // 首个 `>` 的 span 倒置（start > end），与后继 `>` 仍满足组合运算符的物理相邻判定，
+        // 使首尾词法单元的安全区间乱序，覆盖 confusing_newline 文本切片边界。
+        .{ .tag = .greater, .span = .{ .start = 18, .end = 10 } },
+        .{ .tag = .greater, .span = .{ .start = 10, .end = 10 } },
+        .{ .tag = .end, .span = .{ .start = source_len, .end = source_len } },
+    };
+
+    {
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        var parser = Parser.newWithFeaturesAndLint(
+            gpa,
+            source,
+            tokens[0..],
+            common.features.default_set,
+            state.hook(),
+            common.FileId.invalid,
+        );
+        defer parser.deinit();
+        var res = try verifyParserEvents(gpa, &parser, source, false);
+        defer res.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 1), state.newline_calls.items.len);
+        const call = state.newline_calls.items[0];
+        try std.testing.expectEqual(common.TextRange{ .start = 9, .end = 10 }, call.first_nl_range);
+        try std.testing.expectEqual(common.TextRange{ .start = 8, .end = 18 }, call.hint_range);
+        try std.testing.expectEqualStrings("a", call.prev_text);
+        try std.testing.expectEqualStrings("", call.next_text);
+    }
+
+    {
+        var parser = Parser.newWithFeatures(
+            gpa,
+            source,
+            tokens[0..],
+            common.features.default_set,
+        );
+        defer parser.deinit();
+        var res = try verifyParserEvents(gpa, &parser, source, false);
+        defer res.deinit(gpa);
+    }
+}
+
+test "Parser struct init 与主构造器按类体作用域上报冗余修饰符" {
+    // 与 cjc 允许 struct 使用 init/主构造器修饰符的规则一致，解析器固定按类体作用域上报。
+    // 注：该作用域类别不完全等同于「真实类体成员」，详见 `lint_hook.ModifierScope.class_body` 文档。
+    const src =
+        \\struct S {
+        \\    public init() {}
+        \\    public S() {}
+        \\}
+        \\
+    ;
+    var state: TestParserHook = .{};
+    defer state.deinit();
+    const outcome = try parseWithHook(src, &state);
+    try std.testing.expectEqual(@as(usize, 0), outcome.error_count);
+    try std.testing.expectEqual(@as(usize, 2), state.modifier_calls.items.len);
+
+    const init_call = state.modifier_calls.items[0];
+    try std.testing.expectEqual(common.SyntaxKind.init_decl, init_call.decl_kind);
+    try std.testing.expectEqual(lint_hook.ModifierScope.class_body, init_call.scope);
+    try std.testing.expectEqual(@as(usize, 1), init_call.modifier_count);
+    try std.testing.expectEqual(common.Modifier.public, init_call.modifiers[0]);
+
+    const ctor_call = state.modifier_calls.items[1];
+    try std.testing.expectEqual(common.SyntaxKind.primary_ctor_decl, ctor_call.decl_kind);
+    try std.testing.expectEqual(lint_hook.ModifierScope.class_body, ctor_call.scope);
+    try std.testing.expectEqual(@as(usize, 1), ctor_call.modifier_count);
+    try std.testing.expectEqual(common.Modifier.public, ctor_call.modifiers[0]);
+}
+
+test "Parser 冗余修饰符钩子区分抽象类真实成员与抽象类方法体内的局部声明" {
+    {
+        // 正例：抽象类真实成员函数仍按 class_body 且 owner_abstract 为真上报。
+        const src = "abstract class A {\n    open abstract func f() {}\n}\n";
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(src, &state);
+        try std.testing.expectEqual(@as(usize, 2), state.modifier_calls.items.len);
+        const member = state.modifier_calls.items[1];
+        try std.testing.expectEqual(common.SyntaxKind.func_decl, member.decl_kind);
+        try std.testing.expectEqual(lint_hook.ModifierScope.class_body, member.scope);
+        try std.testing.expect(member.owner_abstract);
+        try std.testing.expectEqual(@as(usize, 2), member.modifier_count);
+    }
+
+    {
+        // 反例：抽象类方法体内的局部函数保留真实局部作用域，不受外层类 abstract 影响。
+        const src = "abstract class A {\n    func f() {\n        open abstract func g() {}\n    }\n}\n";
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(src, &state);
+        try std.testing.expectEqual(@as(usize, 2), state.modifier_calls.items.len);
+        const local_func = state.modifier_calls.items[1];
+        try std.testing.expectEqual(common.SyntaxKind.func_decl, local_func.decl_kind);
+        try std.testing.expectEqual(lint_hook.ModifierScope.other, local_func.scope);
+        try std.testing.expect(!local_func.owner_abstract);
+        try std.testing.expectEqual(@as(usize, 2), local_func.modifier_count);
+        try std.testing.expectEqual(common.Modifier.open, local_func.modifiers[0]);
+        try std.testing.expectEqual(common.Modifier.abstract, local_func.modifiers[1]);
+    }
+
+    {
+        // 反例：带修饰符的局部变量同样不因节点解析容错映射而变成类体成员。
+        const src = "abstract class A {\n    func f() {\n        public let x = 1\n    }\n}\n";
+        var state: TestParserHook = .{};
+        defer state.deinit();
+        _ = try parseWithHook(src, &state);
+        try std.testing.expectEqual(@as(usize, 2), state.modifier_calls.items.len);
+        const local_var = state.modifier_calls.items[1];
+        try std.testing.expectEqual(common.SyntaxKind.var_decl, local_var.decl_kind);
+        try std.testing.expectEqual(lint_hook.ModifierScope.other, local_var.scope);
+        try std.testing.expect(!local_var.owner_abstract);
+        try std.testing.expectEqual(@as(usize, 1), local_var.modifier_count);
+        try std.testing.expectEqual(common.Modifier.public, local_var.modifiers[0]);
+    }
+}
+
+test "Parser.file 原样保存构造参数且钩子启用时写入回调" {
+    const gpa = std.testing.allocator;
+    const source = "open interface A {\n    public func f()\n}\n";
+    var tokens: std.ArrayList(common.Token) = .empty;
+    defer tokens.deinit(gpa);
+    var lex = try lexer.Lexer.newWithFeatures(source, common.features.default_set);
+    while (true) {
+        const tok = try lex.gen();
+        try tokens.append(gpa, tok);
+        if (tok.tag == .end) break;
+    }
+
+    const file = common.FileId{ .index = 5, .generation = 3 };
+    var disabled = Parser.newWithFeaturesAndLint(
+        gpa,
+        source,
+        tokens.items,
+        common.features.default_set,
+        null,
+        file,
+    );
+    defer disabled.deinit();
+    try std.testing.expect(disabled.lint_hook == null);
+    try std.testing.expectEqual(file, disabled.file);
+    try disabled.parse();
+
+    var state: TestParserHook = .{};
+    defer state.deinit();
+    var enabled = Parser.newWithFeaturesAndLint(
+        gpa,
+        source,
+        tokens.items,
+        common.features.default_set,
+        state.hook(),
+        file,
+    );
+    defer enabled.deinit();
+    try std.testing.expectEqual(file, enabled.file);
+    try enabled.parse();
+    try std.testing.expectEqual(@as(usize, 2), state.modifier_calls.items.len);
+    for (state.modifier_calls.items) |call| {
+        try std.testing.expectEqual(file, call.file);
+    }
+}
+
+test "Parser 修饰符单次分类保持标识符形态 common/specific 改写行为" {
+    const gpa = std.testing.allocator;
+    const source = "common func f() {}\nspecific func g() {}\n";
+    var tokens: std.ArrayList(common.Token) = .empty;
+    defer tokens.deinit(gpa);
+    var lex = try lexer.Lexer.newWithFeatures(source, common.features.default_set);
+    while (true) {
+        const tok = try lex.gen();
+        try tokens.append(gpa, tok);
+        if (tok.tag == .end) break;
+    }
+
+    // 模拟外部传入的标识符形态上下文修饰符，覆盖解析器的改写路径。
+    var common_start: u32 = 0;
+    var specific_start: u32 = 0;
+    for (tokens.items) |*tok| {
+        if (tok.tag == .kw_common) {
+            common_start = tok.span.start;
+            tok.tag = .identifier;
+        } else if (tok.tag == .kw_specific) {
+            specific_start = tok.span.start;
+            tok.tag = .identifier;
+        }
+    }
+
+    var state: TestParserHook = .{};
+    defer state.deinit();
+    var parser = Parser.newWithFeaturesAndLint(
+        gpa,
+        source,
+        tokens.items,
+        common.features.default_set,
+        state.hook(),
+        common.FileId.invalid,
+    );
+    defer parser.deinit();
+    try parser.parse();
+    try std.testing.expectEqual(@as(usize, 0), parser.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 2), state.modifier_calls.items.len);
+    try std.testing.expectEqual(common.SyntaxKind.func_decl, state.modifier_calls.items[0].decl_kind);
+    try std.testing.expectEqual(common.Modifier.common, state.modifier_calls.items[0].modifiers[0]);
+    try std.testing.expectEqual(common.SyntaxKind.func_decl, state.modifier_calls.items[1].decl_kind);
+    try std.testing.expectEqual(common.Modifier.specific, state.modifier_calls.items[1].modifiers[0]);
+
+    var saw_kw_common = false;
+    var saw_kw_specific = false;
+    for (parser.events.items) |ev| switch (ev) {
+        .token => |tok| {
+            if (tok.kind == .kw_common and tok.range.start == common_start) saw_kw_common = true;
+            if (tok.kind == .kw_specific and tok.range.start == specific_start) saw_kw_specific = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_kw_common);
+    try std.testing.expect(saw_kw_specific);
+}
+
+test "Parser 主构造器名 common/specific/late 不被当作修饰符" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\class C {
+        \\    common() {}
+        \\    specific() {}
+        \\    late() {}
+        \\}
+        \\
+    ;
+    var r = try parseAndVerify(gpa, src);
+    defer r.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), r.errors.items.len);
+    try std.testing.expectEqual(@as(usize, 3), r.root.countKind(.primary_ctor_decl));
+
+    // 三个名字都不应触发冗余修饰符回调（即没有被采集为修饰符）。
+    var state: TestParserHook = .{};
+    defer state.deinit();
+    const outcome = try parseWithHook(src, &state);
+    try std.testing.expectEqual(@as(usize, 0), outcome.error_count);
+    try std.testing.expectEqual(@as(usize, 0), state.modifier_calls.items.len);
 }

@@ -624,12 +624,10 @@ pub const Session = struct {
                 }
             }
         }
-        // 产物位置统一改写到调用点起点，宏体内部对位置的读取与区间校验因此稳定。
-        for (decoded) |*tok| {
-            tok.file_id = ctx.begin.file_id;
-            tok.line = ctx.begin.line;
-            tok.column = ctx.begin.column;
-        }
+        // 产物位置按 cjc `IsTokenInCurFile`/`RefreshNewTokensPos` 语义整次处理：只有全部产物
+        // token 都属于调用点文件（文件标识相同且位置有效）才保留各自原位置，否则整次调用全部
+        // 改写到调用点起点，避免把新生成 token 与原始 token 混在不同坐标系。
+        refreshProductPositions(decoded, ctx.begin);
         ctx.product = decoded;
         return .{ .tokens = decoded, .ok = true, .escaped = product_escaped.items };
     }
@@ -1001,6 +999,29 @@ fn isEscapeBackslash(tok: wire.WireToken) bool {
 /// 判定 token 是否是 `@`，同样只比较文本（参考实现按 `Value() == "@"` 判定）。
 fn isAtToken(tok: wire.WireToken) bool {
     return std.mem.eql(u8, tok.value, "@");
+}
+
+/// 判定产物 token 是否位于调用点文件的有效位置（文件标识相同且行列从 1 起大于 0）。
+fn tokenInCurrentFile(tok: wire.WireToken, file_id: u32) bool {
+    return tok.file_id == file_id and tok.line > 0 and tok.column > 0;
+}
+
+/// 按 cjc `IsTokenInCurFile`/`RefreshNewTokensPos` 语义改写产物 token 位置。
+///
+/// 与逐 token 判断不同：只有全部产物 token 都属于调用点文件时才保留各自原位置；只要有一个
+/// token 来自外部文件或位置缺失，整次调用的全部产物 token 都改写为调用点起点 `begin`。
+/// `tokens` 原地修改，空切片保持不变。
+fn refreshProductPositions(tokens: []wire.WireToken, begin: hooks.Position) void {
+    for (tokens) |tok| {
+        if (!tokenInCurrentFile(tok, begin.file_id)) {
+            for (tokens) |*rewritten| {
+                rewritten.file_id = begin.file_id;
+                rewritten.line = begin.line;
+                rewritten.column = begin.column;
+            }
+            return;
+        }
+    }
 }
 
 /// 判定下标是否在给定下标列表里。
@@ -1824,6 +1845,51 @@ test "拼接后修正或丢弃转义下标" {
     // 区间内的标记随被替换的 token 一起消失。
     var dropped = [_]usize{ 0, 2 };
     try std.testing.expectEqualSlices(usize, &[_]usize{0}, shiftEscaped(&dropped, 1, 3, 0));
+}
+
+test "产物位置全部属于调用点文件才保留，否则整次调用全部改写" {
+    const begin: hooks.Position = .{ .file_id = 7, .line = 3, .column = 5 };
+
+    // 全部属于调用点文件：逐个保留原始位置。
+    var all_in_cur_file = [_]wire.WireToken{
+        .{ .tag = .identifier, .value = "a", .file_id = 7, .line = 1, .column = 1 },
+        .{ .tag = .identifier, .value = "b", .file_id = 7, .line = 2, .column = 4 },
+    };
+    refreshProductPositions(&all_in_cur_file, begin);
+    try std.testing.expectEqual(@as(u32, 7), all_in_cur_file[0].file_id);
+    try std.testing.expectEqual(@as(i32, 1), all_in_cur_file[0].line);
+    try std.testing.expectEqual(@as(i32, 1), all_in_cur_file[0].column);
+    try std.testing.expectEqual(@as(i32, 2), all_in_cur_file[1].line);
+    try std.testing.expectEqual(@as(i32, 4), all_in_cur_file[1].column);
+
+    // 混合原始与外部文件 token：即使首个 token 位置有效，整次调用仍全部改写到 begin。
+    var mixed = [_]wire.WireToken{
+        .{ .tag = .identifier, .value = "a", .file_id = 7, .line = 1, .column = 1 },
+        .{ .tag = .identifier, .value = "b", .file_id = 8, .line = 2, .column = 4 },
+        .{ .tag = .identifier, .value = "c", .file_id = 7, .line = 3, .column = 6 },
+    };
+    refreshProductPositions(&mixed, begin);
+    for (mixed) |tok| {
+        try std.testing.expectEqual(begin.file_id, tok.file_id);
+        try std.testing.expectEqual(begin.line, tok.line);
+        try std.testing.expectEqual(begin.column, tok.column);
+    }
+
+    // 缺失位置（行列 <= 0）同样触发整次重排。
+    var missing = [_]wire.WireToken{
+        .{ .tag = .identifier, .value = "a", .file_id = 7, .line = 0, .column = 0 },
+        .{ .tag = .identifier, .value = "b", .file_id = 7, .line = 2, .column = 4 },
+    };
+    refreshProductPositions(&missing, begin);
+    for (missing) |tok| {
+        try std.testing.expectEqual(begin.file_id, tok.file_id);
+        try std.testing.expectEqual(begin.line, tok.line);
+        try std.testing.expectEqual(begin.column, tok.column);
+    }
+
+    // 空产物保持为空且不崩溃。
+    var empty: [0]wire.WireToken = .{};
+    refreshProductPositions(&empty, begin);
 }
 
 test "宏体失败要求恰好一个 ILLEGAL token" {

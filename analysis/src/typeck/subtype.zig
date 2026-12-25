@@ -312,6 +312,19 @@ fn isSubtypeDepth(
         }
     }
 
+    // 值类型（`struct`/`enum`）到接口的声明实现需要隐式装箱；元组/函数协变与逆变检查
+    // 关闭 `implicit_boxed` 时不允许该关系（对应 cjc `IsStructOrEnumSubtype`）。
+    if (!opts.implicit_boxed and sub_data == .nominal) {
+        const sub_entry = db.getDef(sub_data.nominal.def) catch null;
+        const sup_entry = db.getDef(sup_nom.def) catch null;
+        if (sub_entry != null and sup_entry != null and
+            (sub_entry.?.kind == .struct_ or sub_entry.?.kind == .enum_) and
+            sup_entry.?.kind == .interface_)
+        {
+            return false;
+        }
+    }
+
     // 沿直接父类型与可见 extend 实现接口展开
     var supers = try collectDirectSupertypes(db, db.gpa, file, sub);
     defer supers.deinit(db.gpa);

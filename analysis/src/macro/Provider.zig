@@ -134,7 +134,8 @@ pub const MacroBinding = struct {
 
 /// 一次展开请求。
 pub const Request = struct {
-    /// 根调用所在文件的标识（`common.FileId.index`）；`0` 表示无来源。
+    /// 调用点文件标识（`common.FileId.index`）；`0` 表示无来源。
+    /// 自定义 provider 返回的 `ProductTokenOrigin.file_id` 必须为 `0` 或等于此值才进入位置映射。
     file_id: u32,
     /// 调用点文件所属包全名（供嵌套内置宏）。
     source_package: []const u8 = "",
@@ -177,12 +178,33 @@ pub const MacroDiagnostic = struct {
     hint: []const u8 = "",
 };
 
+/// 产物 token 在产物文本中的区间与它在调用点文件中的坐标。
+///
+/// 坐标来自宏体返回的 token（1 基行列）；调用侧据此把产物诊断映射回调用点原始区间。
+pub const ProductTokenOrigin = struct {
+    /// token 在 `Product.product_text` 中的输出区间。
+    product_range: common.TextRange,
+    /// token 标签。
+    tag: common.TokenTag,
+    /// 调用点文件中的 1 基行号；`<= 0` 表示无有效位置。
+    line: i32 = 0,
+    /// 调用点文件中的 1 基列号（按字节计）；`<= 0` 表示无有效位置。
+    column: i32 = 0,
+    /// 调用点文件标识（`common.FileId.index`）；`0` 表示无来源。
+    ///
+    /// 只有 `0` 或等于调用点文件标识的 token 才会被换算回调用点区间；
+    /// 其它文件的 token 即使行列落在调用区间内也不进入映射。
+    file_id: u32 = 0,
+};
+
 /// 一次展开请求的产物。
 pub const Product = struct {
     /// 产物文本；`product_events` 中的区间相对该缓冲区计算。
     product_text: []const u8 = "",
     /// 产物语法事件流。
     product_events: []const common.Event = &.{},
+    /// 产物 token 的文本区间与调用点坐标，按 `product_range.start` 升序。
+    product_tokens: []const ProductTokenOrigin = &.{},
     /// 请求内每个调用的结果，按 post-order 排列。
     calls: []const CallOutcome = &.{},
     /// 宏体诊断。

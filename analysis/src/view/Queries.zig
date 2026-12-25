@@ -6,13 +6,16 @@
 
 const std = @import("std");
 const common = @import("common");
+const frontend = @import("frontend");
 const ids = @import("../ids.zig");
 const diag_specs = @import("../diag/Specs.zig");
 const file_state_mod = @import("../db/FileState.zig");
 const db_mod = @import("../db/Database.zig");
+const lint_bridge_mod = @import("../lint_bridge.zig");
 const scope_mod = @import("../resolve/scope.zig");
 const access_mod = @import("../resolve/access.zig");
 const subtype_mod = @import("../typeck/subtype.zig");
+const expansion_mod = @import("../macro/Expansion.zig");
 const symbol_view_mod = @import("SymbolView.zig");
 
 const Database = db_mod.Database;
@@ -34,6 +37,22 @@ pub const Location = struct {
         if (a.file.generation != b.file.generation) return a.file.generation < b.file.generation;
         if (a.range.start != b.range.start) return a.range.start < b.range.start;
         return a.range.end < b.range.end;
+    }
+};
+
+/// 带引用性质（读写、调用等）的跨文件源码定位坐标。
+pub const ReferenceUse = struct {
+    file: common.FileId,
+    range: common.TextRange,
+    kind: ids.ReferenceKind,
+
+    /// 供 `std.mem.sort` 按定位坐标与引用性质升序排序的比较函数。
+    pub fn lessThan(_: void, a: ReferenceUse, b: ReferenceUse) bool {
+        if (a.file.index != b.file.index) return a.file.index < b.file.index;
+        if (a.file.generation != b.file.generation) return a.file.generation < b.file.generation;
+        if (a.range.start != b.range.start) return a.range.start < b.range.start;
+        if (a.range.end != b.range.end) return a.range.end < b.range.end;
+        return @backingInt(a.kind) < @backingInt(b.kind);
     }
 };
 
@@ -87,8 +106,58 @@ pub fn references(
     target: SymbolRef,
     include_decl: bool,
 ) PlatformError![]Location {
-    var locs: std.ArrayListUnmanaged(Location) = .empty;
-    errdefer locs.deinit(alloc);
+    return collectReferencesGeneric(Location, db, alloc, target, include_decl);
+}
+
+/// 按目标符号的 `AccessDomain` 扫描引用并保留读写/调用性质，按定位坐标与引用性质排序去重后返回。
+/// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者通过 `alloc.free` 释放。
+pub fn referencesWithKind(
+    db: *Database,
+    alloc: std.mem.Allocator,
+    target: SymbolRef,
+    include_decl: bool,
+) PlatformError![]ReferenceUse {
+    return collectReferencesGeneric(ReferenceUse, db, alloc, target, include_decl);
+}
+
+/// 向引用结果列表追加一条记录；`Location` 丢弃性质，`ReferenceUse` 保留性质。
+inline fn appendReference(
+    comptime Output: type,
+    list: *std.ArrayListUnmanaged(Output),
+    alloc: std.mem.Allocator,
+    file: common.FileId,
+    range: common.TextRange,
+    kind: ids.ReferenceKind,
+) std.mem.Allocator.Error!void {
+    if (Output == Location) {
+        try list.append(alloc, .{ .file = file, .range = range });
+    } else {
+        try list.append(alloc, .{ .file = file, .range = range, .kind = kind });
+    }
+}
+
+/// 判定两条引用记录在输出类型下是否重复：`Location` 只看定位，`ReferenceUse` 还看引用性质。
+inline fn referenceSame(comptime Output: type, a: Output, b: Output) bool {
+    if (!common.FileId.eql(a.file, b.file)) return false;
+    if (a.range.start != b.range.start or a.range.end != b.range.end) return false;
+    if (Output == Location) return true;
+    return a.kind == b.kind;
+}
+
+/// 共享引用收集实现：按目标符号的 `AccessDomain` 扫描候选文件，按输出类型排序并去重。
+///
+/// `Output` 为 `Location` 时按 `(file, range)` 去重并丢弃引用性质；为 `ReferenceUse` 时按
+/// `(file, range, kind)` 去重并保留性质。两种对外入口共用同一遍历，不产生二次完整分配。
+/// 临时候选文件列表由 `db.gpa` 分配并在返回前释放；结果切片由 `alloc` 分配，调用者负责释放。
+fn collectReferencesGeneric(
+    comptime Output: type,
+    db: *Database,
+    alloc: std.mem.Allocator,
+    target: SymbolRef,
+    include_decl: bool,
+) PlatformError![]Output {
+    var entries: std.ArrayListUnmanaged(Output) = .empty;
+    errdefer entries.deinit(alloc);
 
     switch (target) {
         .local => |loc_id| {
@@ -97,13 +166,15 @@ pub fn references(
             for (rd.early_occurrences) |occ| {
                 if (!SymbolRef.eql(occ.target, target)) continue;
                 if (!include_decl and occ.kind == .decl) continue;
-                try locs.append(alloc, mappedLocation(db, file, occ.range));
+                const loc = mappedLocation(db, file, occ.range);
+                try appendReference(Output, &entries, alloc, loc.file, loc.range, occ.kind);
             }
             const tc = try db.typeCheckItem(loc_id.global_item);
             for (tc.late_occurrences) |occ| {
                 if (!SymbolRef.eql(occ.target, target)) continue;
                 if (!include_decl and occ.kind == .decl) continue;
-                try locs.append(alloc, mappedLocation(db, file, occ.range));
+                const loc = mappedLocation(db, file, occ.range);
+                try appendReference(Output, &entries, alloc, loc.file, loc.range, occ.kind);
             }
         },
         .def => |def_id| {
@@ -147,14 +218,16 @@ pub fn references(
                 for (rd.early_occurrences) |occ| {
                     if (!SymbolRef.eql(occ.target, target)) continue;
                     if (!include_decl and occ.kind == .decl) continue;
-                    try locs.append(alloc, mappedLocation(db, fid, occ.range));
+                    const loc = mappedLocation(db, fid, occ.range);
+                    try appendReference(Output, &entries, alloc, loc.file, loc.range, occ.kind);
                 }
                 const lowered = try db.lower(fid);
                 for (0..lowered.lowered_items.len) |i| {
                     const tc = try db.typeCheckItem(.{ .file = fid, .item = common.ItemId.fromIndex(@intCast(i)) });
                     for (tc.outgoing_refs) |oref| {
                         if (!DefId.eql(oref.target, def_id)) continue;
-                        try locs.append(alloc, mappedLocation(db, fid, oref.range));
+                        const loc = mappedLocation(db, fid, oref.range);
+                        try appendReference(Output, &entries, alloc, loc.file, loc.range, oref.kind);
                     }
                 }
             }
@@ -162,21 +235,22 @@ pub fn references(
         else => {},
     }
 
-    // 排序并去重（避免同一位置在早绑定与晚绑定中重复输出）
-    std.mem.sort(Location, locs.items, {}, Location.lessThan);
-    var write: usize = 0;
-    for (locs.items) |loc| {
-        if (write == 0 or
-            !common.FileId.eql(locs.items[write - 1].file, loc.file) or
-            locs.items[write - 1].range.start != loc.range.start or
-            locs.items[write - 1].range.end != loc.range.end)
-        {
-            locs.items[write] = loc;
-            write += 1;
+    // 排序并去重（避免同一位置在早绑定与晚绑定中重复输出）。
+    std.mem.sort(Output, entries.items, {}, struct {
+        /// 按输出类型的定位坐标（及性质）升序比较。
+        fn lessThan(_: void, a: Output, b: Output) bool {
+            if (Output == Location) return Location.lessThan({}, a, b);
+            return ReferenceUse.lessThan({}, a, b);
         }
+    }.lessThan);
+    var write: usize = 0;
+    for (entries.items) |entry| {
+        if (write > 0 and referenceSame(Output, entries.items[write - 1], entry)) continue;
+        entries.items[write] = entry;
+        write += 1;
     }
-    locs.shrinkRetainingCapacity(write);
-    return locs.toOwnedSlice(alloc);
+    entries.shrinkRetainingCapacity(write);
+    return entries.toOwnedSlice(alloc);
 }
 
 /// 收集指定位置的补全候选列表（自动区分点分成员补全、包/导入路径补全与无限定作用域补全）。
@@ -518,8 +592,14 @@ fn fileImportsCoreObject(db: *Database, rd: *const scope_mod.FileResolveData) bo
     return false;
 }
 
-/// 聚合单文件全部阶段诊断（词法、语法、`lower`、包级、`resolve` 与本文件全部声明项 `typeck`），
+/// 聚合单文件全部阶段诊断（普通词法、语法、解析期 lint、`lower`、包级、`resolve`、本文件全部
+/// 声明项 `typeck` 与通过 lint 桥接获取的 `.decl` 至 `.flow` lint 阶段及其合成源诊断），
 /// 按文件内位置优先 `(range.start, range.end, severity, source_order)` 稳定排序。
+///
+/// 对 `id != null` 的诊断按 `(id, message, file, range, origin)` 去重；`id` 与 `message`
+/// 保存为切片并用自定义 HashMap Context 按内容哈希与 `std.mem.eql` 比较，避免哈希碰撞误删诊断。
+/// 挂载了 lint 桥接时，查询会经 `Database.lintFileDiagnostics` 触发包内全部工作区文件与合成源的
+/// lint 阶段；未挂载时 lint 诊断视为空集。
 ///
 /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者通过 `alloc.free` 释放。
 /// 每条诊断的 `message` 与 `related[].message` 都深拷贝进本文件的 `FileQueryState.diag_arena`，
@@ -532,6 +612,11 @@ pub fn allDiagnostics(
 ) PlatformError![]common.Diagnostic {
     if (db.isPreloadViewFile(file)) return try alloc.alloc(common.Diagnostic, 0);
     const fs = db.file_states.get(file) orelse return error.InvalidFileId;
+    // 先检查重入守卫再重置诊断文本池：lint 桥接回调内再次查询同一文件时不能清掉外层正在
+    // 使用的 `diag_arena` 条目，因此直接返回 `error.ReentrantQuery`。
+    if (fs.diag_query_in_progress) return error.ReentrantQuery;
+    fs.diag_query_in_progress = true;
+    defer fs.diag_query_in_progress = false;
     // 进入查询即重置诊断文本池：上一次返回的诊断文本到这里全部失效。
     _ = fs.diag_arena.reset(.retain_capacity);
     const diag_alloc = fs.diag_arena.allocator();
@@ -549,17 +634,18 @@ pub fn allDiagnostics(
 
     const DedupEntry = struct {
         diag: common.Diagnostic,
-        origin_id: u64,
+        origin_id: OriginKey,
     };
     var entries: std.ArrayListUnmanaged(DedupEntry) = .empty;
     defer entries.deinit(db.gpa);
 
-    try appendClonedEntries(&entries, db.gpa, diag_alloc, fs.parse_diagnostics, 0);
-    try appendClonedEntries(&entries, db.gpa, diag_alloc, lowered.diagnostics, 0);
+    try appendClonedEntries(&entries, db.gpa, diag_alloc, fs.parse_diagnostics, .same_file);
+    try appendClonedEntries(&entries, db.gpa, diag_alloc, fs.lint_parse_diagnostics, .same_file);
+    try appendClonedEntries(&entries, db.gpa, diag_alloc, lowered.diagnostics, .same_file);
     for (lowered.lowered_items) |li| {
-        try appendClonedEntries(&entries, db.gpa, diag_alloc, li.diagnostics, 0);
+        try appendClonedEntries(&entries, db.gpa, diag_alloc, li.diagnostics, .same_file);
     }
-    try appendClonedEntries(&entries, db.gpa, diag_alloc, try db.declCheck(file), 0);
+    try appendClonedEntries(&entries, db.gpa, diag_alloc, try db.declCheck(file), .same_file);
     const is_first_pkg_file = ps.files.len > 0 and common.FileId.eql(ps.files[0], file);
     for (ps.diagnostics) |d| {
         const belongs = common.FileId.eql(d.file, file) or
@@ -569,9 +655,9 @@ pub fn allDiagnostics(
         if (is_first_pkg_file and db.source.get(d.file) == null) {
             cloned.file = file;
         }
-        try entries.append(db.gpa, .{ .diag = cloned, .origin_id = 0 });
+        try entries.append(db.gpa, .{ .diag = cloned, .origin_id = .same_file });
     }
-    try appendClonedEntries(&entries, db.gpa, diag_alloc, rd.diagnostics, 0);
+    try appendClonedEntries(&entries, db.gpa, diag_alloc, rd.diagnostics, .same_file);
 
     // 可执行包入口 `main` 缺失与 `--no-prelude` 下 `std.core.Object` 可见性前置检查。
     const cur_src = db.source.get(file) orelse return error.InvalidFileId;
@@ -589,7 +675,7 @@ pub fn allDiagnostics(
                     .source = .typeck,
                     .message = try diag_alloc.dupe(u8, main_spec.template),
                 },
-                .origin_id = 0,
+                .origin_id = .same_file,
             });
         }
         if (!db.config.target.implicit_prelude and !fileImportsCoreObject(db, rd)) {
@@ -603,7 +689,7 @@ pub fn allDiagnostics(
                     .source = .typeck,
                     .message = try diag_alloc.dupe(u8, obj_spec.template),
                 },
-                .origin_id = 0,
+                .origin_id = .same_file,
             });
         }
     }
@@ -611,40 +697,34 @@ pub fn allDiagnostics(
     // 展开记录里的诊断（宏体上报、失败原因）位置已在调用点坐标系。
     for (fs.expansions) |maybe_record| {
         const record = maybe_record orelse continue;
-        try appendClonedEntries(&entries, db.gpa, diag_alloc, record.diagnostics, 0);
+        try appendClonedEntries(&entries, db.gpa, diag_alloc, record.diagnostics, .same_file);
     }
 
     for (0..lowered.lowered_items.len) |i| {
         const tc = try db.typeCheckItem(.{ .file = file, .item = common.ItemId.fromIndex(@intCast(i)) });
-        try appendClonedEntries(&entries, db.gpa, diag_alloc, tc.diagnostics, 0);
+        try appendClonedEntries(&entries, db.gpa, diag_alloc, tc.diagnostics, .same_file);
     }
+
+    const lint_diags = try db.lintFileDiagnostics(file);
+    try appendClonedEntries(&entries, db.gpa, diag_alloc, lint_diags, .lint_call_site);
 
     // 合成源自身的各阶段诊断映射回调用点区间；原始产物位置保留在 `related` 里。
     try appendSyntheticEntries(db, db.gpa, diag_alloc, &entries, file);
 
-    // 去重键为 `(id, file, range, origin)`，只对 `id != null` 生效。
+    // 去重键为 `(id, message, file, range, origin)`，只对 `id != null` 生效。
+    // `id` 与 `message` 存为切片并在 Context 内按内容比较，避免哈希碰撞导致误丢诊断；
+    // 字符串位于本次 `diag_arena`，生命周期覆盖整个函数的去重阶段。
     var out: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
     errdefer out.deinit(alloc);
-    const DedupKey = struct {
-        id_ptr: usize,
-        id_len: usize,
-        file_idx: u32,
-        file_gen: u32,
-        start: u32,
-        end: u32,
-        origin: u64,
-    };
-    var seen_keys: std.AutoHashMapUnmanaged(DedupKey, void) = .empty;
+    var seen_keys: DiagnosticDedupMap = .empty;
     defer seen_keys.deinit(db.gpa);
     for (entries.items) |entry| {
         if (entry.diag.id) |id_str| {
-            const key: DedupKey = .{
-                .id_ptr = @intFromPtr(id_str.ptr),
-                .id_len = id_str.len,
-                .file_idx = entry.diag.file.index,
-                .file_gen = entry.diag.file.generation,
-                .start = entry.diag.range.start,
-                .end = entry.diag.range.end,
+            const key: DiagnosticDedupKey = .{
+                .id = id_str,
+                .message = entry.diag.message,
+                .file = entry.diag.file,
+                .range = entry.diag.range,
                 .origin = entry.origin_id,
             };
             const gop = try seen_keys.getOrPut(db.gpa, key);
@@ -661,10 +741,78 @@ pub fn allDiagnostics(
     return out.toOwnedSlice(alloc);
 }
 
+/// 诊断来源键：`same_file` 表示普通同文件诊断，`expansion` 区分不同展开记录，
+/// `lint_call_site` 让合成源 lint 诊断与调用点 lint 诊断（包括包裹项）归入同一来源组参与去重。
+const OriginKey = union(enum) {
+    same_file,
+    expansion: u64,
+    lint_call_site,
+};
+
+/// `allDiagnostics` 对 `id != null` 诊断去重使用的键。
+///
+/// `id` 与 `message` 直接保存切片而非哈希值：哈希只用于确定桶位置，
+/// 相等判定再由 `DiagnosticDedupContext.eql` 按内容逐字节比较，哈希碰撞不会误丢诊断。
+const DiagnosticDedupKey = struct {
+    id: []const u8,
+    message: []const u8,
+    file: common.FileId,
+    range: common.TextRange,
+    origin: OriginKey,
+};
+
+/// `DiagnosticDedupKey` 的自定义 HashMap Context：按内容哈希并逐字段比较。
+const DiagnosticDedupContext = struct {
+    /// 计算包含 `id`、`message` 内容及定位/来源字段的 64 位哈希。
+    pub fn hash(_: DiagnosticDedupContext, key: DiagnosticDedupKey) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        const id_len = key.id.len;
+        hasher.update(std.mem.asBytes(&id_len));
+        hasher.update(key.id);
+        const message_len = key.message.len;
+        hasher.update(std.mem.asBytes(&message_len));
+        hasher.update(key.message);
+        hasher.update(std.mem.asBytes(&key.file.index));
+        hasher.update(std.mem.asBytes(&key.file.generation));
+        hasher.update(std.mem.asBytes(&key.range.start));
+        hasher.update(std.mem.asBytes(&key.range.end));
+        switch (key.origin) {
+            .same_file => hasher.update("same_file"),
+            .lint_call_site => hasher.update("lint_call_site"),
+            .expansion => |id| {
+                hasher.update("expansion");
+                hasher.update(std.mem.asBytes(&id));
+            },
+        }
+        return hasher.final();
+    }
+
+    /// 按内容比较两个去重键：`id`、`message` 用 `std.mem.eql` 比较，定位与来源逐字段比较。
+    pub fn eql(_: DiagnosticDedupContext, a: DiagnosticDedupKey, b: DiagnosticDedupKey) bool {
+        if (!std.mem.eql(u8, a.id, b.id)) return false;
+        if (!std.mem.eql(u8, a.message, b.message)) return false;
+        if (!common.FileId.eql(a.file, b.file)) return false;
+        if (a.range.start != b.range.start or a.range.end != b.range.end) return false;
+        if (std.meta.activeTag(a.origin) != std.meta.activeTag(b.origin)) return false;
+        return switch (a.origin) {
+            .expansion => |id| id == b.origin.expansion,
+            else => true,
+        };
+    }
+};
+
+/// 使用内容比较 Context 的去重哈希表类型。
+const DiagnosticDedupMap = std.HashMapUnmanaged(
+    DiagnosticDedupKey,
+    void,
+    DiagnosticDedupContext,
+    std.hash_map.default_max_load_percentage,
+);
+
 /// 包装带来源标识的诊断条目（仅 `allDiagnostics` 去重使用）。
 const DedupDiagEntry = struct {
     diag: common.Diagnostic,
-    origin_id: u64,
+    origin_id: OriginKey,
 };
 
 /// 把一组诊断逐条深拷贝并补齐 `id` 后追加进去重列表。
@@ -676,12 +824,18 @@ fn appendClonedEntries(
     alloc: std.mem.Allocator,
     text_alloc: std.mem.Allocator,
     items: []const common.Diagnostic,
-    origin_id: u64,
+    origin_key: OriginKey,
 ) std.mem.Allocator.Error!void {
     for (items) |item| {
+        // 调用点侧所有 lint 来源诊断（含词法/解析钩子暂存的 lint 项）与合成源 lint 诊断
+        // 同属 `.lint_call_site` 来源组；非 lint 诊断保持调用方指定的来源键。
+        const effective_origin: OriginKey = if (origin_key == .same_file and std.meta.activeTag(item.source) == .linter)
+            .lint_call_site
+        else
+            origin_key;
         try out.append(alloc, .{
             .diag = try cloneDiagnostic(text_alloc, item),
-            .origin_id = origin_id,
+            .origin_id = effective_origin,
         });
     }
 }
@@ -719,8 +873,8 @@ fn mappedLocation(db: *Database, file: common.FileId, range: common.TextRange) L
 
 /// 收集调用点文件全部合成源的诊断，把主区间映射回调用点、原始产物位置放进 `related`。
 ///
-/// 映射失败的诊断（产物区间与原文混在同一段内，无法用单个区间表示）丢弃：调用点一侧的
-/// 诊断已经能解释该次展开；保留合成源坐标会让对外位置落在不存在的文件区间上。
+/// lint 诊断要求按产物 token 精确映射，无法精确映射时丢弃，避免退化为整个根调用区间或
+/// 调用点无关源码；非 lint 诊断映射失败时退回根调用区间，使宏产物诊断仍在调用点可见。
 ///
 /// 指针内存约定：重映射后的文本直接写入调用方传入的 `text_alloc`（`FileQueryState.diag_arena`），
 /// 不再向合成源的 `expansion_arena` 追加，避免每次查询都让该内存池单调增长。
@@ -736,7 +890,7 @@ fn appendSyntheticEntries(
     var it = db.expansion_index.iterator();
     while (it.next()) |kv| {
         if (!common.FileId.eql(kv.value_ptr.*.caller, caller)) continue;
-        synthetic.append(db.gpa, kv.key_ptr.*) catch break;
+        try synthetic.append(db.gpa, kv.key_ptr.*);
     }
 
     for (synthetic.items) |sid| {
@@ -744,35 +898,60 @@ fn appendSyntheticEntries(
         const srd = try db.resolve(sid);
         const sfs = db.file_states.get(sid) orelse continue;
 
+        var own_arena = std.heap.ArenaAllocator.init(db.gpa);
+        defer own_arena.deinit();
+        const own_alloc = own_arena.allocator();
         var own: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
         defer own.deinit(db.gpa);
-        try own.appendSlice(db.gpa, sfs.parse_diagnostics);
-        try own.appendSlice(db.gpa, lowered.diagnostics);
-        for (lowered.lowered_items) |li| try own.appendSlice(db.gpa, li.diagnostics);
-        try own.appendSlice(db.gpa, try db.declCheck(sid));
-        try own.appendSlice(db.gpa, srd.diagnostics);
+        try appendOwnedDiagnostics(own_alloc, db.gpa, &own, sfs.parse_diagnostics);
+        try appendOwnedDiagnostics(own_alloc, db.gpa, &own, sfs.lint_parse_diagnostics);
+        try appendOwnedDiagnostics(own_alloc, db.gpa, &own, lowered.diagnostics);
+        for (lowered.lowered_items) |li| try appendOwnedDiagnostics(own_alloc, db.gpa, &own, li.diagnostics);
+        try appendOwnedDiagnostics(own_alloc, db.gpa, &own, try db.declCheck(sid));
+        try appendOwnedDiagnostics(own_alloc, db.gpa, &own, srd.diagnostics);
         const s_pkg = db.packageOfFile(sid) catch null;
         if (s_pkg) |pkg_id| {
             const sps = db.packageState(pkg_id) catch null;
             if (sps) |st| {
+                var pkg_diags: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
+                defer pkg_diags.deinit(db.gpa);
                 for (st.diagnostics) |d| {
-                    if (common.FileId.eql(d.file, sid)) try own.append(db.gpa, d);
+                    if (common.FileId.eql(d.file, sid)) try pkg_diags.append(db.gpa, d);
                 }
+                try appendOwnedDiagnostics(own_alloc, db.gpa, &own, pkg_diags.items);
             }
         }
         for (0..lowered.lowered_items.len) |i| {
             const tc = try db.typeCheckItem(.{ .file = sid, .item = common.ItemId.fromIndex(@intCast(i)) });
-            try own.appendSlice(db.gpa, tc.diagnostics);
+            try appendOwnedDiagnostics(own_alloc, db.gpa, &own, tc.diagnostics);
         }
+        // 合成源上运行的 lint 阶段诊断（解析阶段走 `lint_parse_diagnostics`、其余阶段由 lint 会话缓存）
+        // 与调用点诊断共用规则标识和文案模板；未挂载 lint 桥接时返回空集。
+        const synth_lint_diags = try db.lintFileDiagnostics(sid);
+        try appendOwnedDiagnostics(own_alloc, db.gpa, &own, synth_lint_diags);
 
         const origin = db.source.expansionOrigin(sid) orelse continue;
         for (own.items) |diag| {
-            const mapped: Location = if (db.mapToOrigin(sid, diag.range)) |m| .{ .file = m.file, .range = m.range } else .{ .file = caller, .range = origin.call_range };
-            const inferred_id = diag.id orelse if (diag_specs.inferIdFromMessage(diag.message)) |id| diag_specs.get(id).name else null;
-            const message = try std.fmt.allocPrint(text_alloc, "{s}（宏 {s} 的产物）", .{ diag.message, origin.macro_name });
+            const is_lint = diag.source == .linter;
+            const mapped_option = if (is_lint) db.mapToOriginExact(sid, diag.range) else db.mapToOrigin(sid, diag.range);
+            const mapped: Location = if (mapped_option) |m|
+                .{ .file = m.file, .range = m.range }
+            else if (is_lint)
+                continue
+            else
+                .{ .file = caller, .range = origin.call_range };
+            const inferred_id = diag.id;
+            const message = if (is_lint)
+                try text_alloc.dupe(u8, diag.message)
+            else
+                try std.fmt.allocPrint(text_alloc, "{s}（宏 {s} 的产物）", .{ diag.message, origin.macro_name });
             // `origin.macro_name` 借用合成源的 `File.arena`，与返回值寿命不一致，必须深拷贝。
-            const related = try text_alloc.alloc(common.RelatedInfo, 1);
-            related[0] = .{
+            const related = try text_alloc.alloc(common.RelatedInfo, diag.related.len + 1);
+            for (diag.related, 0..) |src_rel, idx| {
+                related[idx] = src_rel;
+                related[idx].message = try text_alloc.dupe(u8, src_rel.message);
+            }
+            related[diag.related.len] = .{
                 .file = sid,
                 .range = diag.range,
                 .message = try text_alloc.dupe(u8, origin.macro_name),
@@ -787,9 +966,22 @@ fn appendSyntheticEntries(
                     .message = message,
                     .related = related,
                 },
-                .origin_id = origin.expansion_id,
+                // lint 诊断与调用点包裹项可能给出同一规则同文案项，归入统一来源键参与去重。
+                .origin_id = if (is_lint) .lint_call_site else .{ .expansion = origin.expansion_id },
             });
         }
+    }
+}
+
+/// 把诊断经 `cloneDiagnostic` 深拷贝进临时 arena 并追加到 `out`，避免后续查询重置阶段内存池后切片悬垂。
+fn appendOwnedDiagnostics(
+    text_alloc: std.mem.Allocator,
+    list_alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(common.Diagnostic),
+    items: []const common.Diagnostic,
+) std.mem.Allocator.Error!void {
+    for (items) |item| {
+        try out.append(list_alloc, try cloneDiagnostic(text_alloc, item));
     }
 }
 
@@ -896,7 +1088,461 @@ test "std.core 逻辑包的成员补全包含内置目录类型名且不重复" 
     try std.testing.expect(!hasCompletionLabel(candidates, "VArray"));
 }
 
+/// 测试用 lint 桥接实现：解析钩子向 `lint_parse_diagnostics` 追加一条 linter 诊断，
+/// 诊断查询回调返回同文案重复项与不同文案变体，用于验证跨阶段去重。
+const DedupLintBridge = struct {
+    file: common.FileId = .invalid,
+    diagnostics: [2]common.Diagnostic = undefined,
+
+    /// 解析阶段钩子回调：追加解析阶段同文案 linter 诊断并返回无操作钩子。
+    fn parseHook(
+        ctx: *anyopaque,
+        _: *Database,
+        file: common.FileId,
+        alloc: std.mem.Allocator,
+        out: *std.ArrayListUnmanaged(common.Diagnostic),
+    ) PlatformError!?frontend.LintHook {
+        const self: *DedupLintBridge = @ptrCast(@alignCast(ctx));
+        self.file = file;
+        const original = "possibly confusing line terminator";
+        self.diagnostics[0] = .{
+            .id = "opencj::style_confusing_newline",
+            .file = file,
+            .range = .{ .start = 9, .end = 10 },
+            .severity = .warning,
+            .source = .{ .linter = "opencj::style_confusing_newline" },
+            .message = original,
+        };
+        self.diagnostics[1] = self.diagnostics[0];
+        self.diagnostics[1].message = "different message";
+        const message = try alloc.dupe(u8, original);
+        try out.append(alloc, .{
+            .id = "opencj::style_confusing_newline",
+            .file = file,
+            .range = .{ .start = 9, .end = 10 },
+            .severity = .warning,
+            .source = .{ .linter = "opencj::style_confusing_newline" },
+            .message = message,
+        });
+        return null;
+    }
+
+    /// 诊断查询回调：返回同文案重复项与不同文案变体。
+    fn fileDiagnostics(ctx: *anyopaque, _: *Database, _: common.FileId) PlatformError![]const common.Diagnostic {
+        const self: *DedupLintBridge = @ptrCast(@alignCast(ctx));
+        return self.diagnostics[0..];
+    }
+
+    /// 快速修复回调在去重测试中不产出方案。
+    fn quickFix(_: *anyopaque, _: *Database, alloc: std.mem.Allocator, _: common.Diagnostic, _: []const u8) PlatformError![]common.QuickFix {
+        return alloc.alloc(common.QuickFix, 0);
+    }
+
+    /// 文件失效回调在测试中为空操作。
+    fn invalidateFile(_: *anyopaque, _: common.FileId) void {}
+
+    /// 文件移除回调在测试中为空操作。
+    fn forgetFile(_: *anyopaque, _: common.FileId) void {}
+
+    /// 包失效回调在测试中为空操作。
+    fn invalidatePackage(_: *anyopaque, _: PackageId) void {}
+
+    /// 全量失效回调在测试中为空操作。
+    fn invalidateAll(_: *anyopaque) void {}
+};
+
+/// 测试用 lint 桥接：分别向调用点文件与合成源返回同一规则、同一文案、同一映射区间的 lint 诊断。
+const SynthLintBridge = struct {
+    caller: common.FileId = .invalid,
+    synthetic: common.FileId = .invalid,
+    diagnostics: [2]common.Diagnostic = undefined,
+
+    /// 解析阶段钩子在本题中不注入 linter 诊断。
+    fn parseHook(
+        _: *anyopaque,
+        _: *Database,
+        _: common.FileId,
+        _: std.mem.Allocator,
+        _: *std.ArrayListUnmanaged(common.Diagnostic),
+    ) PlatformError!?frontend.LintHook {
+        return null;
+    }
+
+    /// 按查询文件返回对应的同规则、同文案、同调用点区间 lint 诊断。
+    fn fileDiagnostics(ctx: *anyopaque, _: *Database, file: common.FileId) PlatformError![]const common.Diagnostic {
+        const self: *SynthLintBridge = @ptrCast(@alignCast(ctx));
+        if (common.FileId.eql(file, self.caller)) {
+            self.diagnostics[0] = .{
+                .id = "opencj::callsite_rule",
+                .file = self.caller,
+                .range = .{ .start = 0, .end = 5 },
+                .severity = .warning,
+                .source = .{ .linter = "opencj::callsite_rule" },
+                .message = "same callsite message",
+            };
+            return self.diagnostics[0..1];
+        }
+        if (common.FileId.eql(file, self.synthetic)) {
+            self.diagnostics[1] = .{
+                .id = "opencj::callsite_rule",
+                .file = self.synthetic,
+                .range = .{ .start = 0, .end = 5 },
+                .severity = .warning,
+                .source = .{ .linter = "opencj::callsite_rule" },
+                .message = "same callsite message",
+            };
+            return self.diagnostics[1..2];
+        }
+        return &.{};
+    }
+
+    /// 快速修复回调在去重测试中不产出方案。
+    fn quickFix(_: *anyopaque, _: *Database, alloc: std.mem.Allocator, _: common.Diagnostic, _: []const u8) PlatformError![]common.QuickFix {
+        return alloc.alloc(common.QuickFix, 0);
+    }
+
+    /// 文件失效回调在测试中为空操作。
+    fn invalidateFile(_: *anyopaque, _: common.FileId) void {}
+
+    /// 文件移除回调在测试中为空操作。
+    fn forgetFile(_: *anyopaque, _: common.FileId) void {}
+
+    /// 包失效回调在测试中为空操作。
+    fn invalidatePackage(_: *anyopaque, _: PackageId) void {}
+
+    /// 全量失效回调在测试中为空操作。
+    fn invalidateAll(_: *anyopaque) void {}
+};
+
+test "allDiagnostics 按规则与消息内容去重跨阶段同文案诊断" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    var bridge_ctx: DedupLintBridge = .{};
+    db.lint_bridge = .{
+        .ctx = @ptrCast(&bridge_ctx),
+        .parseHook = DedupLintBridge.parseHook,
+        .fileDiagnostics = DedupLintBridge.fileDiagnostics,
+        .quickFix = DedupLintBridge.quickFix,
+        .invalidateFile = DedupLintBridge.invalidateFile,
+        .forgetFile = DedupLintBridge.forgetFile,
+        .invalidatePackage = DedupLintBridge.invalidatePackage,
+        .invalidateAll = DedupLintBridge.invalidateAll,
+    };
+    const src = "let x = 1\n+ 2\n";
+    const file = try db.addWorkspaceFile("/lint/dedup.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, file);
+    defer gpa.free(diags);
+    var original_count: usize = 0;
+    var variant_count: usize = 0;
+    for (diags) |d| {
+        if (d.id) |id| {
+            if (std.mem.eql(u8, id, "opencj::style_confusing_newline")) {
+                if (std.mem.eql(u8, d.message, "possibly confusing line terminator")) original_count += 1;
+                if (std.mem.eql(u8, d.message, "different message")) variant_count += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), original_count);
+    try std.testing.expectEqual(@as(usize, 1), variant_count);
+}
+
+test "referencesWithKind 保留属性读写引用性质" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const src =
+        \\class A {
+        \\    mut prop p: Int64 {
+        \\        get() { 1 }
+        \\        set(v) {}
+        \\    }
+        \\}
+        \\main() {
+        \\    let a = A()
+        \\    let r = a.p
+        \\    a.p = 2
+        \\    a.p += 1
+        \\    r
+        \\}
+    ;
+    const file = try db.addWorkspaceFile("/queries/refkind_prop.cj", src, .{});
+    const pkg = try db.packageOfFile(file);
+    const ps = try db.packageState(pkg);
+    var prop_id: ?DefId = null;
+    for (ps.defs) |entry| {
+        if (entry.kind == .prop) {
+            prop_id = entry.id;
+            break;
+        }
+    }
+    const target = prop_id orelse return error.TestUnexpectedResult;
+    const uses = try db.referencesWithKind(gpa, .{ .def = target }, false);
+    defer gpa.free(uses);
+    var saw_read = false;
+    var saw_write = false;
+    var saw_read_write = false;
+    for (uses) |use| switch (use.kind) {
+        .read => saw_read = true,
+        .write => saw_write = true,
+        .read_write => saw_read_write = true,
+        else => {},
+    };
+    try std.testing.expect(saw_read);
+    try std.testing.expect(saw_write);
+    try std.testing.expect(saw_read_write);
+    const locs = try db.references(gpa, .{ .def = target }, false);
+    defer gpa.free(locs);
+    try std.testing.expect(locs.len >= 3);
+}
+
 /// 判定字节是否属于 ASCII 标识符字符。
 inline fn isIdentChar(ch: u8) bool {
     return (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or (ch >= '0' and ch <= '9') or ch == '_';
+}
+
+test "references 与 referencesWithKind 的定位集合等价" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const src =
+        \\class A {
+        \\    public func m(): Int64 { 1 }
+        \\}
+        \\func call(a: A): Int64 {
+        \\    a.m() + a.m()
+        \\}
+    ;
+    const file = try db.addWorkspaceFile("/queries/ref_equiv.cj", src, .{});
+    const pkg = try db.packageOfFile(file);
+    const ps = try db.packageState(pkg);
+    var method_id: ?DefId = null;
+    for (ps.defs) |entry| {
+        if (entry.kind == .method) method_id = entry.id;
+    }
+    const target = method_id orelse return error.TestUnexpectedResult;
+    const uses = try db.referencesWithKind(gpa, .{ .def = target }, true);
+    defer gpa.free(uses);
+    const locs = try db.references(gpa, .{ .def = target }, true);
+    defer gpa.free(locs);
+
+    var expected: std.ArrayListUnmanaged(Location) = .empty;
+    defer expected.deinit(gpa);
+    for (uses) |use| {
+        if (expected.items.len > 0) {
+            const prev = expected.items[expected.items.len - 1];
+            if (common.FileId.eql(prev.file, use.file) and prev.range.start == use.range.start and prev.range.end == use.range.end) continue;
+        }
+        try expected.append(gpa, .{ .file = use.file, .range = use.range });
+    }
+    try std.testing.expectEqual(expected.items.len, locs.len);
+    for (expected.items, locs) |want, got| {
+        try std.testing.expect(common.FileId.eql(want.file, got.file));
+        try std.testing.expectEqual(want.range.start, got.range.start);
+        try std.testing.expectEqual(want.range.end, got.range.end);
+    }
+}
+
+test "allDiagnostics 调用点与合成源同规则同文案 lint 诊断去重" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const caller_src = "public class Caller {}\n";
+    const caller = try db.addWorkspaceFile("/lint/callsite_dedup.cj", caller_src, .{});
+    const product_src = "func g(): Unit { 1 }\n";
+    const product_len: u32 = @intCast(product_src.len);
+    const synthetic = try db.source.addExpansion(product_src, .{
+        .file = caller,
+        .call_range = .{ .start = 0, .end = product_len },
+        .macro_name = "exp.M",
+        .expansion_id = 0,
+    }, .{});
+    _ = try db.createFileState(synthetic);
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    const a = fs.expansion_arena.allocator();
+    const origins = try a.dupe(expansion_mod.TokenOrigin, &.{.{
+        .product_range = .{ .start = 0, .end = product_len },
+        .origin_range = .{ .start = 0, .end = product_len },
+    }});
+    const substitutions = try a.dupe(expansion_mod.Substitution, &.{.{
+        .call_range = .{ .start = 0, .end = product_len },
+        .product_range = .{ .start = 0, .end = product_len },
+        .status = .expanded,
+        .token_origins = origins,
+    }});
+    const record = try a.create(expansion_mod.ExpansionRecord);
+    record.* = .{
+        .caller = caller,
+        .caller_item = common.ItemId.fromIndex(0),
+        .product_file = synthetic,
+        .substitutions = substitutions,
+        .product_items = &.{},
+        .diagnostics = &.{},
+    };
+    try db.expansion_index.put(gpa, synthetic, record);
+
+    var bridge_ctx: SynthLintBridge = .{ .caller = caller, .synthetic = synthetic };
+    db.lint_bridge = .{
+        .ctx = @ptrCast(&bridge_ctx),
+        .parseHook = SynthLintBridge.parseHook,
+        .fileDiagnostics = SynthLintBridge.fileDiagnostics,
+        .quickFix = SynthLintBridge.quickFix,
+        .invalidateFile = SynthLintBridge.invalidateFile,
+        .forgetFile = SynthLintBridge.forgetFile,
+        .invalidatePackage = SynthLintBridge.invalidatePackage,
+        .invalidateAll = SynthLintBridge.invalidateAll,
+    };
+    const diags = try db.allDiagnostics(gpa, caller);
+    defer gpa.free(diags);
+    var count: usize = 0;
+    for (diags) |diag| {
+        if (diag.id) |id| {
+            if (std.mem.eql(u8, id, "opencj::callsite_rule") and std.mem.eql(u8, diag.message, "same callsite message")) count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), count);
+}
+
+/// 解析期 lint 桥接测试桩：解析钩子追加一条 linter 诊断，诊断查询默认返回空集；
+/// 可配置在回调内重入 `parse` 或 `allDiagnostics` 以验证守卫。
+const ParseLintBridge = struct {
+    gpa: std.mem.Allocator = undefined,
+    reenter_parse: bool = false,
+    reenter_diag: bool = false,
+
+    /// 构造指向本测试桩的桥接值。
+    fn toBridge(self: *ParseLintBridge) lint_bridge_mod.Bridge {
+        return .{
+            .ctx = @ptrCast(self),
+            .parseHook = parseHook,
+            .fileDiagnostics = fileDiagnostics,
+            .quickFix = quickFix,
+            .invalidateFile = invalidateFile,
+            .forgetFile = forgetFile,
+            .invalidatePackage = invalidatePackage,
+            .invalidateAll = invalidateAll,
+        };
+    }
+
+    /// 解析钩子：可选地重入 `db.parse`，随后向 `out` 追加一条 linter 诊断。
+    fn parseHook(
+        ctx: *anyopaque,
+        db: *Database,
+        file: common.FileId,
+        alloc: std.mem.Allocator,
+        out: *std.ArrayListUnmanaged(common.Diagnostic),
+    ) PlatformError!?frontend.LintHook {
+        const self: *ParseLintBridge = @ptrCast(@alignCast(ctx));
+        if (self.reenter_parse) _ = try db.parse(file);
+        try out.append(alloc, .{
+            .id = "opencj::style_confusing_newline",
+            .file = file,
+            .range = .{ .start = 0, .end = 5 },
+            .severity = .warning,
+            .source = .{ .linter = "opencj::style_confusing_newline" },
+            .message = try alloc.dupe(u8, "lint parse diagnostic"),
+        });
+        return null;
+    }
+
+    /// 诊断查询：可选地重入同一文件的 `allDiagnostics`，默认返回空集。
+    fn fileDiagnostics(ctx: *anyopaque, db: *Database, file: common.FileId) PlatformError![]const common.Diagnostic {
+        const self: *ParseLintBridge = @ptrCast(@alignCast(ctx));
+        if (self.reenter_diag) {
+            const nested = try db.allDiagnostics(self.gpa, file);
+            self.gpa.free(nested);
+        }
+        return &.{};
+    }
+
+    /// 快速修复回调不产出方案。
+    fn quickFix(_: *anyopaque, _: *Database, alloc: std.mem.Allocator, _: common.Diagnostic, _: []const u8) PlatformError![]common.QuickFix {
+        return alloc.alloc(common.QuickFix, 0);
+    }
+
+    /// 文件失效回调为空操作。
+    fn invalidateFile(_: *anyopaque, _: common.FileId) void {}
+
+    /// 文件移除回调为空操作。
+    fn forgetFile(_: *anyopaque, _: common.FileId) void {}
+
+    /// 包失效回调为空操作。
+    fn invalidatePackage(_: *anyopaque, _: PackageId) void {}
+
+    /// 全量失效回调为空操作。
+    fn invalidateAll(_: *anyopaque) void {}
+};
+
+test "解析期 lint 诊断分离存储并随桥接挂载、卸载与缓存命中一致" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    var bridge: ParseLintBridge = .{};
+    const fid = try db.addWorkspaceFile("/lint/parse_bridge_state.cj", "public class A {}\n", .{});
+
+    // 未挂载桥接：普通解析诊断与 lint 解析诊断都为空。
+    _ = try db.parse(fid);
+    {
+        const fs = db.file_states.get(fid) orelse return error.InvalidFileId;
+        try std.testing.expectEqual(@as(usize, 0), fs.parse_diagnostics.len);
+        try std.testing.expectEqual(@as(usize, 0), fs.lint_parse_diagnostics.len);
+    }
+
+    // 解析后再挂载桥接：缓存仍需补齐 lint 解析诊断。
+    db.lint_bridge = bridge.toBridge();
+    _ = try db.parse(fid);
+    {
+        const fs = db.file_states.get(fid) orelse return error.InvalidFileId;
+        try std.testing.expectEqual(@as(usize, 0), fs.parse_diagnostics.len);
+        try std.testing.expectEqual(@as(usize, 1), fs.lint_parse_diagnostics.len);
+        try std.testing.expect(common.DiagnosticSource.eql(.{ .linter = "opencj::style_confusing_newline" }, fs.lint_parse_diagnostics[0].source));
+    }
+
+    // 同一桥接下缓存命中直接复用同一 lint 诊断切片。
+    const ptr_before = db.file_states.get(fid).?.lint_parse_diagnostics.ptr;
+    _ = try db.parse(fid);
+    try std.testing.expectEqual(ptr_before, db.file_states.get(fid).?.lint_parse_diagnostics.ptr);
+
+    // 聚合诊断包含解析期 lint 诊断。
+    const attached_diags = try db.allDiagnostics(gpa, fid);
+    defer gpa.free(attached_diags);
+    var attached_lint: usize = 0;
+    for (attached_diags) |d| {
+        if (std.meta.activeTag(d.source) == .linter) attached_lint += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), attached_lint);
+
+    // 卸载桥接：缓存命中路径立即清空 lint 解析诊断，普通解析诊断不受影响。
+    db.lint_bridge = null;
+    _ = try db.parse(fid);
+    {
+        const fs = db.file_states.get(fid) orelse return error.InvalidFileId;
+        try std.testing.expectEqual(@as(usize, 0), fs.parse_diagnostics.len);
+        try std.testing.expectEqual(@as(usize, 0), fs.lint_parse_diagnostics.len);
+    }
+    const detached_diags = try db.allDiagnostics(gpa, fid);
+    defer gpa.free(detached_diags);
+    for (detached_diags) |d| {
+        try std.testing.expect(std.meta.activeTag(d.source) != .linter);
+    }
+
+    // 重新挂载后再次补齐。
+    db.lint_bridge = bridge.toBridge();
+    _ = try db.parse(fid);
+    try std.testing.expectEqual(@as(usize, 1), db.file_states.get(fid).?.lint_parse_diagnostics.len);
+}
+
+test "parse 与 allDiagnostics 拒绝桥接回调重入同一文件" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    var bridge: ParseLintBridge = .{ .gpa = gpa, .reenter_parse = true };
+    const fid = try db.addWorkspaceFile("/lint/parse_reentrant.cj", "public class A {}\n", .{});
+    db.lint_bridge = bridge.toBridge();
+    try std.testing.expectError(error.ReentrantQuery, db.parse(fid));
+
+    bridge.reenter_parse = false;
+    bridge.reenter_diag = true;
+    db.lint_bridge = bridge.toBridge();
+    try std.testing.expectError(error.ReentrantQuery, db.allDiagnostics(gpa, fid));
 }

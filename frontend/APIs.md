@@ -1,6 +1,38 @@
 # `frontend` 外部 API
 
-入口模块为 `frontend`（对应 `frontend/src/root.zig`），对外导出词法分析器模块 `frontend.lexer`、语法解析器模块 `frontend.parser`、绿树构建模块 `frontend.tree` 与 CST→HIR 降低器模块 `frontend.lower`。顶层同时导出 `frontend.GreenBuilder`、`frontend.treeBuild`、`frontend.Lowerer`、`frontend.LoweredItem`、`frontend.LoweredFile`、`frontend.lowerItem`、`frontend.lowerFile` 与 `frontend.lowerFileWithFeatures`。
+入口模块为 `frontend`（对应 `frontend/src/root.zig`），对外导出词法分析器模块 `frontend.lexer`、语法解析器模块 `frontend.parser`、绿树构建模块 `frontend.tree`、CST→HIR 降低器模块 `frontend.lower` 与前端 lint 钩子接口 `frontend.lint_hook`。顶层同时导出 `frontend.GreenBuilder`、`frontend.treeBuild`、`frontend.Lowerer`、`frontend.LoweredItem`、`frontend.LoweredFile`、`frontend.LoweredAnnotationArgs`、`frontend.lowerItem`、`frontend.lowerFile`、`frontend.lowerFileWithFeatures` 与 `frontend.parseAndLowerAnnotationArgs`，并重新导出 `frontend.LintHook`、`frontend.LintHookError`、`frontend.ModifierScope` 与 `frontend.lintErrorToAllocatorError`。
+
+`frontend` 库模块只依赖 `common`（另有外部 `buffer` 依赖），不导入 `lint`、`analysis` 或 `cjo`。启用 `-Dexec_lexer=true` 或 `-Dexec_parser=true` 时构建的 `cjfrontend` 可执行目标在上层装配 `lint` 与 `analysis`（及 `cjo`）最小模块，经 `frontend.LintHook` 适配器输出词法与语法阶段的 lint 诊断。
+
+---
+
+## 前端 lint 钩子（`frontend.lint_hook`）
+
+`frontend` 库不依赖 `lint` 子包；词法与语法阶段通过可选 `LintHook` 回调触发 lint 检查，回调实现由上游 lint 适配器注入。
+
+```zig
+pub const Error = error{ OutOfMemory, InvalidRuleState, InvalidRange, InvalidConfig };
+pub const ModifierScope = enum { top_level, class_body, interface_body, other };
+pub const LintHook = struct {
+    ctx: *anyopaque,
+    check_unsecure_unicode: *const fn (ctx: *anyopaque, file: common.FileId, cp: u21, byte_range: common.TextRange) Error!void,
+    check_confusing_newline: *const fn (ctx: *anyopaque, file: common.FileId, first_nl_range: common.TextRange, hint_range: common.TextRange, prev_text: []const u8, next_text: []const u8) Error!void,
+    check_redundant_modifier: *const fn (ctx: *anyopaque, file: common.FileId, decl_kind: common.SyntaxKind, modifier_scope: ModifierScope, owner_abstract: bool, modifiers: []const common.Modifier, mod_ranges: []const common.TextRange, decl_range: common.TextRange) Error!void,
+
+    pub inline fn unsecureCodepoint(self: LintHook, file: common.FileId, cp: u21, byte_range: common.TextRange) Error!void
+    pub inline fn confusingNewline(self: LintHook, file: common.FileId, first_nl_range: common.TextRange, hint_range: common.TextRange, prev_text: []const u8, next_text: []const u8) Error!void
+    pub inline fn redundantModifier(self: LintHook, file: common.FileId, decl_kind: common.SyntaxKind, modifier_scope: ModifierScope, owner_abstract: bool, modifiers: []const common.Modifier, mod_ranges: []const common.TextRange, decl_range: common.TextRange) Error!void
+};
+
+pub fn toAllocatorError(err: Error, comptime site: []const u8) std.mem.Allocator.Error;
+```
+
+- `ModifierScope.top_level` 表示顶层声明；`class_body` 表示类体成员作用域，除真实类体成员外，还包含解析器对 `struct` 体的 `init`、主构造器、终结器以及未知片段作用域下成员性质声明固定采用的类体解析作用域（与 cjc 允许 struct 使用这些修饰符的规则一致；`struct` 体普通成员仍归为 `other`）；抽象类成员同时通过 `owner_abstract` 区分，接口体成员对应 `interface_body`，局部块、扩展体、枚举体与其它位置统一归为 `other`。
+- `check_confusing_newline` 的 `prev_text` 是换行前最近一个非换行、非注释词法单元的源码文本（不存在时为空串）；`next_text` 是从续接位置起覆盖续接词法单元（组合运算符覆盖其全部组成词法单元）的源码切片，畸形容词法单元下可能为空串。
+- `check_redundant_modifier` 的 `decl_range` 为诊断关联区间：接口体成员固定传入外层 `interface` 关键字 token 区间；其余声明为修饰符序列之后当前词法单元的区间（通常是声明关键字，主构造器等无关键字的声明为名称；无有效词法单元时退化为当前发射位置的零宽区间）。
+- 借用生命周期：`ctx` 与回调函数指针仅作借用，调用方须保证其生命周期覆盖持有该钩子的 `Lexer` 或 `Parser` 的全部使用期间（包括全部 `gen` / `parse` 调用）；若 `ctx` 指向的状态持有裸指针，调用方须保证该状态在整个期间保持有效且不被提前释放或移动。`frontend` 不复制 `ctx`，也不释放回调内部资源。
+- 回调参数中的 `prev_text`、`next_text`、`modifiers` 与 `mod_ranges` 仅在本次回调期间只读借用；诊断发射与消息内存托管由回调实现负责。
+- 回调返回 `error.OutOfMemory` 时由 `Lexer.gen` / `Parser.parse` 向上传播为 `error.OutOfMemory`；`InvalidRuleState`、`InvalidRange`、`InvalidConfig` 属于调用方装配错误，由前端调用方经统一入口 `lint_hook.toAllocatorError(err, comptime site)` 收敛：`OutOfMemory` 原样返回，其余在调用点按 fail-fast 直接 panic（`Parser.lintErrorToAllocatorError` 为其解析器阶段包装并重新导出为 `frontend.lintErrorToAllocatorError`）。
 
 ---
 
@@ -8,7 +40,9 @@
 
 ### `Lexer`（别名 `frontend.lexer.t`）
 
-流式仓颉词法分析器，不分配堆内存；借用外部 UTF-8 源码切片 `raw`，调用方须保证在使用期间源码切片持续有效。水平空白（空格、`\t`、`\x0c`）自动跳过，换行产出 `common.TokenTag.nl`，注释产出 `common.TokenTag.comment`，词法非法片段产出 `common.TokenTag.illegal` 并继续推进游标，到达输入结尾产出 `common.TokenTag.end`。
+流式仓颉词法分析器；借用外部 UTF-8 源码切片 `raw`，调用方须保证在使用期间源码切片持续有效。水平空白（空格、`\t`、`\x0c`）自动跳过，换行产出 `common.TokenTag.nl`，注释产出 `common.TokenTag.comment`，词法非法片段产出 `common.TokenTag.illegal` 并继续推进游标，到达输入结尾产出 `common.TokenTag.end`。
+
+未启用 lint 钩子时不分配堆内存；通过 `newWithTableAndLint` 绑定非空 `LintHook` 后，遇到不安全 Unicode 码点会经 `check_unsecure_unicode` 回调发射诊断，`gen` 可能返回 `error.OutOfMemory`。回调实现未登记 `opencj::style_unsecure_unicode` 规则或收到非法区间属于调用方装配错误，由词法调用点经 `lint_hook.toAllocatorError` 按 fail-fast panic。钩子 `ctx` 借用生命周期约定见上文「前端 lint 钩子」。
 
 #### 错误集合
 
@@ -20,6 +54,8 @@ pub const Error = error{
     InvalidCursor,
     /// 字符串插值嵌套层级超过上限（128）。
     InterpolationDepthExceeded,
+    /// 发射 lint 诊断时内存分配失败。
+    OutOfMemory,
 };
 ```
 
@@ -30,10 +66,16 @@ pub const Error = error{
 | `raw: []const u8` | 借用的待扫描 UTF-8 源码切片。 |
 | `index: u32` | 当前扫描游标字节下标（范围 `0..=raw.len`）。 |
 | `feature_table: common.features.PartTable` | 本实例使用的 lexer 部分启用表，默认 `common.features.default_lexer_table`；决定 Rune 字面量与代数效应关键字的识别。 |
-| `pub inline fn new(source: []const u8) Error!Lexer` | 用默认启用表创建词法分析器，借用 `source` 切片；超长时返回 `error.SourceTooLarge`。 |
-| `pub inline fn newWithFeatures(source: []const u8, set: common.features.FeatureSet) Error!Lexer` | 用总表 `set` 派生出的 lexer 部分表创建词法分析器，借用 `source` 切片。 |
+| `lint_hook: ?lint_hook.LintHook` | 可选前端 lint 钩子；为 `null` 时词法钩子跳过。钩子 `ctx` 与回调函数指针须在 `Lexer` 全部使用期间保持有效。 |
+| `file: common.FileId` | 写入 lint 诊断的文件标识；`newWithTableAndLint` 传入的 `file` 原样保存，即使未启用钩子也不改写（`new` / `newWithFeatures` / `newWithTable` 传 `.invalid`）。 |
+| `lint_error: ?Error` | 词法扫描期间 lint 钩子产生的首个分配错误，由下一次 `gen` 返回。 |
+| `lint_reported_end: u32` | 已成功提交 lint 钩子的最高码点结束字节下标；OOM 重试重新扫描同一词法单元时用于跳过已成功回调的码点，仅重试失败码点。 |
+| `pub inline fn new(source: []const u8) Error!Lexer` | 用默认启用表创建词法分析器，不启用 lint 钩子；超长时返回 `error.SourceTooLarge`。 |
+| `pub inline fn newWithFeatures(source: []const u8, set: common.features.FeatureSet) Error!Lexer` | 用总表 `set` 派生出的 lexer 部分表创建词法分析器，不启用 lint 钩子。 |
 | `pub inline fn newWithTable(source: []const u8, table: common.features.PartTable) Error!Lexer` | 用已经派生好的 lexer 部分表创建词法分析器，`table.part` 必须是 `.lexer`，调试构建下断言。 |
-| `pub fn gen(self: *Lexer) Error!common.Token` | 扫描并返回下一个词法单元，到达末尾返回 `.tag == .end`。 |
+| `pub inline fn newWithTableAndLint(source: []const u8, table: common.features.PartTable, hook: ?lint_hook.LintHook, file: common.FileId) Error!Lexer` | 在 `newWithTable` 基础上绑定前端 lint 钩子与文件标识；`hook` 为 `null` 时钩子跳过，`file` 仍原样保存到 `Lexer.file`。调用方须保证 `hook.ctx` 与回调函数指针在 `Lexer` 全部使用期间有效。 |
+| `pub fn gen(self: *Lexer) Error!common.Token` | 扫描并返回下一个词法单元，到达末尾返回 `.tag == .end`；返回 `error.SourceTooLarge`、`error.InvalidCursor`、`error.InterpolationDepthExceeded` 或启用钩子时的 `error.OutOfMemory`。返回 lint 分配错误前游标恢复到本次调用起点，再次调用重新扫描同一词法单元；本次扫描中已成功回调的 lint 钩子码点不会重复回调，仅重试未成功的码点。 |
+| `pub fn lexDiagnostics(self: *const Lexer) []const LexDiagnostic` | 返回本实例记录的词法诊断（最多 `max_lex_diagnostics` 条）。 |
 
 ---
 
@@ -65,14 +107,22 @@ pub const Error = error{
 | `errors: std.ArrayList(ParseError)` | 存放解析产出的全部 `ParseError`（已完成回溯清理并合并字符串插值子解析错误），`parse` 完成后可读取 `parser.errors.items`；内存由 `deinit` 统一释放。 |
 | `lexer_features: common.features.PartTable` | 由 `features` 在构造时派生的 lexer 部分表，默认 `common.features.default_lexer_table`；字符串插值的二次词法分析沿用该表。 |
 | `features: common.features.FeatureSet` | 生效的 feature 总表，默认 `common.features.default_set`；内置注解识别与字符串插值共用同一份总表，`@Java`、`@ObjC` 等组是否按内置注解解析由它决定。 |
+| `lint_hook: ?lint_hook.LintHook` | 可选前端 lint 钩子；为 `null` 时语法钩子跳过。钩子 `ctx` 与回调函数指针须在 `Parser` 全部使用期间保持有效。 |
+| `file: common.FileId` | 写入 lint 诊断的文件标识；`newWithFeaturesAndLint` 传入的 `file` 原样保存，即使未启用钩子也不改写（`new` / `newWithFeatures` 传 `.invalid`）。 |
+| `interface_decl_range: ?common.TextRange` | 当前正在解析的 `interface` 关键字节区间，供接口成员冗余修饰符诊断关联外层 `interface`。 |
+| `owner_abstract: bool` | 当前成员所属类是否带 `abstract` 修饰符，供成员冗余修饰符检查使用。 |
 | `pub fn new(allocator: std.mem.Allocator, source: []const u8, tokens: []const common.Token) Parser` | 用默认 feature 总表创建语法解析器，此时尚未解析。`source` 与 `tokens` 借用自调用方，使用期间须保持有效且不由此结构体释放；结束使用后须调用 `deinit` 释放内部事件与错误缓冲区。 |
-| `pub fn newWithFeatures(allocator: std.mem.Allocator, source: []const u8, tokens: []const common.Token, set: common.features.FeatureSet) Parser` | 用 feature 总表 `set` 创建语法解析器：总表是唯一来源，lexer 部分表在构造时由它派生，内置注解识别与字符串插值共用这份总表。 |
+| `pub fn newWithFeatures(allocator: std.mem.Allocator, source: []const u8, tokens: []const common.Token, set: common.features.FeatureSet) Parser` | 用 feature 总表 `set` 创建语法解析器，不启用 lint 钩子：总表是唯一来源，lexer 部分表在构造时由它派生，内置注解识别与字符串插值共用这份总表。 |
+| `pub fn newWithFeaturesAndLint(allocator: std.mem.Allocator, source: []const u8, tokens: []const common.Token, set: common.features.FeatureSet, hook: ?lint_hook.LintHook, file: common.FileId) Parser` | 在 `newWithFeatures` 基础上绑定前端 lint 钩子与文件标识；`hook` 为 `null` 时钩子跳过，`file` 仍原样保存到 `Parser.file`。调用方须保证 `hook.ctx` 与回调函数指针在 `Parser` 全部使用期间有效。 |
 | `pub fn deinit(self: *Parser) void` | 释放解析器内部事件缓冲区与 `errors` 列表内存，不释放借用的 `source` 与 `tokens`。 |
+| `pub fn lintErrorToAllocatorError(err: lint_hook.Error) std.mem.Allocator.Error` | 将语法 lint 钩子错误收敛为解析器分配错误：`OutOfMemory` 原样返回，其余经 `lint_hook.toAllocatorError` 按 fail-fast panic；同时从 `frontend` 根模块重新导出。 |
 | `pub fn parse(self: *Parser) std.mem.Allocator.Error!void` | 一次性解析整份输入，把完整事件流写入 `events`、语法诊断写入 `errors`。按词法单元数量预先分配事件缓冲；若期间发生内存不足，自动清空半成品数据并复位解析状态，使同一个解析器可以重新调用 `parse`。 |
 
 ### 声明位置与 `error_node`
 
 声明类别是否允许出现在当前位置，依据 `cangjie_spec` 中各声明体的成员列表判定，覆盖顶层、`class`/`struct`/`interface`/`enum`/`extend` 体、`foreign` 块、语句块与文件头部。文件头部顺序为 `features`、`package`、`import`；三者出现在其它位置时同样属于非法位置。
+
+语法钩子返回的 `frontend.lint_hook.Error` 由 `lintErrorToAllocatorError`（委托统一入口 `lint_hook.toAllocatorError`）收敛：`OutOfMemory` 返回给调用方，未登记规则、非法区间与配置错误属于发射器装配错误，按 fail-fast 在调用点直接 panic。
 
 非法位置会记录 `ParseErrorCode.invalid_declaration_position`，并把正常解析得到的声明节点包在 `error_node` 内。内层节点与在合法位置解析得到的结构一致，例如语句块中的 `import` 产生 `error_node { import_spec }`，`class` 体内嵌套的 `struct` 产生 `error_node { struct_decl }`。修饰符与声明类别不相容时同样按非法位置处理，例如顶层 `static let`、带访问修饰符的局部变量与 `public foreign func`。
 

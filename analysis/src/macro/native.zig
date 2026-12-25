@@ -347,12 +347,43 @@ fn toProduct(
         };
     }
 
+    const product_tokens = try toProductTokens(alloc, result);
     return .{
         .product_text = result.product_text,
         .product_events = result.product_events,
+        .product_tokens = product_tokens,
         .calls = calls,
         .diagnostics = diagnostics,
     };
+}
+
+/// 把宏体返回的 token 流与其产物文本区间转换成可映射的调用点坐标。
+///
+/// `layoutText` 与 worker 渲染 `product_text` 使用同一布局规则；文本不一致说明两侧布局
+/// 规则漂移，返回 `error.Internal` 避免产出错误的位置映射。
+fn toProductTokens(
+    alloc: std.mem.Allocator,
+    result: macro_rt.SessionResult,
+) provider.Error![]provider.ProductTokenOrigin {
+    if (result.root_tokens.len == 0) return &.{};
+    var layout = macro_rt.layoutText(alloc, result.root_tokens) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Internal,
+    };
+    defer layout.deinit(alloc);
+    if (!std.mem.eql(u8, layout.text, result.product_text)) return error.Internal;
+
+    const out = alloc.alloc(provider.ProductTokenOrigin, result.root_tokens.len) catch return error.OutOfMemory;
+    for (result.root_tokens, layout.spans, 0..) |tok, span, index| {
+        out[index] = .{
+            .product_range = span,
+            .tag = tok.tag,
+            .line = tok.line,
+            .column = tok.column,
+            .file_id = tok.file_id,
+        };
+    }
+    return out;
 }
 
 /// 调用位置枚举转换。
@@ -473,4 +504,32 @@ test "宏包全名匹配配置项" {
     };
     try std.testing.expect(native.hasMacroPackage("org::a.b"));
     try std.testing.expect(!native.hasMacroPackage("org::a.c"));
+}
+
+test "toProductTokens 保留产物区间与调用点 token 坐标" {
+    const gpa = std.testing.allocator;
+    const tokens = [_]macro_rt.WireToken{
+        .{ .tag = .identifier, .value = "a", .file_id = 3, .line = 2, .column = 5 },
+        .{ .tag = .equal, .value = "==", .file_id = 3, .line = 2, .column = 7 },
+        .{ .tag = .identifier, .value = "b", .file_id = 3, .line = 2, .column = 10 },
+    };
+    const result: macro_rt.SessionResult = .{
+        .root_tokens = &tokens,
+        .product_text = "a == b",
+        .product_events = &.{},
+        .calls = &.{},
+        .diagnostics = &.{},
+    };
+    const origins = try toProductTokens(gpa, result);
+    defer gpa.free(origins);
+    try std.testing.expectEqual(@as(usize, 3), origins.len);
+    try std.testing.expectEqual(common.TextRange{ .start = 0, .end = 1 }, origins[0].product_range);
+    try std.testing.expectEqual(common.TokenTag.identifier, origins[0].tag);
+    try std.testing.expectEqual(@as(i32, 2), origins[0].line);
+    try std.testing.expectEqual(@as(i32, 5), origins[0].column);
+    try std.testing.expectEqual(common.TextRange{ .start = 2, .end = 4 }, origins[1].product_range);
+    try std.testing.expectEqual(common.TokenTag.equal, origins[1].tag);
+    try std.testing.expectEqual(@as(i32, 7), origins[1].column);
+    try std.testing.expectEqual(common.TextRange{ .start = 5, .end = 6 }, origins[2].product_range);
+    try std.testing.expectEqual(@as(i32, 10), origins[2].column);
 }

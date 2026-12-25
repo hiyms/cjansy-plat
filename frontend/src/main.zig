@@ -7,6 +7,7 @@ const Io = std.Io;
 const clap = @import("clap");
 const build_options = @import("build_options");
 const common = @import("common");
+const lint = @import("lint");
 
 const frontend = @import("frontend");
 
@@ -72,6 +73,15 @@ const lexer_option_params = clap.parseParamsComptime(
     \\-F, --features <features>  Comma-separated feature enables; omitted uses defaults, empty disables all.
     \\
 );
+
+/// `lexer` 子命令在词法单元行之后追加输出的 lint 诊断行说明。
+const lexer_lint_output_note = "After the token lines, lexer appends one line per lexing lint diagnostic:\n" ++
+    "plain: `<severity> <id> <start> <end> <message>`; json: one diagnostic object per line.\n";
+
+/// `parser` 子命令在 `tree`/`event` 输出之后追加 lint 诊断行的说明。
+const parser_lint_output_note = "With -s/--source-file, parser appends one line per lexing/parsing lint diagnostic\n" ++
+    "after tree/event output (plain: `<severity> <id> <start> <end> <message>`, json: one object per line);\n" ++
+    "with -t hir the diagnostics are merged into the HIR `diagnostics` array.\n";
 
 const lexer_params = clap.parseParamsComptime(
     \\-h, --help                 Display this help and exit.
@@ -147,7 +157,8 @@ fn printMainHelpToStderr(io: Io) !void {
 fn writeLexerHelp(writer: *Io.Writer) !void {
     try writer.writeAll("Usage: cjfrontend lexer [options] <file>\n\nOptions:\n");
     try clap.help(writer, clap.Help, &lexer_option_params, .{});
-    try writer.writeAll("\nArguments:\n    <file>\n            Input file path (exactly one required).\n");
+    try writer.writeAll("\nArguments:\n    <file>\n            Input file path (exactly one required).\n\nOutput:\n    ");
+    try writer.writeAll(lexer_lint_output_note);
 }
 
 /// 将 `lexer` 子命令的帮助信息输出到标准错误流并刷新缓冲区。
@@ -165,6 +176,8 @@ fn writeParserHelp(writer: *Io.Writer) !void {
             "Reads one JSON-serialized Token per line from stdin by default.\n\nOptions:\n",
     );
     try clap.help(writer, clap.Help, &parser_params, .{});
+    try writer.writeAll("\nOutput:\n    ");
+    try writer.writeAll(parser_lint_output_note);
 }
 
 /// 将 `parser` 子命令的帮助信息输出到标准错误流并刷新缓冲区。
@@ -302,6 +315,9 @@ fn resolveFeaturesOrReport(
 }
 
 /// 执行 `lexer` 子命令：校验单文件输入、确定输出格式、解析 features、读取源码并将词法单元输出到 `stdout`。
+///
+/// 词法单元行之后按 `format` 追加词法阶段 lint 诊断行（plain 为 `<severity> <id> <start> <end> <message>`，
+/// json 为每行一个诊断对象）。
 /// 成功返回 `0`，参数错误、features 解析错误、文件读取错误或词法分析错误返回 `1`。
 fn lexerMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
     var diag = clap.Diagnostic{};
@@ -399,6 +415,8 @@ fn parseParserArgs(
 
 /// 执行 `parser` 子命令：默认从 `stdin` 逐行读取 JSON 序列化的 `Token` 并按 `-t` 输出语法树、事件流或 HIR，
 /// 指定 `-s` / `--source-file` 时自动读取并词法扫描对应源文件后再解析。
+/// `-s` 模式下 `tree` 与 `event` 输出结束后追加词法/语法阶段 lint 诊断行，`hir` 模式合并进
+/// `diagnostics` 数组。
 /// 成功返回 `0`，参数错误、features 解析错误、读取错误、词法错误或输入 JSON 非法返回 `1`。
 fn parserMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
     var diag = clap.Diagnostic{};
@@ -472,6 +490,7 @@ fn parserMain(io: Io, gpa: std.mem.Allocator, iter: anytype) !u8 {
 }
 
 /// 用内置默认启用表对仓颉源码执行内部词法分析与语法解析，并按 `output_type` 与 `format` 将结果写入 `out`。
+/// `tree`/`event` 模式在结果行之后追加词法/语法 lint 诊断行，`hir` 模式把诊断合并进 `diagnostics` 数组。
 fn parseSource(
     gpa: std.mem.Allocator,
     source: []const u8,
@@ -482,8 +501,98 @@ fn parseSource(
     return parseSourceWithFeatures(gpa, source, format, output_type, out, common.features.default_set);
 }
 
+/// 将可选 `Sink` 转换为可选前端 lint 钩子；`sink` 为 `null` 时返回 `null`。
+fn lintHookFromSink(sink: ?*lint.Sink) ?frontend.LintHook {
+    const active = sink orelse return null;
+    return lint.hook.fromSink(active);
+}
+
+/// 单次源码工具调用使用的 lint 诊断发射器与其内存池。
+///
+/// 全部内部状态（arena、配置、规则表、诊断缓冲以及指向它们的 `lint.Sink`）分配在堆上的
+/// `Inner` 中，`SourceLintState` 仅保存指向 `Inner` 的指针；因此本结构按值复制或移动时
+/// `Sink` 内部的自引用指针不会悬空（`Sink.alloc` 也指向 `Inner.arena`）。调用方须保证
+/// `deinit` 只调用一次（对原始值或任一副本），且首次 `deinit` 后不再使用任何副本。
+const SourceLintState = struct {
+    /// 由 `SourceLintState` 持有的堆上状态；地址在 `deinit` 前保持稳定。
+    const Inner = struct {
+        arena: std.heap.ArenaAllocator,
+        config: lint.Config,
+        directives: lint.directive.DirectiveStore,
+        rules: lint.registry.RuleRegistry,
+        out: std.ArrayListUnmanaged(common.Diagnostic) = .empty,
+        sink: lint.Sink,
+    };
+
+    gpa: std.mem.Allocator,
+    inner: *Inner,
+    file: common.FileId = .invalid,
+
+    /// 以 `gpa` 分配并初始化默认规则集 `Sink`；诊断写入 `common.FileId.invalid`，不登记临时文件。
+    ///
+    /// 分配 `Inner` 失败时返回分配错误并释放已分配内存，此时调用方无需再调用 `deinit`。
+    fn init(self: *SourceLintState, gpa: std.mem.Allocator) std.mem.Allocator.Error!void {
+        const inner = try gpa.create(Inner);
+        errdefer gpa.destroy(inner);
+        inner.arena = std.heap.ArenaAllocator.init(gpa);
+        inner.config = .{};
+        inner.directives = .{};
+        inner.rules = lint.registry.RuleRegistry.init(lint.registry.builtinRules());
+        inner.out = .empty;
+        inner.sink = .{
+            .alloc = inner.arena.allocator(),
+            .config = &inner.config,
+            .directives = &inner.directives,
+            .rules = &inner.rules,
+            .out = &inner.out,
+        };
+        self.gpa = gpa;
+        self.inner = inner;
+        self.file = .invalid;
+    }
+
+    /// 释放堆上 `Inner` 与其 lint 内存池；调用后全部副本失效，只能调用一次。
+    fn deinit(self: *SourceLintState) void {
+        self.inner.arena.deinit();
+        self.gpa.destroy(self.inner);
+    }
+
+    /// 返回内部 `Sink` 的可变借用指针，生命周期由堆上 `Inner` 持有，不随结构复制/移动失效。
+    fn sink(self: *SourceLintState) *lint.Sink {
+        return &self.inner.sink;
+    }
+};
+
+/// 用 `lint_state` 的发射器创建词法分析器；源码长度超限时按 `format` 写出错误并返回 `null`。
+fn createLintLexer(
+    gpa: std.mem.Allocator,
+    source: []const u8,
+    set: common.features.FeatureSet,
+    format: OutputFormat,
+    out: *Io.Writer,
+    lint_state: *SourceLintState,
+) !?frontend.lexer.Lexer {
+    return frontend.lexer.Lexer.newWithTableAndLint(
+        source,
+        set.part(.lexer),
+        lintHookFromSink(lint_state.sink()),
+        lint_state.file,
+    ) catch |err| {
+        try writeError(gpa, out, format, @errorName(err), null);
+        return null;
+    };
+}
+
+/// 按 `format` 逐行写出 `sink` 收集的 lint 诊断；`sink` 为 `null` 时不输出。
+fn writeLintSinkOutput(out: *Io.Writer, format: OutputFormat, sink: ?*lint.Sink) Io.Writer.Error!void {
+    const active = sink orelse return;
+    for (active.out.items) |diag| try writeLintDiagnosticOutput(out, format, diag);
+}
+
 /// 用启用总表 `set` 对仓颉源码执行内部词法分析与语法解析，并按 `output_type` 与 `format` 将结果写入 `out`。
-/// 词法分析出现 `Lexer.Error` 时按对应格式输出错误并返回 `false`。
+/// 词法分析出现 `Lexer.Error` 时写出已收集的 lint 诊断与错误行并返回 `false`。
+/// `tree`/`event` 模式在输出结束后追加词法/语法 lint 诊断行，`hir` 模式把诊断合并进
+/// `diagnostics` 数组。
 fn parseSourceWithFeatures(
     gpa: std.mem.Allocator,
     source: []const u8,
@@ -492,16 +601,18 @@ fn parseSourceWithFeatures(
     out: *Io.Writer,
     set: common.features.FeatureSet,
 ) !bool {
-    var lexer = frontend.lexer.Lexer.newWithFeatures(source, set) catch |err| {
-        try writeError(gpa, out, format, @errorName(err), null);
-        return false;
-    };
+    var lint_state: SourceLintState = undefined;
+    try lint_state.init(gpa);
+    defer lint_state.deinit();
+
+    var lexer = (try createLintLexer(gpa, source, set, format, out, &lint_state)) orelse return false;
 
     var tokens: std.ArrayList(common.Token) = .empty;
     defer tokens.deinit(gpa);
 
     while (true) {
         const tok = lexer.gen() catch |err| {
+            try writeLintSinkOutput(out, format, lint_state.sink());
             try writeError(gpa, out, format, @errorName(err), lexer.index);
             return false;
         };
@@ -509,7 +620,17 @@ fn parseSourceWithFeatures(
         if (tok.tag == .end) break;
     }
 
-    try parseTokensWithFeatures(gpa, source, tokens.items, format, output_type, out, set);
+    try parseTokensWithFeatures(
+        gpa,
+        source,
+        tokens.items,
+        format,
+        output_type,
+        out,
+        set,
+        lint_state.sink(),
+        lint_state.file,
+    );
     return true;
 }
 
@@ -606,11 +727,23 @@ fn parseTokenJsonStreamWithFeatures(
     defer gpa.free(placeholder_source);
     @memset(placeholder_source, ' ');
 
-    try parseTokensWithFeatures(gpa, placeholder_source, tokens.items, format, output_type, out, set);
+    try parseTokensWithFeatures(
+        gpa,
+        placeholder_source,
+        tokens.items,
+        format,
+        output_type,
+        out,
+        set,
+        null,
+        common.FileId.invalid,
+    );
     return true;
 }
 
 /// 用启用总表 `set` 将词法单元切片送入语法解析器，按 `output_type` 与 `format` 输出事件流、绿树或 HIR 到 `out`。
+/// `lint_sink` 为 `null` 时语法 lint 钩子跳过；非空时 `tree`/`event` 输出结束后按 `format` 追加
+/// lint 诊断行，`hir` 输出把 lint 诊断合并进 `diagnostics` 数组。
 fn parseTokensWithFeatures(
     gpa: std.mem.Allocator,
     source: []const u8,
@@ -619,8 +752,11 @@ fn parseTokensWithFeatures(
     output_type: ParseOutputType,
     out: *Io.Writer,
     set: common.features.FeatureSet,
+    lint_sink: ?*lint.Sink,
+    file: common.FileId,
 ) !void {
-    var parser = frontend.parser.Parser.newWithFeatures(gpa, source, tokens, set);
+    const lint_hook: ?frontend.LintHook = lintHookFromSink(lint_sink);
+    var parser = frontend.parser.Parser.newWithFeaturesAndLint(gpa, source, tokens, set, lint_hook, file);
     defer parser.deinit();
     try parser.parse();
 
@@ -629,12 +765,14 @@ fn parseTokensWithFeatures(
             for (parser.events.items) |ev| {
                 try writeEvent(gpa, out, format, ev);
             }
+            try writeLintSinkOutput(out, format, lint_sink);
         },
         .tree => {
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
             const tree = try frontend.treeBuild(gpa, arena.allocator(), source, parser.events.items);
             try writeTree(gpa, out, format, tree);
+            try writeLintSinkOutput(out, format, lint_sink);
         },
         .hir => {
             var arena = std.heap.ArenaAllocator.init(gpa);
@@ -645,7 +783,16 @@ fn parseTokensWithFeatures(
                 .version = 0,
                 .tree = tree,
             };
-            const lowered = try frontend.lowerFileWithFeatures(gpa, arena.allocator(), syntax_tree, null, set);
+            var lowered = try frontend.lowerFileWithFeatures(gpa, arena.allocator(), syntax_tree, null, set);
+            if (lint_sink) |sink| {
+                if (sink.out.items.len > 0) {
+                    const lint_items = sink.out.items;
+                    const merged = try arena.allocator().alloc(common.Diagnostic, lowered.diagnostics.len + lint_items.len);
+                    @memcpy(merged[0..lowered.diagnostics.len], lowered.diagnostics);
+                    @memcpy(merged[lowered.diagnostics.len..], lint_items);
+                    lowered.diagnostics = merged;
+                }
+            }
             try writeHir(gpa, out, format, lowered);
         },
     }
@@ -827,7 +974,9 @@ fn writeHirJsonValue(out: *Io.Writer, value: anytype) Io.Writer.Error!void {
         return;
     }
     if (T == common.Diagnostic) {
-        try out.writeAll("{\"range\":");
+        try out.writeAll("{\"id\":");
+        try writeHirJsonValue(out, value.id);
+        try out.writeAll(",\"range\":");
         try writeHirJsonValue(out, value.range);
         try out.writeAll(",\"severity\":");
         try writeHirJsonValue(out, value.severity);
@@ -1249,7 +1398,17 @@ fn writeHirPlainNode(
     if (T == common.Diagnostic) {
         try writeTreeBranchPrefix(out, branch_continuations, is_last);
         if (label_opt) |lbl| try out.print("{s}: ", .{lbl});
-        try out.print("{s} [{d}..{d}] (", .{ @tagName(value.severity), value.range.start, value.range.end });
+        // 与 JSON 字段及词法/语法 lint 诊断行保持一致：已登记规则 id 时一并输出。
+        if (value.id) |rule_id| {
+            try out.print("{s} {s} [{d}..{d}] (", .{
+                @tagName(value.severity),
+                rule_id,
+                value.range.start,
+                value.range.end,
+            });
+        } else {
+            try out.print("{s} [{d}..{d}] (", .{ @tagName(value.severity), value.range.start, value.range.end });
+        }
         try writeHirInlineValue(out, value.source);
         try out.writeAll(") ");
         try writePlainLeafText(out, value.message);
@@ -1342,7 +1501,7 @@ fn writeEvent(
     }
 }
 
-/// 用内置默认启用表将源码按指定格式逐个词法单元写入 `out`。
+/// 用内置默认启用表将源码按指定格式逐个词法单元写入 `out`，词法单元之后追加词法阶段 lint 诊断行。
 fn lexSource(
     gpa: std.mem.Allocator,
     source: []const u8,
@@ -1352,8 +1511,8 @@ fn lexSource(
     return lexSourceWithFeatures(gpa, source, format, out, common.features.default_set);
 }
 
-/// 用启用总表 `set` 将源码按指定格式逐个词法单元写入 `out`。
-/// 词法分析过程中出现 `Lexer.Error` 时按对应格式输出错误并返回 `false`。
+/// 用启用总表 `set` 将源码按指定格式逐个词法单元写入 `out`，词法单元之后追加词法阶段 lint 诊断行。
+/// 词法分析过程中出现 `Lexer.Error` 时写出已收集的 lint 诊断与错误行并返回 `false`。
 fn lexSourceWithFeatures(
     gpa: std.mem.Allocator,
     source: []const u8,
@@ -1361,13 +1520,15 @@ fn lexSourceWithFeatures(
     out: *Io.Writer,
     set: common.features.FeatureSet,
 ) !bool {
-    var lexer = frontend.lexer.Lexer.newWithFeatures(source, set) catch |err| {
-        try writeError(gpa, out, format, @errorName(err), null);
-        return false;
-    };
+    var lint_state: SourceLintState = undefined;
+    try lint_state.init(gpa);
+    defer lint_state.deinit();
+
+    var lexer = (try createLintLexer(gpa, source, set, format, out, &lint_state)) orelse return false;
 
     while (true) {
         const tok = lexer.gen() catch |err| {
+            try writeLintSinkOutput(out, format, lint_state.sink());
             try writeError(gpa, out, format, @errorName(err), lexer.index);
             return false;
         };
@@ -1385,8 +1546,29 @@ fn lexSourceWithFeatures(
             },
         }
     }
+    try writeLintSinkOutput(out, format, lint_state.sink());
 
     return true;
+}
+
+/// 按 `format` 输出一条词法/语法阶段 lint 诊断，保持与 token/事件输出相同的逐行协议。
+///
+/// `plain` 行的第一列为诊断级别（`diag.severity`），随后依次为规则标识、起止偏移与消息；
+/// `json` 行复用 `writeHirJsonValue` 的 `common.Diagnostic` 序列化，字段集合与 HIR 诊断一致。
+fn writeLintDiagnosticOutput(out: *Io.Writer, format: OutputFormat, diag: common.Diagnostic) Io.Writer.Error!void {
+    switch (format) {
+        .plain => try out.print("{s} {s} {d} {d} {s}\n", .{
+            @tagName(diag.severity),
+            diag.id orelse "lint",
+            diag.range.start,
+            diag.range.end,
+            diag.message,
+        }),
+        .json => {
+            try writeHirJsonValue(out, diag);
+            try out.writeByte('\n');
+        },
+    }
 }
 
 /// 把 features 解析失败结果按 `format` 写入 `out`：`plain` 输出 `error: ...`，`json` 输出 `{"error":"..."}`。
@@ -2522,6 +2704,147 @@ test "parseSource hir 模式容忍语法错误、非法字面量与非法 UTF-8 
         defer parsed.deinit();
         try std.testing.expect(parsed.value.object.get("items").? == .array);
     }
+}
+
+test "lexSource 在词法单元之后输出 plain 与 json lint 诊断行" {
+    const gpa = std.testing.allocator;
+    const src = "let \xef\xbf\xbd = 1\n";
+
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try std.testing.expect(try lexSource(gpa, src, .plain, &aw.writer));
+        const written = aw.written();
+        const expected = "warning opencj::style_unsecure_unicode 4 7 unsecure character:\\u{FFFD}\n";
+        try std.testing.expect(std.mem.endsWith(u8, written, expected));
+    }
+
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try std.testing.expect(try lexSource(gpa, src, .json, &aw.writer));
+        var saw_diag = false;
+        var lines = std.mem.splitScalar(u8, aw.written(), '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            if (std.mem.indexOf(u8, line, "opencj::style_unsecure_unicode") == null) continue;
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            try std.testing.expectEqualStrings("opencj::style_unsecure_unicode", obj.get("id").?.string);
+            try std.testing.expectEqualStrings("warning", obj.get("severity").?.string);
+            try std.testing.expectEqual(@as(i64, 4), obj.get("range").?.object.get("start").?.integer);
+            try std.testing.expectEqual(@as(i64, 7), obj.get("range").?.object.get("end").?.integer);
+            try std.testing.expect(obj.get("related").? == .array);
+            saw_diag = true;
+        }
+        try std.testing.expect(saw_diag);
+    }
+}
+
+test "parseSource tree 与 event 模式输出语法 lint 诊断且 hir 模式合并进 diagnostics" {
+    const gpa = std.testing.allocator;
+    const src = "open interface A {}\n";
+    const id = "opencj::style_redundant_modifier";
+
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try std.testing.expect(try parseSource(gpa, src, .plain, .tree, &aw.writer));
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), id) != null);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "\nwarning ") != null or std.mem.startsWith(u8, aw.written(), "warning "));
+    }
+
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try std.testing.expect(try parseSource(gpa, src, .json, .event, &aw.writer));
+        var saw_diag = false;
+        var lines = std.mem.splitScalar(u8, aw.written(), '\n');
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, id) == null) continue;
+            const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings(id, parsed.value.object.get("id").?.string);
+            saw_diag = true;
+        }
+        try std.testing.expect(saw_diag);
+    }
+
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try std.testing.expect(try parseSource(gpa, src, .json, .hir, &aw.writer));
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            gpa,
+            std.mem.trimEnd(u8, aw.written(), "\n"),
+            .{},
+        );
+        defer parsed.deinit();
+        var found = false;
+        for (parsed.value.object.get("diagnostics").?.array.items) |entry| {
+            const entry_id = entry.object.get("id").?;
+            if (entry_id == .string and std.mem.eql(u8, entry_id.string, id)) {
+                found = true;
+                try std.testing.expect(entry.object.get("related").? == .array);
+            }
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "writeHir plain 与 parseSource hir plain 诊断输出包含规则 id" {
+    const gpa = std.testing.allocator;
+
+    // 已登记规则 id 的诊断在 plain 中按 `<severity> <id> [start..end] (<source>) <message>` 输出。
+    {
+        const diags = [_]common.Diagnostic{.{
+            .id = "opencj::demo_rule",
+            .file = .invalid,
+            .range = .{ .start = 0, .end = 2 },
+            .severity = .warning,
+            .source = .{ .linter = "opencj::demo_rule" },
+            .message = "demo diagnostic",
+        }};
+        const lowered: frontend.LoweredFile = .{
+            .hir_file = .{ .file = .invalid, .version = 0 },
+            .lowered_items = &.{},
+            .diagnostics = &diags,
+        };
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try writeHir(gpa, &aw.writer, .plain, lowered);
+        const out = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, out, "warning opencj::demo_rule [0..2] (") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"demo diagnostic\"\n") != null);
+    }
+
+    // `-t hir -f plain` 合并的 lint 诊断同样携带规则 id。
+    {
+        var aw: Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try std.testing.expect(try parseSource(gpa, "open interface A {}\n", .plain, .hir, &aw.writer));
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "warning opencj::style_redundant_modifier [") != null);
+    }
+}
+
+test "SourceLintState 按值复制后 Sink 自引用指针仍指向堆上状态" {
+    const gpa = std.testing.allocator;
+    var state: SourceLintState = undefined;
+    try state.init(gpa);
+    defer state.deinit();
+
+    const original_sink = state.sink();
+    var moved = state;
+    try std.testing.expectEqual(original_sink, moved.sink());
+    try std.testing.expectEqual(@intFromPtr(&state.inner.config), @intFromPtr(moved.sink().config));
+
+    // 通过副本构造前端钩子发射诊断，诊断仍写入同一堆上缓冲。
+    const hook = lintHookFromSink(moved.sink()).?;
+    try hook.unsecureCodepoint(common.FileId.invalid, 0xFFFD, .{ .start = 1, .end = 4 });
+    try std.testing.expectEqual(@as(usize, 1), moved.inner.out.items.len);
+    try std.testing.expectEqualStrings("opencj::style_unsecure_unicode", moved.inner.out.items[0].id.?);
 }
 
 test "parseTokenJsonStream hir 模式衔接 lexSource json 输出" {

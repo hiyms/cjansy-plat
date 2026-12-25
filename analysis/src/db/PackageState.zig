@@ -270,6 +270,8 @@ pub const CallableParamSig = struct {
     ty: TypeId,
     is_named: bool,
     has_default: bool,
+    /// 形参名在源码中是否以反引号原始标识符书写。
+    is_raw: bool = false,
 };
 
 /// 可调用声明的不依赖函数体的头部签名（包级签名分配于 `PackageState.arena`，局部函数签名分配于 `FileQueryState.sema_arena`）。
@@ -430,7 +432,7 @@ pub const PackageState = struct {
         return null;
     }
 
-    /// 释放 `PackageState` 独占的 `arena` 内存池（所有内部哈希表与切片均分配于 `arena`）。
+    /// 释放 `PackageState` 独占的 `arena` 内存池（所有内部哈希表、切片与包诊断均分配于 `arena`）。
     pub fn deinit(self: *PackageState) void {
         self.arena.deinit();
         self.* = undefined;

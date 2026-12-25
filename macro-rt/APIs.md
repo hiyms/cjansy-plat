@@ -8,12 +8,12 @@
 
 | 模块 | 入口 | 内容 |
 | :--- | :--- | :--- |
-| `macro-rt` | `src/root.zig` | 对外库模块：`Engine`、`freeResult` 与会话协议类型 |
+| `macro-rt` | `src/root.zig` | 对外库模块：`Engine`、`freeResult`、`layoutText`、`Layout` 与会话协议类型 |
 | `macro-rt-core` | `src/core.zig` | 库与 worker 共用的内部实现，供 `src/root.zig` 与 `src/worker/main.zig` 导入 |
 | `ffi-abi` | `../macro-shim/src/ffi_abi.zig` | `std.ast` 的 C ABI 定义：`ParseRes`、`Hooks`、`CJ_*` 签名、钩子表版本 |
 | `flatbuffers` | `../zfbs/src/flatbuffers.zig` | flatbuffers 运行时与 `Builder`，供编码器与生成的绑定使用 |
 
-`macro-rt` 未重导出 `MacroBinding` 与 `SourcePosition`：构造 `SessionRequest.bindings` 时用匿名结构体字面量给出 `name`、`package`、`lib_path`，`CallSite.begin` / `end` 同样按字段名写字面量。
+`macro-rt` 未重导出 `MacroBinding` 与 `SourcePosition`：构造 `SessionRequest.bindings` 时用匿名结构体字面量给出 `name`、`package`、`lib_path`、`symbol_name`、`parameter_count`，`CallSite.begin` / `end` 同样按字段名写字面量。
 
 ## 目录结构
 
@@ -54,6 +54,8 @@ pub const Error = error{
     HandshakeFailed,
     ProtocolError,
     WorkerCrashed,
+    /// 宏体主动以退出码 0 结束 worker 进程（`Process.current.exit(0)`）。
+    WorkerExitedCleanly,
     MacroLibMissing,
     ShimAbiMismatch,
     Timeout,
@@ -63,9 +65,9 @@ pub const Error = error{
 };
 ```
 
-`Engine` 的错误集合。进程层错误里 `SpawnFailed`、`Timeout`、`ProtocolError`、`OutOfMemory` 原样映射为同名错误，`ChannelClosed` 在 `mapProcessError` 中映射为 `WorkerCrashed`。
+`Engine` 的错误集合。进程层错误里 `SpawnFailed`、`Timeout`、`ProtocolError`、`OutOfMemory` 原样映射为同名错误，`ChannelClosed` 在 `mapProcessError` 中映射为 `WorkerCrashed`；worker 以退出码 0 结束时 `completeCleanExit` 把会话完成为 `error.WorkerExitedCleanly`（不重试、不生成失败结果），由 `wait`/`expandBlocking` 返回。
 
-在引擎的调用路径上，宏包缺失、钩子表版本不一致、握手阶段的装配错误与宏体报告失败不以 `Error` 返回，由 `SessionResult` 交付失败结果（见「失败结果」）。`Session` 自己的错误集合见后文「`session`」。
+在引擎的调用路径上，宏包缺失、钩子表版本不一致、握手阶段的装配错误与宏体报告失败不以 `Error` 返回，由 `SessionResult` 交付失败结果（见「失败结果」）；`WorkerExitedCleanly` 例外，它作为会话级错误由 `wait` 返回。`Session` 自己的错误集合见后文「`session`」。
 
 ### `ExpandMode`
 
@@ -189,6 +191,8 @@ pub const CallSite = struct {
     begin: SourcePosition = .{ .line = 0, .column = 0 },
     end: SourcePosition = .{ .line = 0, .column = 0 },
     lib_path: []const u8 = "",
+    symbol_name: []const u8 = "",
+    adaptive_product: bool = false,
 };
 ```
 
@@ -209,8 +213,10 @@ pub const CallSite = struct {
 | `begin` | 调用起点（`@` 的位置），1 基行列 |
 | `end` | 调用终点（调用区间的结束位置），1 基行列 |
 | `lib_path` | 宏包动态库路径；空串表示由 worker 按 `Config.macro_libs` 查找 |
+| `symbol_name` | 宏定义声明原名末段（别名调用时用于拼 `macroCall_*` 符号）；空串回退 `name` |
+| `adaptive_product` | 产物按声明/表达式自适应重解析（语句位置表达式宏、输入内嵌套声明的子调用） |
 
-`range` 与 `ident_range` 是调用点文件中的字节区间。`name`、`package`、`lib_path`、`parents` 的元素与 `attr_tokens` / `input_tokens` 的 `value` 借用自请求，`Engine.submit` / `submitWith` 会把它们复制到会话内存。
+`range` 与 `ident_range` 是调用点文件中的字节区间。`name`、`package`、`lib_path`、`symbol_name`、`parents` 的元素与 `attr_tokens` / `input_tokens` 的 `value` 借用自请求，`Engine.submit` / `submitWith` 会把它们复制到会话内存。
 
 ### `MacroBinding` 与 `SessionRequest`
 
@@ -219,16 +225,20 @@ pub const MacroBinding = struct {
     name: []const u8,
     package: []const u8,
     lib_path: []const u8 = "",
+    symbol_name: []const u8 = "",
+    parameter_count: u8 = 1,
 };
 
 pub const SessionRequest = struct {
     file_id: u32,
+    source_package: []const u8 = "",
+    source_file: []const u8 = "",
     root: CallSite,
     bindings: []const MacroBinding = &.{},
 };
 ```
 
-`bindings` 是同一顶层项内全部调用的「宏全名 → 宏包 → 动态库」绑定表，worker 按 `name` 查表确定嵌套调用的宏包。`file_id` 是调用点文件标识，由主进程维护它与 `common.FileId` 的对应关系。
+`bindings` 是同一顶层项内全部调用的「宏全名 → 宏包 → 动态库」绑定表，含 `symbol_name`（宏定义声明原名末段）与 `parameter_count`（1 普通宏、2 属性宏）；worker 按 `(name, parameter_count)` 查表确定嵌套调用的宏包与符号名。`file_id` 是调用点文件标识，由主进程维护它与 `common.FileId` 的对应关系；`source_package` 与 `source_file` 是调用点文件所属包全名与路径，供嵌套内置宏 `@sourcePackage` / `@sourceFile` 使用。
 
 ### `Stats`
 
@@ -358,6 +368,7 @@ pub fn freeResult(alloc: std.mem.Allocator, result: SessionResult) void;
 
 - `calls` 长度为 1，根调用 `status == .failed`，`reason` 是失败原因。
 - `diagnostics` 长度为 1，`severity` 为 `.err`，区间取 `CallSite.begin` 与 `CallSite.end`，`message` 是失败原因；`hint` 是附加信息：重试失败时是 worker 的 stderr 尾部，会话失败时是 worker 给出的原因，进程创建失败时为空串。
+- 宏体主动以退出码 0 结束 worker（如 `Assert.pass()`）不属于失败结果：引擎把会话完成为 `error.WorkerExitedCleanly`，`wait`/`expandBlocking` 返回该错误，不产生 `SessionResult`，也不计入 `sessions_failed`。
 - `root_tokens` 与 `product_events` 为空，`product_text` 为空串。
 
 失败原因包括 `SessionFailed`（worker 回报会话失败，附加原因在 `hint`）、`ShimAbiMismatch` 与 `HandshakeFailed`（装配错误）、`SpawnFailed`（进程创建失败）、`ChannelClosed`、`Timeout`、`ProtocolError`（通道与帧错误），以及 `TooLarge`、`Truncated`、`InvalidLength`、`InvalidEnumValue`、`InvalidMessageKind`（编解码错误）。
@@ -390,7 +401,7 @@ pub const fixture_marker = @import("fixture_marker.zig");
 
 `types` 的内容与「对外 API」中的类型一致，另含 `MacroBinding` 与 `SourcePosition`。`engine` 额外重导出 `Config`、`Error`、`ExpandMode`、`Ticket`、`Stats`、`SessionRequest`、`SessionResult`、`MacroBinding`、`MacroDiagnostic`、`CallOutcome`，并提供 `pub const shim_abi_version: u32 = 1`。
 
-`ast/schema.zig`、`ast/token.zig`、`ast/type.zig`、`ast/pattern.zig`、`ast/expr.zig`、`ast/decl.zig`、`ast/file.zig`、`std_pkg.zig` 是内部实现文件，不被 `core.zig` 重导出；它们通过 `ast/encode.zig`、`fragment.zig`、`session.zig` 与单元测试导入。
+`ast/schema.zig`、`ast/token.zig`、`ast/type.zig`、`ast/pattern.zig`、`ast/expr.zig`、`ast/decl.zig`、`ast/file.zig`、`std_pkg.zig` 是内部实现文件，不被 `core.zig` 重导出；它们通过 `ast/encode.zig`、`fragment.zig`、`session.zig` 与单元测试导入。块段模块 `fragment.zig` 仅由 `root.zig` 重导出 `Layout` 与 `layoutText`，其余解析接口只在 `macro-rt-core` 内部使用。
 
 ### `token_kind`
 
@@ -807,6 +818,25 @@ pub fn encodeFile(ctx: *Ctx, sig: Sig) ctx_mod.Error!ast.File;
 
 编码整份文件：`package_header`、`features_directive`、`import_spec` 与顶层声明。
 
+### `layoutText` 与 `Layout`
+
+`macro-rt` 重导出片段布局工具供宿主还原产物 token 的文本区间：
+
+```zig
+pub const Layout = struct {
+    text: []u8,
+    spans: []common.TextRange,
+
+    /// 释放文本与区间。
+    pub fn deinit(self: *Layout, gpa: std.mem.Allocator) void;
+};
+
+/// 把产物 token 序列拼接为片段文本与每个 token 的输出区间；返回的 `Layout` 由调用方执行 `deinit`。
+pub fn layoutText(gpa: std.mem.Allocator, tokens: []const WireToken) Error!Layout;
+```
+
+`text` 与 `spans` 均按调用方传入的 `gpa` 分配，`Layout.deinit` 使用同一分配器释放。
+
 ### `fragment`
 
 ```zig
@@ -933,7 +963,7 @@ pub const MacroContext = struct {
 };
 ```
 
-`MacroContext` 由 `Session.createUnit` 分配在堆上，生命周期覆盖整次宏体调用。`aborted` 在等待超时后置位，带上下文的钩子入口首先检查它，置位后直接返回 `null` / `0` / `false`；`CJ_CheckAddSpace` 与 `CJ_AST_Float64ToCPointer` 没有上下文，不受该标记影响。`begin` 是 `@` 的位置，`end` 是调用区间结束位置，两者行列均从 1 起，产物 token 的位置统一改写为 `begin`。
+`MacroContext` 由 `Session.createUnit` 分配在堆上，生命周期覆盖整次宏体调用。`aborted` 在等待超时后置位，带上下文的钩子入口首先检查它，置位后直接返回 `null` / `0` / `false`；`CJ_CheckAddSpace` 与 `CJ_AST_Float64ToCPointer` 没有上下文，不受该标记影响。`begin` 是 `@` 的位置，`end` 是调用区间结束位置，两者行列均从 1 起。宏体返回的产物 token 位置在 `session.zig` 中按 cjc `IsTokenInCurFile`/`RefreshNewTokensPos` 整次调用语义改写：仅当全部产物 token 的 `file_id` 都等于调用点文件标识且 `line > 0`、`column > 0` 时保留各自原位置；只要有一个 token 位置缺失或来自其它文件，本次调用的全部产物 token 都改写为 `begin`（混合原始与新生成 token 时不会只改写新 token）；`CJ_AST_Lex` 在宏上下文中产出的词法 token 仍统一改写为调用点起点。
 
 ```zig
 pub fn invokeTask(args: ?*anyopaque) callconv(.c) ?*anyopaque;

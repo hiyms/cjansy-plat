@@ -41,11 +41,45 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
 
+    const check_step = b.step("check", "Compile-check frontend module (supports wasm32-freestanding)");
+    const frontend_check = b.addObject(.{
+        .name = "frontend_check",
+        .root_module = mod,
+    });
+    check_step.dependOn(&frontend_check.step);
+
     if (build_exe) {
         if (b.lazyDependency("clap", .{
             .target = target,
             .optimize = optimize,
         })) |clap_dep| {
+            // `cjfrontend` 可执行目标经 lint 适配器输出词法/语法阶段规则诊断，因此仅为该目标装配
+            // 最小 lint / analysis / cjo 模块；`frontend` 库模块本身不依赖这些上层子包。
+            const cjo_dep = b.dependency("cjo", .{
+                .target = target,
+                .optimize = optimize,
+            });
+            const analysis_mod = b.createModule(.{
+                .root_source_file = b.path("../analysis/src/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "common", .module = common_dep.module("common") },
+                    .{ .name = "frontend", .module = mod },
+                    .{ .name = "cjo", .module = cjo_dep.module("cjo") },
+                },
+            });
+            const lint_mod = b.createModule(.{
+                .root_source_file = b.path("../lint/src/root.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "common", .module = common_dep.module("common") },
+                    .{ .name = "frontend", .module = mod },
+                    .{ .name = "analysis", .module = analysis_mod },
+                },
+            });
+
             const exe_options = b.addOptions();
             exe_options.addOption(bool, "exec_lexer", exec_lexer);
             exe_options.addOption(bool, "exec_parser", exec_parser);
@@ -59,6 +93,7 @@ pub fn build(b: *std.Build) void {
                     .imports = &.{
                         .{ .name = "common", .module = common_dep.module("common") },
                         .{ .name = "frontend", .module = mod },
+                        .{ .name = "lint", .module = lint_mod },
                         .{ .name = "clap", .module = clap_dep.module("clap") },
                         .{ .name = "build_options", .module = exe_options.createModule() },
                     },

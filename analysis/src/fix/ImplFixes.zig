@@ -43,11 +43,14 @@ const Rendered = struct {
 ///
 /// 任一成员的签名无法安全渲染、类型依赖无法在派生文件内绑定、存在同名不同包的类型依赖、
 /// 或插入位置与导入编辑冲突时，整条诊断不产出方案。
+///
+/// 生成的成员体只是占位实现（`Unit` 返回空块，其它返回 `throw Exception()`），需要作者补充
+/// 业务逻辑，因此方案适用度标记为 `.maybe_incorrect`，不会被 `--fix` 自动应用。
 pub fn appendSchemes(
     db: *Database,
     alloc: std.mem.Allocator,
     diagnostic: common.Diagnostic,
-    schemes: *Schemes.SchemeList,
+    schemes: *Schemes.QuickFixSchemeList,
 ) PlatformError!void {
     const content = try db.fileContent(diagnostic.file);
     const rd = try db.resolve(diagnostic.file);
@@ -76,7 +79,10 @@ pub fn appendSchemes(
 
     for (model.unimplemented) |member| {
         const item = (try renderMember(db, alloc, diagnostic.file, rd.pkg_id, owner_entry.kind, close_offset, member, &imports)) orelse return;
-        try rendered.append(db.gpa, item);
+        rendered.append(db.gpa, item) catch |err| {
+            alloc.free(item.signature);
+            return err;
+        };
     }
 
     const member_indent = try memberIndent(db, alloc, diagnostic.file, content, model, close_offset);
@@ -89,21 +95,25 @@ pub fn appendSchemes(
         break;
     }
 
-    var scheme: Schemes.Scheme = .empty;
-    errdefer Schemes.deinitScheme(alloc, &scheme);
-    try Imports.appendImportEdits(db, alloc, diagnostic.file, imports.items, &scheme);
-    for (scheme.items) |edit| {
+    var scheme: Schemes.QuickFixScheme = .{ .applicability = .maybe_incorrect };
+    errdefer Schemes.deinitQuickFixScheme(alloc, &scheme);
+    try Schemes.setQuickFixDescription(alloc, &scheme, "implement unimplemented members");
+    try Imports.appendImportEdits(db, alloc, diagnostic.file, imports.items, &scheme.edits);
+    for (scheme.edits.items) |edit| {
         if (edit.range.start > insert_offset) {
-            Schemes.deinitScheme(alloc, &scheme);
+            Schemes.deinitQuickFixScheme(alloc, &scheme);
             return;
         }
     }
 
     const block = try buildBlock(alloc, rendered.items, content, insert_offset, member_indent);
-    try scheme.append(alloc, .{
+    scheme.edits.append(alloc, .{
         .range = .{ .start = insert_offset, .end = insert_offset },
         .new_text = block,
-    });
+    }) catch |err| {
+        alloc.free(block);
+        return err;
+    };
     try schemes.append(alloc, scheme);
 }
 
@@ -163,6 +173,11 @@ fn renderMember(
 
     var text: std.ArrayListUnmanaged(u8) = .empty;
     defer text.deinit(alloc);
+    var generated_names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer {
+        for (generated_names.items) |name_text| alloc.free(name_text);
+        generated_names.deinit(alloc);
+    }
     try text.appendSlice(alloc, "public ");
     if (member.this_mode == .static_) try text.appendSlice(alloc, "static ");
     if (member.this_mode == .mutable and owner_kind == .struct_) try text.appendSlice(alloc, "mut ");
@@ -173,10 +188,51 @@ fn renderMember(
     for (params, 0..) |param_ty, i| {
         if (i > 0) try text.appendSlice(alloc, ", ");
         if (header.params[i].name) |param_name| {
-            try text.appendSlice(alloc, db.strings.get(param_name));
-            if (header.params[i].is_named) try text.append(alloc, '!');
-            try text.appendSlice(alloc, ": ");
+            const plain = db.strings.get(param_name);
+            if (header.params[i].is_raw or !isPlainIdentifier(plain) or try isKeywordName(db, plain)) {
+                try text.append(alloc, '`');
+                try text.appendSlice(alloc, plain);
+                try text.append(alloc, '`');
+            } else {
+                try text.appendSlice(alloc, plain);
+            }
+        } else {
+            var suffix: usize = i;
+            const generated = while (true) : (suffix += 1) {
+                const candidate = try std.fmt.allocPrint(alloc, "p{d}", .{suffix});
+                var taken = false;
+                for (header.params) |param| {
+                    const param_name = param.name orelse continue;
+                    if (std.mem.eql(u8, db.strings.get(param_name), candidate)) {
+                        taken = true;
+                        break;
+                    }
+                }
+                if (!taken) {
+                    for (generated_names.items) |previous| {
+                        if (std.mem.eql(u8, previous, candidate)) {
+                            taken = true;
+                            break;
+                        }
+                    }
+                }
+                if (taken) {
+                    alloc.free(candidate);
+                    continue;
+                }
+                break candidate;
+            };
+            text.appendSlice(alloc, generated) catch |err| {
+                alloc.free(generated);
+                return err;
+            };
+            generated_names.append(alloc, generated) catch |err| {
+                alloc.free(generated);
+                return err;
+            };
         }
+        if (header.params[i].is_named) try text.append(alloc, '!');
+        try text.appendSlice(alloc, ": ");
         if (!try appendRenderableType(db, alloc, file, file_pkg, insert_offset, param_ty, imports, &text)) return null;
     }
     try text.appendSlice(alloc, "): ");
@@ -474,15 +530,17 @@ test "跨包接口成员生成实现并补齐类型导入" {
     defer gpa.free(diags);
     const diag = findDiag(diags, "sema_interface_member_must_be_implemented") orelse return error.MissingDiagnostic;
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, diag, &schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.items.len);
-    try std.testing.expectEqual(@as(usize, 2), schemes.items[0].items.len);
-    try std.testing.expectEqualStrings("{I, Payload}", schemes.items[0].items[0].new_text);
-    try std.testing.expect(std.mem.indexOf(u8, schemes.items[0].items[1].new_text, "public func take(x: Payload): Unit {}") != null);
+    try std.testing.expectEqual(common.Applicability.maybe_incorrect, schemes.items[0].applicability);
+    try std.testing.expectEqualStrings("implement unimplemented members", schemes.items[0].description);
+    try std.testing.expectEqual(@as(usize, 2), schemes.items[0].edits.items.len);
+    try std.testing.expectEqualStrings("{I, Payload}", schemes.items[0].edits.items[0].new_text);
+    try std.testing.expect(std.mem.indexOf(u8, schemes.items[0].edits.items[1].new_text, "public func take(x: Payload): Unit {}") != null);
 
-    try db.updateFile(app, schemes.items[0].items);
+    try db.updateFile(app, schemes.items[0].edits.items);
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
@@ -499,13 +557,13 @@ test "结构体实现接口的可变成员生成 mut 函数" {
     defer gpa.free(diags);
     const diag = findDiag(diags, "sema_need_member_implementation") orelse return error.MissingDiagnostic;
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, diag, &schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, schemes.items[0].items[0].new_text, "public mut func touch(): Unit {}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, schemes.items[0].edits.items[0].new_text, "public mut func touch(): Unit {}") != null);
 
-    try db.updateFile(app, schemes.items[0].items);
+    try db.updateFile(app, schemes.items[0].edits.items);
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
@@ -522,15 +580,15 @@ test "非 Unit 返回类型插入 throw 成员体" {
     defer gpa.free(diags);
     const diag = findDiag(diags, "sema_interface_member_must_be_implemented") orelse return error.MissingDiagnostic;
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, diag, &schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.items.len);
-    const block = schemes.items[0].items[0].new_text;
+    const block = schemes.items[0].edits.items[0].new_text;
     try std.testing.expect(std.mem.indexOf(u8, block, "public func value(): Int64 {") != null);
     try std.testing.expect(std.mem.indexOf(u8, block, "throw Exception()") != null);
 
-    try db.updateFile(app, schemes.items[0].items);
+    try db.updateFile(app, schemes.items[0].edits.items);
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
@@ -551,13 +609,13 @@ test "运算符成员生成 operator func" {
     defer gpa.free(diags);
     const diag = findDiag(diags, "sema_interface_member_must_be_implemented") orelse return error.MissingDiagnostic;
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, diag, &schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, schemes.items[0].items[0].new_text, "public operator func ==(other: Eq): Bool {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, schemes.items[0].edits.items[0].new_text, "public operator func ==(other: Eq): Bool {") != null);
 
-    try db.updateFile(app, schemes.items[0].items);
+    try db.updateFile(app, schemes.items[0].edits.items);
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
@@ -574,11 +632,11 @@ test "命名形参保留感叹号标记" {
     defer gpa.free(diags);
     const diag = findDiag(diags, "sema_interface_member_must_be_implemented") orelse return error.MissingDiagnostic;
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, diag, &schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.items.len);
-    try std.testing.expect(std.mem.indexOf(u8, schemes.items[0].items[0].new_text, "public func f(a!: Int64): Unit {}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, schemes.items[0].edits.items[0].new_text, "public func f(a!: Int64): Unit {}") != null);
 }
 
 test "签名类型无法解析时不产出方案且不泄漏" {
@@ -592,8 +650,8 @@ test "签名类型无法解析时不产出方案且不泄漏" {
     defer gpa.free(diags);
     const diag = findDiag(diags, "sema_interface_member_must_be_implemented") orelse return error.MissingDiagnostic;
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, diag, &schemes);
     try std.testing.expectEqual(@as(usize, 0), schemes.items.len);
 }
@@ -613,14 +671,14 @@ test "与关键字重名的成员用反引号形态生成" {
     defer gpa.free(diags);
     const diag = findDiag(diags, "sema_interface_member_must_be_implemented") orelse return error.MissingDiagnostic;
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, diag, &schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.items.len);
-    const block = schemes.items[0].items[0].new_text;
+    const block = schemes.items[0].edits.items[0].new_text;
     try std.testing.expect(std.mem.indexOf(u8, block, "public func `type`(): Unit {}") != null);
 
-    try db.updateFile(app, schemes.items[0].items);
+    try db.updateFile(app, schemes.items[0].edits.items);
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
@@ -641,11 +699,11 @@ test "右花括号独占一行时插到该行行首" {
     defer gpa.free(diags);
     const diag = findDiag(diags, "sema_interface_member_must_be_implemented") orelse return error.MissingDiagnostic;
 
-    var schemes: Schemes.SchemeList = .empty;
-    defer Schemes.deinitSchemes(gpa, &schemes);
+    var schemes: Schemes.QuickFixSchemeList = .empty;
+    defer Schemes.deinitQuickFixSchemes(gpa, &schemes);
     try appendSchemes(&db, gpa, diag, &schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.items.len);
-    const edit = schemes.items[0].items[0];
+    const edit = schemes.items[0].edits.items[0];
     const content = try db.fileContent(app);
     try std.testing.expectEqualStrings("", content[edit.range.start..edit.range.end]);
     try std.testing.expectEqual(@as(u8, '\n'), content[edit.range.start - 1]);

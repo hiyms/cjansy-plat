@@ -121,7 +121,10 @@ pub const MacroContext = struct {
     call_range: common.TextRange,
     /// 宏名标识符区间。
     ident_range: common.TextRange,
-    /// 调用点起点位置（`@` 的位置，1 起）；产物 token 的位置统一改写成它。
+    /// 调用点起点位置（`@` 的位置，1 起）。
+    ///
+    /// 产物 token 位置按整次调用判定（cjc `IsTokenInCurFile`/`RefreshNewTokensPos`）：
+    /// 全部产物 token 都属于调用点文件且位置有效时保留各自原位置，否则全部改写为它。
     begin: Position,
     /// 调用点终点位置（调用区间结束位置，1 起），`CJ_AST_DiagReport` 的区间校验上界。
     end: Position,

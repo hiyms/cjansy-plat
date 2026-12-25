@@ -15,6 +15,7 @@ pub const annotation = @import("annotation.zig");
 pub const utf8 = @import("utf8.zig");
 pub const tree = @import("tree.zig");
 pub const hir = @import("hir.zig");
+pub const import_edit = @import("import_edit.zig");
 pub const features = @import("features.zig");
 
 pub const Span = common.Span;
@@ -44,7 +45,19 @@ pub const ExpansionOrigin = source.ExpansionOrigin;
 pub const FileExtraInfo = source.FileExtraInfo;
 pub const PackageNameConstraint = source.PackageNameConstraint;
 pub const FileType = source.FileType;
+pub const text_util = source.text_util;
 pub const Edit = source.Edit;
+pub const QuickFix = source.QuickFix;
+pub const QuickFixScheme = source.QuickFixScheme;
+pub const QuickFixSchemeList = source.QuickFixSchemeList;
+pub const setQuickFixDescription = source.setQuickFixDescription;
+pub const setQuickFixDescriptionOwned = source.setQuickFixDescriptionOwned;
+pub const deinitQuickFixScheme = source.deinitQuickFixScheme;
+pub const deinitQuickFixSchemes = source.deinitQuickFixSchemes;
+pub const freezeQuickFixSchemes = source.freezeQuickFixSchemes;
+pub const Applicability = source.Applicability;
+pub const deleteImportByPath = import_edit.deleteImportByPath;
+pub const deleteImportAtRange = import_edit.deleteImportAtRange;
 pub const TextRange = source.TextRange;
 pub const Position = source.Position;
 pub const Encoding = source.Encoding;
@@ -80,6 +93,8 @@ pub const HirNode = hir.HirNode;
 pub const GreenToHirMap = hir.GreenToHirMap;
 
 pub const Name = hir.Name;
+pub const NameView = hir.NameView;
+pub const nameView = hir.nameView;
 pub const Modifier = hir.Modifier;
 pub const Annotation = hir.Annotation;
 pub const BuiltinAnnotation = annotation.BuiltinAnnotation;
@@ -229,5 +244,6 @@ test {
     _ = utf8;
     _ = tree;
     _ = hir;
+    _ = import_edit;
     _ = features;
 }

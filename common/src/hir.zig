@@ -87,7 +87,46 @@ pub const Name = struct {
     is_raw: bool,
     /// 名字在源文件中的左闭右开字节区间。
     range: TextRange,
+
+    /// 返回诊断显示文本；`keep_backticks` 为 true 且区间覆盖首尾反引号时保留源码反引号。
+    ///
+    /// 兼容便捷入口：新代码应统一通过 `common.nameView` 一次取得展示文本与定位区间，
+    /// 避免对同一名字重复扫描反引号。
+    ///
+    /// 指针内存约定：返回切片借用自 `self.text` 或调用者传入的 `source`，不转移所有权。
+    pub fn displayText(self: Name, source: []const u8, keep_backticks: bool) []const u8 {
+        return nameView(self.text, self.range, source, keep_backticks).display;
+    }
+
+    /// 返回诊断定位使用的内容区间；原始标识符取去掉首尾反引号后的区间。
+    ///
+    /// 兼容便捷入口：新代码应统一通过 `common.nameView` 获取 `range`。
+    pub fn contentRange(self: Name, source: []const u8) TextRange {
+        return nameView(self.text, self.range, source, false).range;
+    }
 };
+
+/// 标识符诊断视图：展示文本与定位区间。
+pub const NameView = struct {
+    /// 诊断文案中展示的名字；反引号标识符可按调用方需求保留反引号。
+    display: []const u8,
+    /// 诊断定位区间；反引号标识符取去掉首尾反引号后的内容区间。
+    range: TextRange,
+};
+
+/// 根据名字文本、词法区间与源码文本生成标识符诊断视图。
+///
+/// 指针内存约定：返回的 `display` 借用自 `text` 或 `source`，不转移所有权。
+pub fn nameView(text: []const u8, range: TextRange, source: []const u8, keep_backticks: bool) NameView {
+    const has_backticks = range.end <= source.len and range.end >= range.start and
+        range.end - range.start == text.len + 2 and
+        source[range.start] == '`' and source[range.end - 1] == '`';
+    if (!has_backticks) return .{ .display = text, .range = range };
+    return .{
+        .display = if (keep_backticks) source[range.start..range.end] else text,
+        .range = .{ .start = range.start + 1, .end = range.end - 1 },
+    };
+}
 
 /// 声明修饰符。
 ///
@@ -1733,6 +1772,9 @@ pub const InitItem = struct {
     is_variadic: bool = false,
     /// 函数体语句块。
     body: *const BlockExpr,
+    /// `init` 关键字在源文件中的左闭右开字节区间；畸形节点缺少 `init` 关键字时为零宽区间
+    /// `{ .start = range.start, .end = range.start }`。
+    name_range: TextRange = .{ .start = 0, .end = 0 },
     /// 整个声明在源文件中的左闭右开字节区间。
     range: TextRange,
 };
@@ -1751,6 +1793,9 @@ pub const FinalizerItem = struct {
     is_variadic: bool = false,
     /// 函数体语句块。
     body: *const BlockExpr,
+    /// `init` 关键字在源文件中的左闭右开字节区间（不含前置 `~`）；畸形节点缺少 `init` 关键字时
+    /// 为零宽区间 `{ .start = range.start, .end = range.start }`。
+    name_range: TextRange = .{ .start = 0, .end = 0 },
     /// 整个声明在源文件中的左闭右开字节区间。
     range: TextRange,
 };
@@ -2625,8 +2670,8 @@ test "HirStmt 与 HirItem 全部变体覆盖及 HirFile 版本判定" {
         .{ .extend_ = .{ .target = &int_ty, .interfaces = try alloc.dupe(HirType, &.{int_ty}), .members = &.{}, .range = rng(81, 90) } },
         .{ .prop = .{ .name = ident, .ty = &int_ty, .accessors = try alloc.dupe(PropAccessor, &.{.{ .name = ident, .params = empty_params, .body = &block, .range = rng(91, 95) }}), .range = rng(91, 96) } },
         alias_item,
-        .{ .init = .{ .params = empty_params, .body = &block, .range = rng(97, 100) } },
-        .{ .finalizer = .{ .params = empty_params, .body = &block, .range = rng(101, 104) } },
+        .{ .init = .{ .params = empty_params, .body = &block, .name_range = rng(97, 100), .range = rng(97, 100) } },
+        .{ .finalizer = .{ .params = empty_params, .body = &block, .name_range = rng(101, 104), .range = rng(101, 104) } },
         .{ .primary_ctor = .{ .name = ident, .params = empty_params, .body = &block, .range = rng(105, 110) } },
         .{ .binding = .{ .kind = .let_, .pattern = &pat, .ty = &int_ty, .init = &int_expr, .range = rng(111, 118) } },
         .{ .foreign = .{ .members = try alloc.dupe(HirItem, &.{alias_item}), .is_block = true, .range = rng(119, 125) } },
@@ -3370,4 +3415,20 @@ test "GreenToHirMap 直接查询、RedNode 上溯、Green 上溯与字节位置�
 
     map.clearRetainingCapacity();
     try std.testing.expectEqual(@as(usize, 0), map.count());
+}
+
+test "Name 诊断视图统一处理原始标识符显示文本与内容区间" {
+    const src = "let `FYjB` = 1";
+    const raw = Name{ .text = "FYjB", .is_raw = true, .range = rng(4, 10) };
+    try std.testing.expectEqualStrings("`FYjB`", raw.displayText(src, true));
+    try std.testing.expectEqualStrings("FYjB", raw.displayText(src, false));
+    try std.testing.expectEqual(rng(5, 9), raw.contentRange(src));
+
+    const plain = Name{ .text = "x", .is_raw = false, .range = rng(0, 1) };
+    try std.testing.expectEqualStrings("x", plain.displayText(src, true));
+    try std.testing.expectEqual(rng(0, 1), plain.contentRange(src));
+
+    const view = nameView("FYjB", rng(4, 10), src, true);
+    try std.testing.expectEqualStrings("`FYjB`", view.display);
+    try std.testing.expectEqual(rng(5, 9), view.range);
 }

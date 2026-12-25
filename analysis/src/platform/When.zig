@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const common = @import("common");
+const frontend = @import("frontend");
 const db_mod = @import("../db/Database.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
 const file_state_mod = @import("../db/FileState.zig");
@@ -387,6 +388,131 @@ fn isWhenAnnotationActive(ctx: Context, annotation: common.Annotation) PlatformE
     };
 }
 
+/// 判定 HIR 节点是否为宏展开节点（项、语句项、表达式、形参或枚举构造器位置）。
+fn isMacroNode(node: common.HirNode) bool {
+    return switch (node) {
+        .item => |it| it.* == .macro_expand,
+        .stmt => |st| st.* == .item and st.item == .macro_expand,
+        .expr => |e| e.* == .macro_call,
+        .param => |p| p.* == .macro_call,
+        .variant => |v| v.* == .macro_call,
+        else => false,
+    };
+}
+
+/// 收集项内全部宏展开节点的区间，作为编译器 `SKIP_CHILDREN` 语义下的宏输入子树范围。
+///
+/// 编译器条件编译阶段对 `MACRO_EXPAND_DECL/EXPR/PARAM` 一律 `SKIP_CHILDREN`：宏节点自身的
+/// 注解仍需正常求值，被它包裹的输入子树不求值。调用方用 `rangeInsideOuter` 区分宏节点自身
+/// （相同区间不算外层包裹）与嵌套在另一个宏输入内的节点。
+///
+/// 指针内存约定：`out` 由调用方提供并负责释放，新增区间由 `alloc` 分配。
+pub fn collectMacroInputRanges(
+    alloc: std.mem.Allocator,
+    nodes: []const common.HirNode,
+    out: *std.ArrayListUnmanaged(TextRange),
+) std.mem.Allocator.Error!void {
+    for (nodes) |node| {
+        if (!isMacroNode(node)) continue;
+        try appendUniqueRange(alloc, out, node.range());
+    }
+}
+
+/// 收集单个顶层声明项内全部非活跃 `@When` 节点区间（声明、绑定语句、形参与枚举构造器）。
+///
+/// 顶层项自身只求值一次；非活跃时整项区间直接登记并返回。其余节点按 `SKIP_CHILDREN` 规则处理：
+/// 宏展开节点自身的注解照常求值（只有嵌套在更外层宏输入子树内时跳过），宏节点包裹的整个输入
+/// 子树不求值内部 `@When`。项、语句项、表达式、形参与枚举构造器位置统一由同一套节点判定，
+/// 与 `ExpansionStore.filterInactiveGroups` 共享。
+///
+/// 返回区间按 HIR 节点顺序追加，父节点区间先于其子节点，调用方可用区间包含判定过滤整棵子树。
+///
+/// 指针内存约定：`out` 的列表与切片由调用方提供，新增区间由 `alloc` 分配。
+pub fn collectInactiveRanges(
+    ctx: Context,
+    alloc: std.mem.Allocator,
+    li: frontend.LoweredItem,
+    out: *std.ArrayListUnmanaged(TextRange),
+) PlatformError!void {
+    if (!try isItemActive(ctx, li.item)) {
+        try appendUniqueRange(alloc, out, li.item.range());
+        return;
+    }
+    var skip: std.ArrayListUnmanaged(TextRange) = .empty;
+    defer skip.deinit(alloc);
+    try collectMacroInputRanges(alloc, li.nodes, &skip);
+
+    const root_id = li.item.id();
+    for (li.nodes) |node| {
+        // 顶层项已在上方求值，跳过重复求值（也避免重复 @When 诊断）。
+        if (node.id() == root_id) continue;
+        if (rangeInsideAny(node.range(), out.items)) continue;
+        if (isMacroNode(node)) {
+            if (rangeInsideOuter(node.range(), skip.items)) continue;
+            switch (node) {
+                .item => |it| if (!try isItemActive(ctx, it)) try appendUniqueRange(alloc, out, it.range()),
+                .stmt => |st| switch (st.*) {
+                    .item => |it| if (!try isItemActive(ctx, &it)) try appendUniqueRange(alloc, out, it.range()),
+                    else => {},
+                },
+                // 表达式宏调用没有自身注解，只作为输入子树容器。
+                .expr => {},
+                // 宏节点自身的注解照常求值，包裹的形参/构造器属于 `SKIP_CHILDREN` 输入子树，
+                // 其内部 `@When` 已在下方按 skip 区间跳过，不能再由递归判定带入这里。
+                .param => |p| if (!try isAnnotationsActive(ctx, p.macro_call.annotations)) try appendUniqueRange(alloc, out, p.range()),
+                .variant => |v| if (!try isAnnotationsActive(ctx, v.macro_call.annotations)) try appendUniqueRange(alloc, out, v.range()),
+                else => {},
+            }
+            continue;
+        }
+        if (rangeInsideAny(node.range(), skip.items)) continue;
+        switch (node) {
+            .item => |it| if (!try isItemActive(ctx, it)) try appendUniqueRange(alloc, out, it.range()),
+            .stmt => |st| switch (st.*) {
+                .binding => |*b| if (!try isBindingActive(ctx, b)) try appendUniqueRange(alloc, out, b.range),
+                .item => |it| if (!try isItemActive(ctx, &it)) try appendUniqueRange(alloc, out, it.range()),
+                else => {},
+            },
+            .param => |p| if (!try isParamActive(ctx, p)) try appendUniqueRange(alloc, out, p.range()),
+            .variant => |v| if (!try isVariantActive(ctx, v)) try appendUniqueRange(alloc, out, v.range()),
+            else => {},
+        }
+    }
+}
+
+/// 判定 `range` 是否完整落在 `ranges` 中任一区间内（半开区间，闭包含判定）。
+///
+/// 供 `When.collectInactiveRanges` 与 `ExpansionStore.filterInactiveGroups` 共用，
+/// 避免两处维护重复的区间包含逻辑。入参均为值结构，不涉及所有权。
+pub fn rangeInsideAny(range: TextRange, ranges: []const TextRange) bool {
+    for (ranges) |outer| {
+        if (outer.start <= range.start and range.end <= outer.end) return true;
+    }
+    return false;
+}
+
+/// 判定 `range` 是否落在严格更大的外层区间内；相同区间视为自身。
+fn rangeInsideOuter(range: TextRange, ranges: []const TextRange) bool {
+    for (ranges) |outer| {
+        if (outer.start > range.start or range.end > outer.end) continue;
+        if (outer.start == range.start and outer.end == range.end) continue;
+        return true;
+    }
+    return false;
+}
+
+/// 追加区间并在已存在时跳过。
+fn appendUniqueRange(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(TextRange),
+    range: TextRange,
+) std.mem.Allocator.Error!void {
+    for (out.items) |existing| {
+        if (existing.start == range.start and existing.end == range.end) return;
+    }
+    try out.append(alloc, range);
+}
+
 /// 判定声明项是否对当前目标平台活跃。
 ///
 /// 宏调用项只求值宏调用自身的注解（`me.annotations`），不进入 `me.wrapped` 的子树：
@@ -591,4 +717,120 @@ test "字符串字面量去掉包围引号" {
     try std.testing.expectEqualStrings("Linux", stringLiteralText(.{ .text = "\"Linux\"", .kind = .single, .range = .{ .start = 0, .end = 7 } }));
     try std.testing.expectEqualStrings("", stringLiteralText(.{ .text = "\"\"", .kind = .single, .range = .{ .start = 0, .end = 2 } }));
     try std.testing.expectEqualStrings("raw", stringLiteralText(.{ .text = "\"\"\"raw\"\"\"", .kind = .multiline, .range = .{ .start = 0, .end = 9 } }));
+}
+
+/// 求值单文件首个顶层项的非活跃 `@When` 区间数量（仅用于测试）。
+fn countInactiveForSource(gpa: std.mem.Allocator, src: []const u8) !usize {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const file = try db.addWorkspaceFile("/when/unit.cj", src, .{});
+    const lowered = try db.lower(file);
+    const ctx: Context = .{ .db = &db, .file = file, .arena = a };
+    var out: std.ArrayListUnmanaged(TextRange) = .empty;
+    try collectInactiveRanges(ctx, a, lowered.lowered_items[0], &out);
+    return out.items.len;
+}
+
+test "语句位置宏展开项自身的 @When 生效并登记非活跃区间" {
+    const gpa = std.testing.allocator;
+    const inactive_src =
+        \\func f(): Unit {
+        \\    @When[os == "Windows"]
+        \\    @M()
+        \\}
+    ;
+    const active_src =
+        \\func f(): Unit {
+        \\    @When[os == "Linux"]
+        \\    @M()
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const file = try db.addWorkspaceFile("/when/stmt_inactive.cj", inactive_src, .{});
+    const lowered = try db.lower(file);
+    const ctx: Context = .{ .db = &db, .file = file, .arena = a };
+    var out: std.ArrayListUnmanaged(TextRange) = .empty;
+    try collectInactiveRanges(ctx, a, lowered.lowered_items[0], &out);
+    try std.testing.expectEqual(@as(usize, 1), out.items.len);
+    const macro_start: u32 = @intCast(std.mem.indexOf(u8, inactive_src, "@M()").?);
+    try std.testing.expectEqual(macro_start, out.items[0].start);
+    try std.testing.expectEqual(macro_start + "@M()".len, out.items[0].end);
+
+    // 条件为真时语句位置宏展开项活跃，不登记非活跃区间。
+    try std.testing.expectEqual(@as(usize, 0), try countInactiveForSource(gpa, active_src));
+}
+
+test "宏输入子树内的 @When 不求值（项、形参、枚举变体）" {
+    const gpa = std.testing.allocator;
+    const item_src =
+        \\@M
+        \\@When[os == "Windows"]
+        \\public class Wrapped {}
+    ;
+    const param_src = "func f(@M @When[os == \"Windows\"] x: Int64): Unit {}\n";
+    const variant_src =
+        \\enum E {
+        \\    | @M @When[os == "Windows"] Red
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 0), try countInactiveForSource(gpa, item_src));
+    try std.testing.expectEqual(@as(usize, 0), try countInactiveForSource(gpa, param_src));
+    try std.testing.expectEqual(@as(usize, 0), try countInactiveForSource(gpa, variant_src));
+}
+
+test "表达式宏输入子树内的 @When 不求值" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\func outer(): Unit {
+        \\    @When[os == "Windows"]
+        \\    class Inner {}
+        \\}
+    ;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const file = try db.addWorkspaceFile("/when/expr_input.cj", src, .{});
+    const lowered = try db.lower(file);
+    const li = lowered.lowered_items[0];
+
+    // 表达式位置的宏输入在 lowering 后只保留原始文本区间，不保留内部声明节点。
+    // 手工构造一个区间覆盖本地声明的 `.expr` 宏调用节点，验证共享判定按该区间跳过内部 @When。
+    var class_range: ?TextRange = null;
+    for (li.nodes) |node| {
+        switch (node) {
+            .stmt => |st| switch (st.*) {
+                .item => |it| if (it == .class) {
+                    class_range = it.range();
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+    const covered = class_range orelse return error.TestExpectedClassItem;
+    var expr_node: common.HirExpr = .{ .macro_call = .{
+        .id = common.HirId.fromIndex(999),
+        .call = .{ .path = &.{} },
+        .range = covered,
+    } };
+    var nodes: std.ArrayListUnmanaged(common.HirNode) = .empty;
+    try nodes.appendSlice(a, li.nodes);
+    try nodes.append(a, .{ .expr = &expr_node });
+    var extended = li;
+    extended.nodes = nodes.items;
+
+    const ctx: Context = .{ .db = &db, .file = file, .arena = a };
+    var out: std.ArrayListUnmanaged(TextRange) = .empty;
+    try collectInactiveRanges(ctx, a, extended, &out);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
 }

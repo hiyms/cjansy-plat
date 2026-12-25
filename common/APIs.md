@@ -10,12 +10,14 @@
 - `common.parse_error`：语法错误码、语法错误及其到诊断的转换。
 - `common.event`：语法解析事件流协议。
 - `common.annotation`：仓颉内置注解名称表、内置注解种类与 feature 启用条件。
-- `common.source`：源文件管理、编辑与行列索引。
+- `common.source`：源文件管理、编辑、行列索引与无状态文本工具（规范入口为 `common.text_util`；`common.source.text_util` 保留为同类型别名）。
 - `common.diagnostic`：统一诊断数据结构。
 - `common.utf8`：UTF-8 解码与 Unicode 码点判定。
 - `common.tree`：不可变语法树结构。
 - `common.hir`：高层中间表示（HIR）数据结构与运算符映射。
+- `common.import_edit`：基于顶层导入表与嵌套分组下标路径的无状态删除编辑生成（`deleteImportByPath`、`deleteImportAtRange`），供 `analysis` 与 `lint` 的快速修复共用；规范入口为 `common.import_edit`，顶层 `common.deleteImportByPath` / `common.deleteImportAtRange` 保留为兼容别名。`deleteImportByPath` 的 `path` 至少包含一项，空路径返回 `null`。
 - `common.features`：feature 注册表与外部引用形式，启用总表与部分表，外部列表的解析与约束校验。
+- `common_io`（独立模块，入口 `common/src/io.zig`）：宿主命令行工具共用的原子写出 `writeAtomic`（独占临时文件重试 + 失败清理临时文件），不被 `common` 根模块导入，避免宿主文件 I/O 进入 `wasm32-freestanding` 库模块。
 
 ---
 
@@ -449,11 +451,58 @@ pub const Edit = struct {
     range: TextRange,
     new_text: []const u8,
 };
+
+pub const Applicability = enum(u8) {
+    machine_applicable,
+    maybe_incorrect,
+    manual,
+};
+
+pub const QuickFix = struct {
+    description: []const u8,
+    edits: []const Edit,
+    applicability: Applicability = .maybe_incorrect,
+};
+
+pub const QuickFixScheme = struct {
+    description: []const u8 = "",
+    description_owned: bool = false,
+    edits: std.ArrayListUnmanaged(Edit) = .empty,
+    applicability: Applicability = .maybe_incorrect,
+    pub const empty: QuickFixScheme = .{};
+};
+
+pub const QuickFixSchemeList = std.ArrayListUnmanaged(QuickFixScheme);
+
+pub fn setQuickFixDescription(alloc: std.mem.Allocator, scheme: *QuickFixScheme, description: []const u8) std.mem.Allocator.Error!void
+pub fn setQuickFixDescriptionOwned(alloc: std.mem.Allocator, scheme: *QuickFixScheme, description: []const u8) void
+pub fn deinitQuickFixScheme(alloc: std.mem.Allocator, scheme: *QuickFixScheme) void
+pub fn deinitQuickFixSchemes(alloc: std.mem.Allocator, schemes: *QuickFixSchemeList) void
+pub fn freezeQuickFixSchemes(alloc: std.mem.Allocator, schemes: *QuickFixSchemeList) std.mem.Allocator.Error![]QuickFix
 ```
 
 - `TextRange` 为左闭右开字节区间，`start == end` 表示空插入位置。
 - `Edit` 描述以应用编辑前文本为基准的单次替换，`new_text` 不得指向被编辑文件的内容缓冲。
-- 顶层可通过 `common.TextRange`、`common.Edit` 访问。
+- `Applicability` 描述修复方案的自动应用安全级别；`QuickFix` 是面向调用方的冻结方案，`description`、`edits` 切片与每个 `edit.new_text` 由调用方传入的分配器分配，按 `description`、`edit.new_text`、`edits`、外层切片的次序释放。
+- `QuickFixScheme` 是装配期方案；`description_owned` 标记说明文本是否由方案持有；`setQuickFixDescription` 先复制新说明再释放旧说明，`setQuickFixDescriptionOwned` 接管一段已由 `alloc` 分配的说明并释放旧说明（供已用 `allocPrint` 构造文案时避免二次复制），`deinitQuickFixScheme` 释放说明、每条编辑的 `new_text` 与编辑列表并把方案重置为空值（幂等，重复调用安全），`deinitQuickFixSchemes` 逐个释放方案后释放列表并重置为空（幂等），`freezeQuickFixSchemes` 把编辑列表所有权转移到返回的 `QuickFix` 切片并在失败时释放已冻结方案，调用方随后仍需调用 `deinitQuickFixSchemes`。
+- 以上工具与类型供 `analysis` 与 `lint` 的快速修复实现共用，统一通过顶层 `common.QuickFix`、`common.QuickFixScheme`、`common.QuickFixSchemeList`、`common.setQuickFixDescription`、`common.setQuickFixDescriptionOwned`、`common.deinitQuickFixScheme`、`common.deinitQuickFixSchemes`、`common.freezeQuickFixSchemes` 访问。
+- 顶层可通过 `common.TextRange`、`common.Edit`、`common.Applicability` 访问。
+
+### `common.text_util`
+
+基于文件内容切片与字节偏移的文本行边界与空白区间工具，供 `lint` 与 `analysis` 的修复逻辑共用，所有函数不分配内存：
+
+```zig
+pub inline fn isHorizontalSpace(byte: u8) bool
+pub fn lineStartOf(content: []const u8, offset: u32) u32
+pub fn lineEndAfter(content: []const u8, offset: u32) u32
+pub fn isBlankSpan(content: []const u8, range: TextRange) bool
+```
+
+- `isHorizontalSpace` 接受空格、制表符与 `\x0c`。
+- `lineStartOf` 返回 `offset` 之前最近换行符之后的偏移；`lineEndAfter` 返回越过 `offset` 所在行行尾换行的偏移，无换行时返回内容长度。
+- `isBlankSpan` 对空区间返回 `true`，区间倒置或越界返回 `false`。
+- 规范入口为顶层 `common.text_util`；`common.source.text_util` 为兼容保留的同类型别名。
 
 ### `Position`、`Encoding` 与 `LineIndex`
 
@@ -498,7 +547,7 @@ UTF-16 换算使用 `LineIndex` 内按需构建的非 ASCII 码点表：首次�
 
 ### 文件元信息与 `File`
 
-- `FileKind = enum { workspace, external, expansion }`：标识文件是否可编辑。`workspace` 允许应用 Edit；`external` 内容冻结；`expansion` 是宏展开产物构成的合成源，禁止编辑且不关联磁盘路径。
+- `FileKind = enum { workspace, external, expansion, view }`：标识文件是否可编辑。`workspace` 允许应用 Edit；`external` 内容冻结；`expansion` 是宏展开产物构成的合成源，禁止编辑且不关联磁盘路径；`view` 是预编译声明视图，无磁盘路径、只读且不参与包归属。
 - `ExpansionOrigin`：`{ file: FileId, call_range: TextRange, macro_name: []const u8, expansion_id: u32 }`，描述合成源的来源：调用点文件、根调用区间、宏全名与同一调用点文件内的展开序号。`macro_name` 由 `Source.addExpansion` 深拷贝进文件的 `arena`。
 - `FileType = enum { Source, Header }`：标识源码文件或索引文件。
 - `PackageNameConstraint`：`{ org: ?[]const u8 = null, root_package: []const u8, sub_package: ?[][]const u8 = null }`，提供 `clone(gpa)` 与 `deinit(gpa)`。
@@ -529,12 +578,13 @@ UTF-16 换算使用 `LineIndex` 内按需构建的非 ASCII 码点表：首次�
 | `pub fn addWorkspace(self: *Source, path: ?[]const u8, text: []const u8, extra: FileExtraInfo) Error!FileId` | 创建可编辑工作区文件；`path` 非空时须为未登记的绝对路径。 |
 | `pub fn addExternal(self: *Source, path: []const u8, text: []const u8, extra: FileExtraInfo) Error!FileId` | 创建只读外部文件。 |
 | `pub fn addExpansion(self: *Source, text: []const u8, origin: ExpansionOrigin, extra: FileExtraInfo) Error!FileId` | 登记宏展开产物构成的合成源；不进入路径索引，`origin.macro_name` 与 `extra` 都被深拷贝进文件 `arena`（产物声明因此继承调用点的 `FileType`）。 |
+| `pub fn addReadOnlyView(self: *Source, text: []const u8, extra: FileExtraInfo) Error!FileId` | 登记只读声明视图文件（`FileKind.view`）：无磁盘路径、内容复制一份、不可编辑，`extra` 被深拷贝。 |
 | `pub fn expansionOrigin(self: *Source, id: FileId) ?ExpansionOrigin` | 返回合成源的来源记录；不是合成源或句柄无效时返回 `null`。 |
 | `pub fn loadExternal(self: *Source, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, extra: FileExtraInfo) !FileId` | 规范化路径并从磁盘载入外部文件；同一路径已登记时幂等返回既有 `FileId`。 |
 | `pub fn remove(self: *Source, id: FileId) Error!void` | 删除文件并递增槽位代次，不触碰磁盘。 |
 | `pub fn content(self: *Source, id: FileId) Error![]const u8` | 获取文件当前文本切片（下次 `applyEdits` 前有效）。 |
-| `pub fn openForEdit(self: *Source, id: FileId) Error!void` | 将外部文件切换为可编辑工作区文件；合成源返回 `error.ReadOnlyFile`。 |
-| `pub fn freeze(self: *Source, id: FileId) Error!void` | 将工作区文件冻结为只读外部文件；合成源保持合成源身份不变。 |
+| `pub fn openForEdit(self: *Source, id: FileId) Error!void` | 将外部文件切换为可编辑工作区文件；合成源与预编译声明视图文件返回 `error.ReadOnlyFile`。 |
+| `pub fn freeze(self: *Source, id: FileId) Error!void` | 将工作区文件冻结为只读外部文件；合成源与预编译声明视图文件保持原身份不变。 |
 | `pub fn applyEdit(self: *Source, id: FileId, edit: Edit) Error!void` | 应用单条内存编辑。 |
 | `pub fn applyEdits(self: *Source, id: FileId, edits: []const Edit) Error!void` | 批量应用按 `start` 升序且不重叠的编辑（失败时原子回滚），成功后递增 `version` 并使受影响行索引失效。 |
 | `pub fn lineCount(self: *Source, id: FileId) Error!u32` | 查询文件总行数。 |
@@ -930,7 +980,25 @@ pub const Name = struct {
     text: []const u8,                   // 已去掉包围原始标识符与包名的反引号
     is_raw: bool,                       // 是否由反引号包围
     range: TextRange,
+
+    pub fn displayText(self: Name, source: []const u8, keep_backticks: bool) []const u8
+    pub fn contentRange(self: Name, source: []const u8) TextRange
 };
+
+pub const NameView = struct {
+    display: []const u8,
+    range: TextRange,
+};
+
+pub fn nameView(text: []const u8, range: TextRange, source: []const u8, keep_backticks: bool) NameView
+```
+
+- `Name.displayText` 返回诊断展示文本：`keep_backticks` 为 `true` 且区间首尾带反引号时保留源码反引号，否则返回 `text`。该方法保留为兼容便捷入口，新代码应统一使用 `common.nameView`。
+- `Name.contentRange` 返回诊断定位区间：原始标识符去掉首尾反引号，其余情形返回 `range`。该方法保留为兼容便捷入口，新代码应统一使用 `common.nameView`。
+- `NameView` 是标识符诊断视图，含展示文本 `display` 与定位区间 `range`；`nameView` 按名字文本、词法区间与源码文本构造视图，返回值中的 `display` 借用自 `text` 或 `source`。
+- 顶层可通过 `common.NameView` 与 `common.nameView` 访问，一次取得展示文本与定位区间。
+
+```zig
 
 pub const Modifier = enum(u8) {
     public, private, protected, internal,
@@ -1529,6 +1597,7 @@ pub const InitItem = struct {
     params: []const Param = &.{},
     is_variadic: bool = false,
     body: *const BlockExpr,
+    name_range: TextRange = .{ .start = 0, .end = 0 }, // init 关键字区间；缺失时为 range.start 处零宽区间
     range: TextRange,
 };
 pub const FinalizerItem = struct {
@@ -1537,6 +1606,7 @@ pub const FinalizerItem = struct {
     params: []const Param = &.{},
     is_variadic: bool = false,
     body: *const BlockExpr,
+    name_range: TextRange = .{ .start = 0, .end = 0 }, // init 关键字区间（不含前置 ~）；缺失时为 range.start 处零宽区间
     range: TextRange,
 };
 pub const PrimaryCtorItem = struct {
@@ -1561,6 +1631,8 @@ pub const ForeignItem = struct {
 `ForeignItem.is_block` 区分花括号块形式与单声明的 `foreign func ...`：单声明形式的外层注解语义上修饰该函数，解析与指纹都将它归到成员声明上。
 
 `FinalizerItem` 与 `PrimaryCtorItem` 的字段分别对应类终结器 `~init() { ... }` 与主构造器 `Point(let x: Int64) { ... }`。
+
+`InitItem.name_range` 与 `FinalizerItem.name_range` 表示 `init` 关键字在源文件中的左闭右开字节区间（终结器不含前置 `~`）；当容错恢复或外部构造的畸形 `init_decl` / `finalizer_decl` 缺少 `init` 关键字子节点时，回退为声明起点处的零宽区间 `{ .start = range.start, .end = range.start }`，不会回退为整条声明区间。
 
 ### 包、特性、导入与文件根节点
 
