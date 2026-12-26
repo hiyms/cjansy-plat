@@ -75,6 +75,9 @@ pub fn symbolAt(db: *Database, file: common.FileId, offset: u32) PlatformError!?
     // 合成源是展开产物，对外不提供符号定位；调用点处的符号由调用点文件回答。
     if (db.source.expansionOrigin(file) != null) return null;
     if (db.isPreloadViewFile(file)) return null;
+    if (db.file_states.get(file)) |fs| {
+        if (fs.residence == .symbol_only) return error.FileCompacted;
+    }
 
     const lowered = try db.lower(file);
     const rd = try db.resolve(file);
@@ -178,6 +181,14 @@ fn collectReferencesGeneric(
             }
         },
         .def => |def_id| {
+            const target_ps = try db.packageState(def_id.pkg);
+            if (target_ps.generation != def_id.pkg_gen) return error.InvalidDefId;
+            const target_entry = target_ps.getDef(def_id.idx) orelse return error.InvalidDefId;
+            if (target_entry.source_file) |sf| {
+                if (db.file_states.get(sf)) |sf_state| {
+                    if (sf_state.residence == .symbol_only) return error.FileCompacted;
+                }
+            }
             const domain = try access_mod.effectiveDomain(db, def_id);
             // 收集受 AccessDomain 约束的候选文件集合
             var candidate_files: std.ArrayListUnmanaged(common.FileId) = .empty;
@@ -190,7 +201,10 @@ fn collectReferencesGeneric(
                 const match = switch (domain) {
                     .file_only => |f| common.FileId.eql(fid, f),
                     .def_body => |d| blk: {
-                        const de = db.getDef(d) catch break :blk false;
+                        const de = db.getDef(d) catch |err| switch (err) {
+                            error.FileCompacted => return err,
+                            else => break :blk false,
+                        };
                         break :blk de.source_file != null and common.FileId.eql(fid, de.source_file.?);
                     },
                     .package_subtree => |p| blk: {
@@ -262,6 +276,9 @@ pub fn completionsAt(
     offset: u32,
 ) PlatformError![]CompletionCandidate {
     if (db.isPreloadViewFile(file)) return try alloc.alloc(CompletionCandidate, 0);
+    if (db.file_states.get(file)) |qfs| {
+        if (qfs.residence == .symbol_only) return error.FileCompacted;
+    }
     const content = try db.fileContent(file);
     const safe_off = @min(offset, @as(u32, @intCast(content.len)));
 
@@ -384,7 +401,10 @@ fn collectPackageMemberCompletions(
             if (prefix.len > 0 and !std.mem.startsWith(u8, label, prefix)) continue;
             for (kv.value_ptr.*) |exp| {
                 if (!access_mod.isVisibleInRelation(exp.vis, rel)) continue;
-                const de = db.getDef(exp.def) catch continue;
+                const de = db.getDef(exp.def) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 try out.append(alloc, .{
                     .target = .{ .def = exp.def },
                     .kind = de.kind,
@@ -393,7 +413,10 @@ fn collectPackageMemberCompletions(
                 });
             }
         }
-    } else |_| {}
+    } else |err| switch (err) {
+        error.FileCompacted => return err,
+        else => {},
+    }
 
     // 逻辑包 `std.core` 同时暴露内置目录类型；目录包 `$builtin` 不可导入，不作为真实包参与枚举。
     if (db.isStdCorePackage(pkg_id)) {
@@ -431,7 +454,10 @@ fn appendMatchingExtendMembers(
     prefix: []const u8,
 ) PlatformError!void {
     for (ext_defs) |ext_def| {
-        const eps = db.packageState(ext_def.pkg) catch continue;
+        const eps = db.packageState(ext_def.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         const ext = eps.findExtend(ext_def) orelse continue;
         const matched = (try subtype_mod.matchExtendTarget(db, db.gpa, file, recv_ty, ext.*)) orelse continue;
         defer db.gpa.free(matched);
@@ -498,10 +524,16 @@ fn appendMembersOfDef(
     prefix: []const u8,
     is_ext: bool,
 ) PlatformError!void {
-    const oe = db.getDef(owner_def) catch return;
+    const oe = db.getDef(owner_def) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return,
+    };
     for (oe.members) |m_def| {
         if (seen.contains(m_def)) continue;
-        const me = db.getDef(m_def) catch continue;
+        const me = db.getDef(m_def) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         if (me.kind == .constructor or me.kind == .finalizer) continue;
         const label = db.strings.get(me.name);
         if (prefix.len > 0 and !std.mem.startsWith(u8, label, prefix)) continue;
@@ -558,8 +590,14 @@ fn workspaceHasEntryMain(db: *Database) PlatformError!bool {
             }
             if (!matched) continue;
         }
-        const pkg = db.packageOfFile(entry.id) catch continue;
-        const ps = db.packageState(pkg) catch continue;
+        const pkg = db.packageOfFile(entry.id) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
+        const ps = db.packageState(pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         for (ps.defs) |de| {
             if (!de.flags.is_entry_main) continue;
             if (entry_files.len == 0) return true;
@@ -612,6 +650,7 @@ pub fn allDiagnostics(
 ) PlatformError![]common.Diagnostic {
     if (db.isPreloadViewFile(file)) return try alloc.alloc(common.Diagnostic, 0);
     const fs = db.file_states.get(file) orelse return error.InvalidFileId;
+    if (fs.residence == .symbol_only) return error.FileCompacted;
     // 先检查重入守卫再重置诊断文本池：lint 桥接回调内再次查询同一文件时不能清掉外层正在
     // 使用的 `diag_arena` 条目，因此直接返回 `error.ReentrantQuery`。
     if (fs.diag_query_in_progress) return error.ReentrantQuery;
@@ -909,9 +948,15 @@ fn appendSyntheticEntries(
         for (lowered.lowered_items) |li| try appendOwnedDiagnostics(own_alloc, db.gpa, &own, li.diagnostics);
         try appendOwnedDiagnostics(own_alloc, db.gpa, &own, try db.declCheck(sid));
         try appendOwnedDiagnostics(own_alloc, db.gpa, &own, srd.diagnostics);
-        const s_pkg = db.packageOfFile(sid) catch null;
+        const s_pkg = db.packageOfFile(sid) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => null,
+        };
         if (s_pkg) |pkg_id| {
-            const sps = db.packageState(pkg_id) catch null;
+            const sps = db.packageState(pkg_id) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => null,
+            };
             if (sps) |st| {
                 var pkg_diags: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
                 defer pkg_diags.deinit(db.gpa);

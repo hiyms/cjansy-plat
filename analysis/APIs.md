@@ -12,7 +12,8 @@
   - `TypeInterner.zig`：全局去重类型池（含基础类型、`VArray`、`CPointer` 文档注释槽位）
 - `analysis/src/lint_bridge.zig`：`analysis` 与上层 `lint` 之间的可选桥接接口 `Bridge`（解析钩子、单文件 lint 诊断查询、已校验快速修复转发、文件/包/全量缓存失效回调）及回调契约（禁止重入 `parse`/`allDiagnostics`、禁止重置调用方内存池、失效通知触发点）；`analysis` 库不依赖 `lint`，未挂载桥接时全部 lint 能力关闭，解析期 lint 诊断与普通解析诊断分离且随桥接上下文失效。
 - `analysis/src/db/`
-  - `FileState.zig`：`PlatformError`、`FileDeclFingerprint`、文档注释提取与 `FileQueryState` 五个单文件内存池
+  - `FileState.zig`：`PlatformError`、`FileStorageState`、`FileDeclFingerprint`、文档注释提取与 `FileQueryState` 五个单文件内存池
+  - `CompactState.zig`：`Residence`、`TextFingerprint`、`SymbolSnapshot`、`PublicSymbol`、`DefLocation` 与压缩元数据
   - `PackageState.zig`：`PackageState`、`DefOrigin`、`DefEntry`、`NominalHeader`、`TypeAliasHeader`、`CallableHeaderSig`
   - `PreloadIndex.zig`：`PackageIndexProvider` 预编译索引接入协议与内置 `std.core` 引导
   - `Database.zig`：`Database` 增量编排、两级失效、三色推导缓存、`lint_bridge` 桥接与通知方法、`refreshMacroDefId` 与聚合查询入口；展开编排的
@@ -76,7 +77,7 @@
 `Database.quickFix(alloc, diagnostic) PlatformError![]common.QuickFix` 按诊断生成候选修复方案：
 
 - 外层切片是候选方案，每个 `common.QuickFix` 包含面向用户的 `description`（如 ``rename `x` to `_` ``）与至少一条编辑；外层为空表示没有可用方案。一个方案内的编辑只作用于 `diagnostic.file`，以该文件当前文本为基准、按 `(range.start, range.end)` 升序排列且互不重叠，可以整体交给 `Database.updateFile`。
-- 只接受 `FileKind.workspace` 文件上、区间落在文件内容内的诊断，诊断 `id` 先由 `Specs.byName` 反查：命中 `Specs` 时由 `ImportFixes`、`NameFixes`、`ImplFixes` 生成方案，已登记但 `switch` 未覆盖的 `id` 与上述前置校验不通过时返回空外层切片；`Specs` 未登记的 `id` 经 `Database.lintQuickFix`（`lint_bridge` 的 `quickFix` 回调）转发到已通过 analysis 侧前置校验的 lint 入口 `lint.fix.quickFixValidated`，由 lint 规则登记与 `fixable` 标记决定是否产出方案。预编译视图文件、外部文件、宏展开合成源及其 `related` 指向合成源的诊断返回空外层切片。
+- 只接受 `FileKind.workspace` 文件上、区间落在文件内容内的诊断；诊断文件已压缩为符号态时返回 `error.FileCompacted`（先于诊断 `id` 与文件类型检查）；诊断 `id` 先由 `Specs.byName` 反查：命中 `Specs` 时由 `ImportFixes`、`NameFixes`、`ImplFixes` 生成方案，已登记但 `switch` 未覆盖的 `id` 与上述前置校验不通过时返回空外层切片；`Specs` 未登记的 `id` 经 `Database.lintQuickFix`（`lint_bridge` 的 `quickFix` 回调）转发到已通过 analysis 侧前置校验的 lint 入口 `lint.fix.quickFixValidated`，由 lint 规则登记与 `fixable` 标记决定是否产出方案。预编译视图文件、完整态外部文件、宏展开合成源及其 `related` 指向合成源的诊断返回空外层切片。
 - 规则族与覆盖的 `Id`：`ImportFixes` 覆盖 `sema_package_import_self`、`sema_import_package_unresolved`、`sema_import_cycle`、`sema_import_package_inaccessible`；`NameFixes` 覆盖 `sema_undeclared_identifier`、`sema_undeclared_type_name`；`ImplFixes` 覆盖 `sema_interface_member_must_be_implemented`、`sema_class_need_abstract_modifier_or_func_need_impl`、`sema_need_member_implementation`。
 - `NameFixes` 产出 0 到 2 个方案：恰好一个可导入包精确导出该名字时补具名导入（枚举构造器命中的是所属枚举类型名），可见符号里存在唯一最小码点编辑距离（1 到 2）时替换名字。判断标识符是否紧邻同一行的成员访问 `.` 或宏前缀 `@` 时只跳过水平空白，上一行注释末尾的点或 `@` 不影响下一行未定义标识符产出方案。
 - `ImplFixes` 产出 0 或 1 个方案：在类型体右花括号前插入全部未实现成员的实现，并按签名里出现的类型依赖补具名导入；返回类型为 `Unit` 时成员体写 `{}`，否则写 `throw Exception()`。
@@ -86,7 +87,9 @@
 
 1. 全局驻留池（`StringInterner`、`PackageInterner`、`TypeInterner`）中的字符串与类型数据仅在 `Database.deinit()` 或 `Database.gcTypes()` 时回收，外部只读切片在数据库有效期内稳定。
 2. `PackageState` 内部所有声明头、导出表与文档注释句柄分配于 `PackageState.arena`，包结构发生变更或调用 `gcTypes()` 时整包销毁并递增 `DefId.pkg_gen`。
-3. `FileQueryState` 持有五个独立单文件内存池：`ast_hir_arena`、`sema_arena`、`view_arena`、`expansion_arena` 与 `diag_arena`。`Database.updateFile` 在源码实际变更时调用 `invalidateAll`，五池中重置 `ast_hir_arena`、`sema_arena` 与 `view_arena` 三池并递增 `sema_generation`，清空 `expanded_version` 但保留 `expansion_arena` 与 `diag_arena` 两池及展开记录；`invalidateSemaAndView` 只重置 `sema_arena` 与 `view_arena`；`diag_arena` 在每次 `allDiagnostics` 开始时重置。`parse_diagnostics` 只保存普通词法/语法错误，解析期 lint 诊断单独保存于 `lint_parse_diagnostics`（两者均分配于 `ast_hir_arena`），缓存记录产生 lint 诊断时的 `Bridge.ctx`：未挂载桥接时返回空 lint 解析诊断，挂载/卸载/更换桥接后下一次 `parse` 仅重算或清空 `lint_parse_diagnostics`，不重建语法树、语义层或展开记录。lint 缓存已移出 `FileQueryState` 与 `PackageState`，由 `lint.Session` 的 `FileLintCache`/`PackageLintState` 持有（见 `analysis/LINT.md`）。消费端不得跨这些失效点持有借用视图。
+3. `FileQueryState` 持有五个独立单文件内存池：`ast_hir_arena`、`sema_arena`、`view_arena`、`expansion_arena` 与 `diag_arena`。`Database.updateFile` 在源码实际变更时调用 `invalidateAll`，五池中重置 `ast_hir_arena`、`sema_arena` 与 `view_arena` 三池并递增 `sema_generation`，清空 `expanded_version` 但保留 `expansion_arena` 与 `diag_arena` 两池及展开记录；`invalidateSemaAndView` 只重置 `sema_arena` 与 `view_arena`；`diag_arena` 在每次 `allDiagnostics` 开始时重置。
+   `Database.compactFile(file)` 把外部文件压缩为符号态：五池执行 `reset(.free_all)` 使 `queryCapacity() == 0`，清空全部 CST/HIR/解析/语义/诊断/展开字段并递增 `sema_generation`，销毁该文件的全部合成源，可重读文本经 `Source.releaseText` 释放；符号态只保留值字段 `SymbolSnapshot`（自有 arena）与 `TextFingerprint`。`Database.restoreFile` 校验文本指纹后恢复文本、释放快照与指纹、清理 `view_arena` 并重建展开。`compactFile` 与 `restoreFile` 均使此前取得的 `syntaxRoot`/`lower`/`resolve`/`typeViewOf`/`allDiagnostics` 借用结果失效；`filePath` 借用的路径切片在移除文件前有效。
+   `parse_diagnostics` 只保存普通词法/语法错误，解析期 lint 诊断单独保存于 `lint_parse_diagnostics`（两者均分配于 `ast_hir_arena`），缓存记录产生 lint 诊断时的 `Bridge.ctx`：未挂载桥接时返回空 lint 解析诊断，挂载/卸载/更换桥接后下一次 `parse` 仅重算或清空 `lint_parse_diagnostics`，不重建语法树、语义层或展开记录。lint 缓存已移出 `FileQueryState` 与 `PackageState`，由 `lint.Session` 的 `FileLintCache`/`PackageLintState` 持有（见 `analysis/LINT.md`）。消费端不得跨这些失效点持有借用视图。
 4. 显式传入 `alloc` 的聚合查询（`references`、`referencesWithKind`、`completionsAt`、`allDiagnostics`、`ScopeView.collectVisibleSymbols`）返回的外层切片由调用者使用传入的 `alloc` 释放，元素内部文本与诊断消息借用自对应阶段内存池。`references` 与 `referencesWithKind` 经同一遍历实现产出结果，前者按 `(file, range)` 去重、后者按 `(file, range, kind)` 去重并保留引用性质。`allDiagnostics` 在挂载 lint 桥接时经 `Database.lintFileDiagnostics(file)` 触发单文件 lint 诊断查询（必要时由 `lint.Session` 运行包内全部工作区文件与合成源的 `.decl` 至 `.flow` lint 阶段），返回结果包含 `.linter` 来源诊断并按 `(id, message, file, range, origin)` 去重：`id` 与 `message` 存为内容切片并用 `std.mem.eql` 比较（不因哈希碰撞误删），调用点 lint 诊断与合成源映射出的 lint 诊断归入同一 `.lint_call_site` 来源组参与去重；合成源 lint 诊断经 `mapToOriginExact` 严格映射回调用点，无法精确映射时丢弃，非 lint 合成源诊断映射失败时退回展开记录的根源调用区间。
    `Database.lint_bridge` 为可选桥接字段（`?lint_bridge.Bridge`），由挂载方（`lint.Session.attach()` 或测试）写入，`Database.deinit` 与 `lint.Session.detach()` 清除；`Database.parse` 在挂载时经 `bridge.parseHook` 获取 `frontend.LintHook`（回调分配使用独立临时池，结果深拷贝进 `ast_hir_arena`），`lintFileDiagnostics`/`lintQuickFix` 转发查询与修复。缓存失效通知统一经 `notifyLintInvalidateFile`/`notifyLintForgetFile`/`notifyLintInvalidatePackage`/`notifyLintInvalidateAll`：`notifyLintInvalidateFile` 除写路径与 `gcTypes` 外也会在 `Database.parse`（源码版本变化）与 `typeCheckItem`（`sema_arena` 阈值重置）中触发；`notifyLintForgetFile` 由 `removeFile` 与 `ExpansionStore` 合成源销毁统一调用；`notifyLintInvalidatePackage` 跳过预编译包（与 `invalidatePackageDecls` 一致）；`notifyLintInvalidateAll` 用于 `gcTypes` 与 `deinit`。回调禁止重入同一文件的 `parse`/`allDiagnostics`（重入守卫返回 `error.ReentrantQuery`）或重置调用方 `diag_arena`。
 5. `Database.quickFix` 返回的外层切片、每个方案的 `description`、编辑切片与每个 `new_text` 都由调用方传入的 `alloc` 分配，调用者按 `description`、`edit.new_text`、编辑切片、外层切片的次序逐层释放；修复计算中间只借用驻留池与阶段内存池，不向 `view_arena` 追加。
@@ -147,5 +150,18 @@ cjcj 方言的 `cjcj/cffi:1.0` 同样通过 `feature_set` 门控：启用后 `@C
 
 `Database` 提供两套位置转换接口，直接转发到 `common.Source`：
 
-- `positionOf` / `offsetOf`：列以 UTF-8 字节计。
-- `encodedPositionOf` / `offsetOfEncoded` / `encodedLineLength`：列以 `common.Encoding` 指定的单位计（`utf8` 或 `utf16`），供 LSP 边界使用。UTF-16 换算表在首次调用时按需构建，编辑之后下一次调用重建，纯 ASCII 文本不分配表条目。
+- `positionOf` / `offsetOf`：列以 UTF-8 字节计；被查询文件处于符号态时返回 `error.FileCompacted`。
+- `encodedPositionOf` / `offsetOfEncoded` / `encodedLineLength`：列以 `common.Encoding` 指定的单位计（`utf8` 或 `utf16`），供 LSP 边界使用。UTF-16 换算表在首次调用时按需构建，编辑之后下一次调用重建，纯 ASCII 文本不分配表条目；被查询文件处于符号态时返回 `error.FileCompacted`。
+
+## 文件存储态与符号压缩
+
+外部文件（`FileKind.external`）可以经 `Database.compactFile(file)` 进入符号态（`Residence.symbol_only`）：
+
+- `Database.compactFile(file) PlatformError!void`：要求文件类型为 external 且文本驻留；全部可失败步骤（展开准备、包状态与解析、快照、文本指纹、合成源后代预收集与槽位预留）在提交阶段之前完成，提交阶段不分配。成功返回时五池容量为 0、派生字段为空，`fileStorageState` 返回 `.symbol_only`；`extra.reloadable && path != null` 时文本被释放，否则保留驻留文本。已处于符号态时幂等成功；包状态已销毁且同包存在符号态文件时返回 `error.FileCompacted`；异常底层组合（`.full` 且文本已释放）返回 `error.ContentReleased`。
+- `Database.restoreFile(file, text) PlatformError!void`：要求文件类型为 external。符号态且文本已释放时需传入匹配长度与 128 位双路 Wyhash 的原文，否则返回 `error.ContentReleased` 或 `error.ContentMismatch`；虚拟文件（文本驻留）可使用 `null` 恢复。恢复成功后释放快照与指纹、清理 `view_arena`、调用 `ensureExpansions` 重建展开；重建失败时保持 `.full` 且文本驻留，可通过再次 `restoreFile(file, null)` 重试。完整态重复恢复为幂等校验。
+- `Database.openForEdit(file) PlatformError!void`：view/expansion 返回 `error.ReadOnlyFile`；workspace 幂等成功；external 文本驻留（含虚拟符号态，先内部恢复完整态）单向转为 workspace；文本已释放返回 `error.ContentReleased`；转换后不可再压缩。
+- `Database.fileStorageState(file) PlatformError!FileStorageState`：返回 `{ residence, text_resident }`。`Database.filePath(file) PlatformError!?[]const u8`：返回借用路径切片，view/expansion/无路径工作区为 `null`。
+- 文本释放与恢复的底层原语位于 `common.Source`：`releaseText`、`restoreText`、`isTextResident`；两者均递增 `File.version`。
+- 符号态查询边界：`parse`/`lower`/`resolve`/`declCheck`/`typeCheckItem`/`syntaxRoot`/`greenToHir`/`fileContent`/六个位置与行号入口/`allDiagnostics`/`lintFileDiagnostics`/`quickFix`/`symbolAt`/`scopeAt`/`completionsAt` 对符号态文件返回 `error.FileCompacted`；`packageOfFile`、`fileStorageState`、`filePath` 走快照；存活 `PackageState` 的符号查询（`getDef`、`nominalHeaderOf`、`typeAliasHeaderOf`、`callableHeaderSig`、`propTypeOf`、`typeDocOf`、`nominalModel`、`refreshMacroDefId`、`resolveDefLocation`、`typeViewOf`）保持可用；`returnTypeOf`/`varTypeOf` 的省略类型推导在符号态返回 `error.FileCompacted`。包状态被销毁后，含符号态文件的包调用 `packageState` 返回 `error.FileCompacted`，下游包重建遇到该错误时向上传播。
+- 快照 `SymbolSnapshot` 自有 `arena` 保存公开符号摘要、全部本文件声明的定义名位置、活跃顶层宏名、`@Annotation` 类名与注解别名目标；不保存 `TypeId`，不引用五池、文本或 `PackageState.arena`。同包宏名与注解类名收集器读取符号态文件的快照贡献，不触发 `lower`。
+- 内存所有权的补充：`FileQueryState.snapshot` 为值字段，`FileQueryState.deinit` 调用其 `arena.deinit()`；`TextFingerprint` 为纯值；`SymbolSnapshot.locations` 在 `mapToOrigin` 失败且源文件不是本文件时跳过条目，避免保存指向已销毁合成源的 `FileId`。

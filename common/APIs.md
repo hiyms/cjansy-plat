@@ -406,6 +406,10 @@ pub inline fn requiredFeature(name: []const u8) ?features.Feature;
 pub const Error = std.mem.Allocator.Error || error{
     InvalidFileId,
     ReadOnlyFile,
+    /// 操作不适用于当前文件类型或文本状态。
+    InvalidFileKind,
+    /// 文本已经释放，需要先通过 `restoreText` 恢复。
+    ContentReleased,
     InvalidRange,
     OverlappingEdits,
     InvalidPosition,
@@ -547,16 +551,16 @@ UTF-16 换算使用 `LineIndex` 内按需构建的非 ASCII 码点表：首次�
 
 ### 文件元信息与 `File`
 
-- `FileKind = enum { workspace, external, expansion, view }`：标识文件是否可编辑。`workspace` 允许应用 Edit；`external` 内容冻结；`expansion` 是宏展开产物构成的合成源，禁止编辑且不关联磁盘路径；`view` 是预编译声明视图，无磁盘路径、只读且不参与包归属。
+- `FileKind = enum { workspace, external, expansion, view }`：标识文件是否可编辑。`workspace` 允许应用 Edit；`external` 内容只读且可单向转为工作区文件；`expansion` 是宏展开产物构成的合成源，禁止编辑且不关联磁盘路径；`view` 是预编译声明视图，无磁盘路径、只读且不参与包归属。
 - `ExpansionOrigin`：`{ file: FileId, call_range: TextRange, macro_name: []const u8, expansion_id: u32 }`，描述合成源的来源：调用点文件、根调用区间、宏全名与同一调用点文件内的展开序号。`macro_name` 由 `Source.addExpansion` 深拷贝进文件的 `arena`。
 - `FileType = enum { Source, Header }`：标识源码文件或索引文件。
 - `PackageNameConstraint`：`{ org: ?[]const u8 = null, root_package: []const u8, sub_package: ?[][]const u8 = null }`，提供 `clone(gpa)` 与 `deinit(gpa)`。
-- `FileExtraInfo`：`{ requirePackageName: ?PackageNameConstraint = null, features: std.StringHashMapUnmanaged(bool) = .empty, typ: FileType = .Source }`，提供 `clone(gpa)` 与 `deinit(gpa)`。
-- `File`：由 `Source` 独占持有，公开字段含 `kind`、`origin`、`path`、`extra`、`version`、`line_index`、`arena` 与 `contract_arena`。两个内存池都是 `std.heap.ArenaAllocator`，创建文件时建立，随文件的删除或 `Source.deinit` 整体释放，编辑不会清空。`origin` 仅合成源非空。
+- `FileExtraInfo`：`{ requirePackageName: ?PackageNameConstraint = null, features: std.StringHashMapUnmanaged(bool) = .empty, typ: FileType = .Source, reloadable: bool = false }`，提供 `clone(gpa)` 与 `deinit(gpa)`。`reloadable` 只对 `FileKind.external` 有效，其他文件类型在创建时强制为 `false`。
+- `File`：由 `Source` 独占持有，公开字段含 `kind`、`origin`、`path`、`extra`、`text`、`text_released`、`version`、`line_index`、`arena` 与 `contract_arena`。两个内存池都是 `std.heap.ArenaAllocator`，创建文件时建立，随文件的删除或 `Source.deinit` 整体释放，编辑不会清空。`origin` 仅合成源非空。`text_released` 为真时 `text` 与 `line_index` 为空状态。`version` 在成功编辑、释放文本与恢复文本时递增。
 
 | 签名 | 说明 |
 | :--- | :--- |
-| `pub fn content(self: *const File) []const u8` | 当前文本切片，在下次编辑前有效。 |
+| `pub fn content(self: *const File) []const u8` | 当前文本切片，在下次编辑、释放或恢复前有效；文本已释放时返回空切片，带错误检查的读取入口是 `Source.content`。 |
 | `pub fn allocator(self: *File) std.mem.Allocator` | 从 `arena` 分配，供文件内部使用；分配的内容随文件释放。返回的分配器句柄持有指向当前 `File` 的指针，`Source` 新建文件导致槽位数组重新分配后失效，继续分配须重新从 `Source.get` 获取。 |
 | `pub fn contractAlloc(self: *File, comptime T: type, n: usize) std.mem.Allocator.Error![]T` | 从 `contract_arena` 申请一次填充的空间，填充完成后只作为只读数据使用。 |
 | `pub fn contractDupe(self: *File, comptime T: type, values: []const T) std.mem.Allocator.Error![]const T` | 把已有数据复制进 `contract_arena` 并返回只读切片。 |
@@ -576,25 +580,29 @@ UTF-16 换算使用 `LineIndex` 内按需构建的非 ASCII 码点表：首次�
 | `pub fn count(self: *const Source) usize` | 返回当前存活文件数。 |
 | `pub fn iterator(self: *Source) Iterator` | 返回跳过空槽位的存活文件迭代器（`Iterator.next()` 返回 `?Item{ .id, .file }`）；迭代期间不得增删文件。 |
 | `pub fn addWorkspace(self: *Source, path: ?[]const u8, text: []const u8, extra: FileExtraInfo) Error!FileId` | 创建可编辑工作区文件；`path` 非空时须为未登记的绝对路径。 |
-| `pub fn addExternal(self: *Source, path: []const u8, text: []const u8, extra: FileExtraInfo) Error!FileId` | 创建只读外部文件。 |
+| `pub fn addExternal(self: *Source, path: []const u8, text: []const u8, extra: FileExtraInfo) Error!FileId` | 创建只读外部文件；`extra.reloadable` 为真时允许释放与恢复文本。 |
 | `pub fn addExpansion(self: *Source, text: []const u8, origin: ExpansionOrigin, extra: FileExtraInfo) Error!FileId` | 登记宏展开产物构成的合成源；不进入路径索引，`origin.macro_name` 与 `extra` 都被深拷贝进文件 `arena`（产物声明因此继承调用点的 `FileType`）。 |
 | `pub fn addReadOnlyView(self: *Source, text: []const u8, extra: FileExtraInfo) Error!FileId` | 登记只读声明视图文件（`FileKind.view`）：无磁盘路径、内容复制一份、不可编辑，`extra` 被深拷贝。 |
 | `pub fn expansionOrigin(self: *Source, id: FileId) ?ExpansionOrigin` | 返回合成源的来源记录；不是合成源或句柄无效时返回 `null`。 |
-| `pub fn loadExternal(self: *Source, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, extra: FileExtraInfo) !FileId` | 规范化路径并从磁盘载入外部文件；同一路径已登记时幂等返回既有 `FileId`。 |
+| `pub fn loadExternal(self: *Source, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, extra: FileExtraInfo) !FileId` | 规范化路径并从磁盘载入外部文件；同一路径已登记且文本驻留时幂等返回既有 `FileId`；已释放文本时返回 `error.ContentReleased`。 |
 | `pub fn remove(self: *Source, id: FileId) Error!void` | 删除文件并递增槽位代次，不触碰磁盘。 |
-| `pub fn content(self: *Source, id: FileId) Error![]const u8` | 获取文件当前文本切片（下次 `applyEdits` 前有效）。 |
-| `pub fn openForEdit(self: *Source, id: FileId) Error!void` | 将外部文件切换为可编辑工作区文件；合成源与预编译声明视图文件返回 `error.ReadOnlyFile`。 |
-| `pub fn freeze(self: *Source, id: FileId) Error!void` | 将工作区文件冻结为只读外部文件；合成源与预编译声明视图文件保持原身份不变。 |
+| `pub fn reserveFreeSlots(self: *Source, slot_count: usize) Error!void` | 为后续 `removeReserved` 调用预留空闲槽位容量。 |
+| `pub fn removeReserved(self: *Source, id: FileId) void` | 在已预留槽位容量且句柄有效的前提下移除文件，不执行分配。 |
+| `pub fn content(self: *Source, id: FileId) Error![]const u8` | 获取文件当前文本切片（下次 `applyEdits`、`releaseText` 或 `restoreText` 前有效）；文本已释放时返回 `error.ContentReleased`。 |
+| `pub fn releaseText(self: *Source, id: FileId) Error!void` | 释放可重读外部文件的文本与行号缓存；文件类型、`reloadable` 或路径不满足时返回 `error.InvalidFileKind`，已释放时幂等返回。 |
+| `pub fn restoreText(self: *Source, id: FileId, text: []const u8) Error!void` | 把文本复制进已释放文本的外部文件并递增版本号；非外部文件或未释放状态返回 `error.InvalidFileKind`，超过 `u32` 偏移上限返回 `error.TooLarge`。 |
+| `pub fn isTextResident(self: *Source, id: FileId) Error!bool` | 查询文本当前是否驻留。 |
+| `pub fn openForEdit(self: *Source, id: FileId) Error!void` | 将外部文件单向切换为可编辑工作区文件；合成源与预编译声明视图文件返回 `error.ReadOnlyFile`，文本已释放返回 `error.ContentReleased`。 |
 | `pub fn applyEdit(self: *Source, id: FileId, edit: Edit) Error!void` | 应用单条内存编辑。 |
 | `pub fn applyEdits(self: *Source, id: FileId, edits: []const Edit) Error!void` | 批量应用按 `start` 升序且不重叠的编辑（失败时原子回滚），成功后递增 `version` 并使受影响行索引失效。 |
-| `pub fn lineCount(self: *Source, id: FileId) Error!u32` | 查询文件总行数。 |
-| `pub fn lineOf(self: *Source, id: FileId, offset: u32) Error!u32` | 查询字节位置所在行号。 |
-| `pub fn positionOf(self: *Source, id: FileId, offset: u32) Error!Position` | 查询字节位置对应的行列，列按字节计。 |
-| `pub fn offsetOf(self: *Source, id: FileId, pos: Position) Error!u32` | 查询字节列对应的字节位置。 |
-| `pub fn encodedPositionOf(self: *Source, id: FileId, encoding: Encoding, offset: u32) Error!EncodedPosition` | 查询字节位置在指定编码下的行列。 |
-| `pub fn offsetOfEncoded(self: *Source, id: FileId, encoding: Encoding, pos: EncodedPosition) Error!u32` | 查询指定编码的行列对应的字节位置。 |
-| `pub fn encodedLineLength(self: *Source, id: FileId, encoding: Encoding, line: u32) Error!u32` | 查询指定行的列数，不含末尾换行符。 |
-| `pub fn lineRange(self: *Source, id: FileId, line: u32) Error!TextRange` | 查询指定行的半开字节区间。 |
+| `pub fn lineCount(self: *Source, id: FileId) Error!u32` | 查询文件总行数；文本已释放时返回 `error.ContentReleased`。 |
+| `pub fn lineOf(self: *Source, id: FileId, offset: u32) Error!u32` | 查询字节位置所在行号；文本已释放时返回 `error.ContentReleased`。 |
+| `pub fn positionOf(self: *Source, id: FileId, offset: u32) Error!Position` | 查询字节位置对应的行列，列按字节计；文本已释放时返回 `error.ContentReleased`。 |
+| `pub fn offsetOf(self: *Source, id: FileId, pos: Position) Error!u32` | 查询字节列对应的字节位置；文本已释放时返回 `error.ContentReleased`。 |
+| `pub fn encodedPositionOf(self: *Source, id: FileId, encoding: Encoding, offset: u32) Error!EncodedPosition` | 查询字节位置在指定编码下的行列；文本已释放时返回 `error.ContentReleased`。 |
+| `pub fn offsetOfEncoded(self: *Source, id: FileId, encoding: Encoding, pos: EncodedPosition) Error!u32` | 查询指定编码的行列对应的字节位置；文本已释放时返回 `error.ContentReleased`。 |
+| `pub fn encodedLineLength(self: *Source, id: FileId, encoding: Encoding, line: u32) Error!u32` | 查询指定行的列数，不含末尾换行符；文本已释放时返回 `error.ContentReleased`。 |
+| `pub fn lineRange(self: *Source, id: FileId, line: u32) Error!TextRange` | 查询指定行的半开字节区间；文本已释放时返回 `error.ContentReleased`。 |
 
 ---
 

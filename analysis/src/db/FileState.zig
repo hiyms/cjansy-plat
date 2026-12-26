@@ -12,6 +12,7 @@ const scope_mod = @import("../resolve/scope.zig");
 const checker_mod = @import("../typeck/checker.zig");
 const expansion_mod = @import("../macro/Expansion.zig");
 const preload_format = @import("../preload/Format.zig");
+const compact_state = @import("CompactState.zig");
 
 const PackageId = ids.PackageId;
 const FileResolveData = scope_mod.FileResolveData;
@@ -37,7 +38,17 @@ pub const PlatformError =
         /// 连续重入同一文件的 `parse` 或 `allDiagnostics`（例如外部 lint 回调内再次查询同一文件）。
         /// 重入会破坏调用方正在借用的文件状态或 `diag_arena`，因此被显式拒绝。
         ReentrantQuery,
+        /// 文件已压缩为符号态，请求依赖 CST/HIR/文本或已销毁包状态的查询。
+        FileCompacted,
+        /// 恢复文本与压缩时记录的文本指纹不一致。
+        ContentMismatch,
     };
+
+/// 文件存储态公开视图。
+pub const FileStorageState = struct {
+    residence: compact_state.Residence,
+    text_resident: bool,
+};
 
 /// 单次宏调用名的解析结果。
 ///
@@ -913,6 +924,12 @@ pub const FileQueryState = struct {
     resolve_data: ?*const FileResolveData = null,
     /// 长度等于 `lowered.lowered_items.len`，按 `ItemId.index()` 懒加载填充。
     item_typeck: []?*const ItemTypeckData = &.{},
+    /// 当前存储态；只有 external 文件可进入 `.symbol_only`。
+    residence: compact_state.Residence = .full,
+    /// 符号态快照；仅在 `.symbol_only` 下非空。
+    snapshot: ?compact_state.SymbolSnapshot = null,
+    /// 文本一致性指纹；压缩时记录，恢复成功后清除。
+    text_fingerprint: ?compact_state.TextFingerprint = null,
     /// 跨文件 `inferred_deps` 导致局部声明项失效重算的累计次数；超过阈值时触发整文件 `sema_arena` 重置以控制内存水位。
     sema_recheck_count: u32 = 0,
     /// `sema_arena` 的重置世代号：`invalidateAll` 与 `invalidateSemaAndView` 各自增一次。
@@ -933,8 +950,11 @@ pub const FileQueryState = struct {
         };
     }
 
-    /// 释放全部单文件内存池。
+    /// 释放符号态快照与全部单文件内存池。
     pub fn deinit(self: *FileQueryState) void {
+        if (self.snapshot) |*snap| snap.deinit();
+        self.snapshot = null;
+        self.text_fingerprint = null;
         self.diag_arena.deinit();
         self.expansion_arena.deinit();
         self.view_arena.deinit();

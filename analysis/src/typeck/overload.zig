@@ -1827,9 +1827,15 @@ pub fn findEnumSugarCandidates(
     while (enum_imp_it.next()) |entries| {
         for (entries.*) |exp| {
             const enum_def = (try db.enumDeclOf(exp.def)) orelse continue;
-            const enum_entry = db.getDef(enum_def) catch continue;
+            const enum_entry = db.getDef(enum_def) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             for (enum_entry.members) |m_def| {
-                const me = db.getDef(m_def) catch continue;
+                const me = db.getDef(m_def) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 if (me.kind != .enum_variant or me.name != name) continue;
                 if (try matchEnumCtorArity(db, m_def, arg_count, type_arg_count)) {
                     try imported_hits.append(alloc, m_def);
@@ -1840,7 +1846,10 @@ pub fn findEnumSugarCandidates(
 
     // 4. 通配符导入包（含 std.core 的 Some/None）
     for (rd.glob_import_pkgs) |gp| {
-        const ps = db.packageState(gp) catch continue;
+        const ps = db.packageState(gp) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         if (ps.enum_ctors.get(name)) |ctors| {
             for (ctors) |cdef| {
                 if (try matchEnumCtorArity(db, cdef, arg_count, type_arg_count)) {
@@ -1913,13 +1922,22 @@ pub fn findEnumSugarCandidates(
 
 /// 校验枚举构造器是否匹配期望的实参个数（无参枚举构造器 `arg_count == null` 或 `0`）。
 fn matchEnumCtorArity(db: *db_mod.Database, cdef: DefId, arg_count: ?usize, type_arg_count: ?usize) PlatformError!bool {
-    const ce = db.getDef(cdef) catch return false;
+    const ce = db.getDef(cdef) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
     if (type_arg_count) |need| {
         const owner = ce.owner orelse return false;
-        const nh = db.nominalHeaderOf(owner) catch return false;
+        const nh = db.nominalHeaderOf(owner) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => return false,
+        };
         if (nh.type_params.len != need) return false;
     }
-    const ps = db.packageState(cdef.pkg) catch return false;
+    const ps = db.packageState(cdef.pkg) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
     if (ps.callable_headers.get(cdef.idx)) |sig| {
         return if (arg_count) |n| sig.params.len == n else sig.params.len == 0;
     }

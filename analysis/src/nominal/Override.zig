@@ -103,7 +103,10 @@ fn checkExtendAgainstInterface(
     if (depth > 8) return;
     const data = db.types.get(iface_ty);
     if (data != .nominal) return;
-    const ips: *const PackageState = if (data.nominal.def.pkg == state.pkg_id) state else db.packageState(data.nominal.def.pkg) catch return;
+    const ips: *const PackageState = if (data.nominal.def.pkg == state.pkg_id) state else db.packageState(data.nominal.def.pkg) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return,
+    };
     const ie = ips.getDef(data.nominal.def.idx) orelse return;
     for (ie.members) |im_def| {
         const im = ips.getDef(im_def.idx) orelse continue;

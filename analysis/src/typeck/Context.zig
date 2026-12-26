@@ -245,13 +245,22 @@ pub fn isOpenOrAbstractClass(db: *Database, owner_def: DefId) PlatformError!bool
 
 /// 判定给定成员定义是否属于 `owner_def` 或其继承祖先链（类/接口/被扩展目标）。
 pub fn isMemberOfOrInheritedBy(db: *Database, owner_def: DefId, member_def: DefId) PlatformError!bool {
-    const member_entry = db.getDef(member_def) catch return false;
+    const member_entry = db.getDef(member_def) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
     const m_owner = member_entry.owner orelse return false;
     if (DefId.eql(m_owner, owner_def)) return true;
 
-    const owner_entry = db.getDef(owner_def) catch return false;
+    const owner_entry = db.getDef(owner_def) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
     if (owner_entry.kind == .extend_) {
-        const ps = db.packageState(owner_def.pkg) catch return false;
+        const ps = db.packageState(owner_def.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => return false,
+        };
         if (ps.findExtend(owner_def)) |ext| {
             if (ext.target_kind == .nominal and DefId.eql(ext.target_kind.nominal, m_owner)) return true;
         }

@@ -1198,7 +1198,10 @@ pub const ItemChecker = struct {
             }
         }
         const ret = try self.db.returnTypeOf(def_id);
-        const ps = self.db.packageState(def_id.pkg) catch return ret;
+        const ps = self.db.packageState(def_id.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => return ret,
+        };
         if (ps.callable_headers.get(def_id.idx)) |sig| {
             if (sig.explicit_ret == null) {
                 try self.inferred_deps.append(self.arena, .{
@@ -1224,7 +1227,10 @@ pub const ItemChecker = struct {
             }
         }
         const ty = try self.db.varTypeOf(def_id);
-        const ps = self.db.packageState(def_id.pkg) catch return ty;
+        const ps = self.db.packageState(def_id.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => return ty,
+        };
         if (!ps.explicit_var_types.contains(def_id.idx)) {
             try self.inferred_deps.append(self.arena, .{
                 .def = def_id,
@@ -2523,7 +2529,10 @@ pub const ItemChecker = struct {
         };
         const item = target_item orelse return;
         const body = item.func.body orelse return;
-        const fn_ps = self.db.packageState(fn_def.pkg) catch return;
+        const fn_ps = self.db.packageState(fn_def.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => return,
+        };
         for (body.stmts) |st| {
             if (st != .binding) continue;
             var seg_name: ?[]const u8 = null;
@@ -2588,7 +2597,10 @@ pub const ItemChecker = struct {
         const data = db.types.get(ty);
         if (data != .nominal) return;
         const nom = data.nominal;
-        const ps = if (nom.def.pkg == self.pkg_state.pkg_id) self.pkg_state else db.packageState(nom.def.pkg) catch return;
+        const ps = if (nom.def.pkg == self.pkg_state.pkg_id) self.pkg_state else db.packageState(nom.def.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => return,
+        };
         const entry = ps.getDef(nom.def.idx) orelse return;
         const nh = ps.nominal_headers.get(nom.def.idx) orelse return;
         const targs = db.types.getList(nom.args);
@@ -2668,7 +2680,10 @@ pub const ItemChecker = struct {
             if (st_data != .nominal) continue;
             const st_entry = db.getDef(st_data.nominal.def) catch continue;
             if (st_entry.kind == .interface_ and depth == 0) {
-                const ips = if (st_data.nominal.def.pkg == self.pkg_state.pkg_id) self.pkg_state else db.packageState(st_data.nominal.def.pkg) catch continue;
+                const ips = if (st_data.nominal.def.pkg == self.pkg_state.pkg_id) self.pkg_state else db.packageState(st_data.nominal.def.pkg) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 const inh = ips.nominal_headers.get(st_data.nominal.def.idx) orelse continue;
                 const inst_args = db.types.getList(st_data.nominal.args);
                 const sym_data = db.types.get(st_ty);
@@ -4280,9 +4295,12 @@ pub const ItemChecker = struct {
             if (sym == .pkg and p.segments.len >= 2) {
                 const seg1 = p.segments[1];
                 const seg1_id = try db.strings.intern(seg1.name.text);
-                const ps = db.packageState(sym.pkg) catch {
-                    try self.emitDiag(seg1.name.range, .err, "无法解析目标包中的符号");
-                    return TypeInterner.err_ty;
+                const ps = db.packageState(sym.pkg) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => {
+                        try self.emitDiag(seg1.name.range, .err, "无法解析目标包中的符号");
+                        return TypeInterner.err_ty;
+                    },
                 };
                 const exps = ps.lookupTop(seg1_id);
                 if (exps.len == 0) {

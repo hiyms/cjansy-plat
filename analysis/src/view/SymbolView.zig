@@ -99,7 +99,10 @@ pub fn buildTypeView(
     if (alias_def) |ad| {
         if (db.typeAliasHeaderOf(ad)) |tah| {
             if (tah.doc) |d_id| doc = db.strings.get(d_id);
-        } else |_| {}
+        } else |err| switch (err) {
+            error.FileCompacted => return err,
+            else => {},
+        }
     }
     if (doc == null) {
         doc = try db.typeDocOf(ty);
@@ -131,7 +134,10 @@ fn writeType(db: *Database, alloc: std.mem.Allocator, buf: *std.ArrayListUnmanag
         .ideal_float => try buf.appendSlice(alloc, "IdealFloat"),
         .prim => |pk| try buf.appendSlice(alloc, pk.displayName()),
         .nominal => |n| {
-            const de = db.getDef(n.def) catch null;
+            const de = db.getDef(n.def) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => null,
+            };
             const name = if (de) |e| db.strings.get(e.name) else "<unknown>";
             try buf.appendSlice(alloc, name);
             const args = db.types.getList(n.args);
@@ -145,7 +151,7 @@ fn writeType(db: *Database, alloc: std.mem.Allocator, buf: *std.ArrayListUnmanag
             }
         },
         .type_param => |tp| {
-            const name = lookupTypeParamName(db, tp) orelse "T";
+            const name = (try lookupTypeParamName(db, tp)) orelse "T";
             try buf.appendSlice(alloc, name);
         },
         .class_this => try buf.appendSlice(alloc, "This"),
@@ -193,10 +199,13 @@ fn writeType(db: *Database, alloc: std.mem.Allocator, buf: *std.ArrayListUnmanag
 }
 
 /// 根据 `TypeParamRef` 查找对应泛型形参的原始名称；返回切片借用自 `StringInterner`。
-fn lookupTypeParamName(db: *Database, tp: ids.TypeParamRef) ?[]const u8 {
+fn lookupTypeParamName(db: *Database, tp: ids.TypeParamRef) PlatformError!?[]const u8 {
     switch (tp.owner) {
         .def => |d| {
-            const de = db.getDef(d) catch return null;
+            const de = db.getDef(d) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => return null,
+            };
             if (tp.index < de.type_param_names.len) {
                 return db.strings.get(de.type_param_names[tp.index]);
             }
@@ -291,7 +300,7 @@ pub fn buildFnSigView(
 
     const tp_names = try va.alloc([]const u8, sig.type_params.len);
     for (sig.type_params, 0..) |tp, i| {
-        tp_names[i] = lookupTypeParamName(db, tp) orelse "T";
+        tp_names[i] = (try lookupTypeParamName(db, tp)) orelse "T";
     }
 
     const p_views = try va.alloc(ParamView, sig.params.len);
@@ -402,7 +411,7 @@ pub fn buildSymbolView(db: *Database, query_file: common.FileId, target: SymbolR
             };
         },
         .type_param => |tp| {
-            const name = lookupTypeParamName(db, tp) orelse "T";
+            const name = (try lookupTypeParamName(db, tp)) orelse "T";
             const ty = try db.types.intern(.{ .type_param = tp });
             return .{
                 .target = target,
@@ -542,6 +551,31 @@ pub fn buildSymbolView(db: *Database, query_file: common.FileId, target: SymbolR
 /// 解析包级声明的精确定义位置（源码声明读取当前版本 `DefSourceInfo`，预编译声明调用 `preload_provider.materializeHeaderSource`）。
 pub fn resolveDefLocation(db: *Database, def_id: DefId, entry: *const pkg_state_mod.DefEntry) PlatformError!?Location {
     if (entry.source_file) |sf| {
+        if (db.file_states.get(sf)) |fs| {
+            if (fs.residence == .symbol_only) {
+                const snap = fs.snapshot orelse return error.FileCompacted;
+                for (snap.locations) |item| {
+                    if (DefId.eql(item.def, def_id)) {
+                        return .{ .file = item.loc.file, .range = item.loc.range };
+                    }
+                }
+                return null;
+            }
+        } else {
+            // 产物的 `source_file` 可能指向已随压缩销毁的合成源；此时从符号态快照位置索引中查找。
+            var it = db.file_states.valueIterator();
+            while (it.next()) |fs_ptr| {
+                const fs = fs_ptr.*;
+                if (fs.residence != .symbol_only) continue;
+                const snap = fs.snapshot orelse continue;
+                for (snap.locations) |item| {
+                    if (DefId.eql(item.def, def_id)) {
+                        return .{ .file = item.loc.file, .range = item.loc.range };
+                    }
+                }
+            }
+            return null;
+        }
         const rd = try db.resolve(sf);
         if (rd.def_source_infos.get(def_id)) |info| {
             // 产物声明的区间在合成源坐标系，对外统一映射回调用点区间。

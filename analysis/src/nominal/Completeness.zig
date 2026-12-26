@@ -154,7 +154,10 @@ fn collectInterfaceConcreteMembers(
     if (visited.contains(nom.def)) return;
     try visited.put(db.gpa, nom.def, {});
 
-    const ps = if (nom.def.pkg == state.pkg_id) state else db.packageState(nom.def.pkg) catch return;
+    const ps = if (nom.def.pkg == state.pkg_id) state else db.packageState(nom.def.pkg) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return,
+    };
     const entry = ps.getDef(nom.def.idx) orelse return;
     if (entry.kind != .interface_) return;
     const header = ps.nominal_headers.get(nom.def.idx);

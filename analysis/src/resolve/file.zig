@@ -527,7 +527,10 @@ const FileResolver = struct {
             const iface_nom = self.db.types.get(iface_ty).nominal;
             if (visited.contains(iface_nom.def)) continue;
             try visited.put(self.db.gpa, iface_nom.def, {});
-            const ps = self.db.packageState(iface_nom.def.pkg) catch continue;
+            const ps = self.db.packageState(iface_nom.def.pkg) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             const iface_entry = ps.getDef(iface_nom.def.idx) orelse continue;
             const header = ps.nominal_headers.get(iface_nom.def.idx);
             for (iface_entry.members) |m_def| {
@@ -581,8 +584,14 @@ const FileResolver = struct {
             if (exclude_ext) |ex| {
                 if (DefId.eql(ex, other_ext_def)) continue;
             }
-            const other_oe = self.db.getDef(other_ext_def) catch continue;
-            const other_ps = self.db.packageState(other_ext_def.pkg) catch continue;
+            const other_oe = self.db.getDef(other_ext_def) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
+            const other_ps = self.db.packageState(other_ext_def.pkg) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             const other_ext = (other_ps.findExtend(other_ext_def) orelse continue).*;
             if (!self.isExtendVisibleToFile(other_ext_def, other_ext)) continue;
             const view = self.importVisibilityView();
@@ -808,7 +817,10 @@ const FileResolver = struct {
         // 5. 当前文件通配符导入（含隐式 std.core，scope_level = -1）
         {
             for (self.glob_import_pkgs.items) |gp| {
-                const ps = self.db.packageState(gp) catch continue;
+                const ps = self.db.packageState(gp) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 const rel = self.db.pkg_interner.relation(self.pkg_state.pkg_id, gp);
                 for (ps.lookupTop(name_id)) |exp| {
                     if (!access_mod.isVisibleInRelation(exp.vis, rel)) continue;
@@ -1496,7 +1508,10 @@ pub fn isVisibleEnumCtorName(
         }
     }
     for (glob_import_pkgs) |gp| {
-        const ps = db.packageState(gp) catch continue;
+        const ps = db.packageState(gp) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         const rel = db.pkg_interner.relation(pkg_state.pkg_id, gp);
         const ctors = ps.enum_ctors.get(name_id) orelse continue;
         for (ctors) |ctor_def| {
@@ -1572,7 +1587,10 @@ pub fn resolveFile(db: *Database, file: common.FileId) PlatformError!*const File
         var seen: std.AutoHashMapUnmanaged(InternedId, SeenInfo) = .empty;
         defer seen.deinit(db.gpa);
         for (resolver.glob_import_pkgs.items) |gp| {
-            const gps = db.packageState(gp) catch continue;
+            const gps = db.packageState(gp) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             const rel = db.pkg_interner.relation(resolver.pkg_state.pkg_id, gp);
             var git = gps.top_exports.iterator();
             while (git.next()) |kv| {
@@ -2081,7 +2099,10 @@ pub const MacroResolver = struct {
             }
         }
         for (self.bindings.globs.items) |pkg| {
-            const ps = db.packageState(pkg) catch continue;
+            const ps = db.packageState(pkg) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             var it = ps.top_exports.iterator();
             while (it.next()) |kv| {
                 const exported = db.strings.get(kv.key_ptr.*);
@@ -2095,7 +2116,10 @@ pub const MacroResolver = struct {
             const alias = db.strings.get(kv.key_ptr.*);
             const pkg = kv.value_ptr.*;
             if (pkg == self.caller_pkg) continue;
-            const ps = db.packageState(pkg) catch continue;
+            const ps = db.packageState(pkg) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             var it = ps.top_exports.iterator();
             while (it.next()) |ekv| {
                 const exported = db.strings.get(ekv.key_ptr.*);
@@ -2118,7 +2142,10 @@ pub const MacroResolver = struct {
     ) PlatformError!void {
         _ = exported_name;
         const db = self.db;
-        const entry = db.getDef(def) catch return;
+        const entry = db.getDef(def) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => return,
+        };
         if (entry.kind != .macro_) return;
         const symbol_name = db.strings.get(entry.name);
         const package_name = try db.packageFullName(arena, def.pkg);
@@ -2303,7 +2330,10 @@ fn resolveCustomAnnotationDef(r: *FileResolver, path: []const common.Name) Platf
             }
         }
         for (r.glob_import_pkgs.items) |pkg| {
-            const ps = db.packageState(pkg) catch continue;
+            const ps = db.packageState(pkg) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             if (findAnnotationClassInState(db, ps, name)) |d| return d;
         }
         return null;
@@ -2315,7 +2345,10 @@ fn resolveCustomAnnotationDef(r: *FileResolver, path: []const common.Name) Platf
         const alias = try db.strings.intern(prefix[0].text);
         if (r.explicit_pkg_imports.get(alias)) |pkg| {
             try r.recordOcc(prefix[0].range, .{ .pkg = pkg }, .type_ref, null);
-            const ps = db.packageState(pkg) catch return null;
+            const ps = db.packageState(pkg) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => return null,
+            };
             return findAnnotationClassInState(db, ps, name);
         }
     }
@@ -2325,7 +2358,10 @@ fn resolveCustomAnnotationDef(r: *FileResolver, path: []const common.Name) Platf
         try segs.append(db.gpa, try db.strings.intern(seg.text));
     }
     if (package_mod.resolveImportPackage(db, null, segs.items)) |pkg| {
-        const ps = db.packageState(pkg) catch return null;
+        const ps = db.packageState(pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => return null,
+        };
         return findAnnotationClassInState(db, ps, name);
     }
     return null;
@@ -2414,7 +2450,10 @@ fn buildVisibleExtendIndex(r: *FileResolver) PlatformError!void {
 
     var p_it = candidate_pkgs.keyIterator();
     while (p_it.next()) |p_ptr| {
-        const ps = r.db.packageState(p_ptr.*) catch continue;
+        const ps = r.db.packageState(p_ptr.*) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         const is_same = p_ptr.* == r.pkg_state.pkg_id;
         for (ps.extends) |ext| {
             // std.core 对包外可见类型的直接扩展默认导出（构建 std.core 时 KnownDefs 尚未绑定，is_exported 会偏低）

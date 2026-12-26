@@ -363,7 +363,10 @@ pub fn collectDirectSupertypes(
     var out: std.ArrayListUnmanaged(TypeId) = .empty;
     errdefer out.deinit(alloc);
 
-    const resolve_data = db.resolve(file) catch null;
+    const resolve_data = db.resolve(file) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => null,
+    };
     switch (db.types.get(ty)) {
         .nominal => |nom| {
             if (db.nominalHeaderOf(nom.def)) |nh| {
@@ -372,12 +375,18 @@ pub fn collectDirectSupertypes(
                     const inst = try substituteNominalParams(db, st, nh.type_params, args);
                     try out.append(alloc, inst);
                 }
-            } else |_| {}
+            } else |err| switch (err) {
+                error.FileCompacted => return err,
+                else => {},
+            }
 
             if (resolve_data) |rd| {
                 const exts = rd.visible_extends.getForNominal(nom.def);
                 for (exts) |ext_def| {
-                    const ext_pkg = db.packageState(ext_def.pkg) catch continue;
+                    const ext_pkg = db.packageState(ext_def.pkg) catch |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => continue,
+                    };
                     const rel = db.pkg_interner.relation(rd.pkg_id, ext_def.pkg);
                     const ext = ext_pkg.findExtend(ext_def) orelse continue;
                     if (rel != .same_package) {
@@ -398,7 +407,10 @@ pub fn collectDirectSupertypes(
             if (resolve_data) |rd| {
                 const exts = rd.visible_extends.getForPrim(p);
                 for (exts) |ext_def| {
-                    const ext_pkg = db.packageState(ext_def.pkg) catch continue;
+                    const ext_pkg = db.packageState(ext_def.pkg) catch |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => continue,
+                    };
                     const rel = db.pkg_interner.relation(rd.pkg_id, ext_def.pkg);
                     const ext = ext_pkg.findExtend(ext_def) orelse continue;
                     if (rel != .same_package) {
@@ -423,7 +435,10 @@ pub fn collectDirectSupertypes(
             if (resolve_data) |rd| {
                 const exts = rd.visible_extends.getForBuiltin(target);
                 for (exts) |ext_def| {
-                    const ext_pkg = db.packageState(ext_def.pkg) catch continue;
+                    const ext_pkg = db.packageState(ext_def.pkg) catch |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => continue,
+                    };
                     const rel = db.pkg_interner.relation(rd.pkg_id, ext_def.pkg);
                     const ext = ext_pkg.findExtend(ext_def) orelse continue;
                     if (rel != .same_package) {

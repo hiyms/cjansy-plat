@@ -389,7 +389,10 @@ fn getOrBuildModel(
     if (def.pkg == state.pkg_id) {
         return buildOne(db, state, def.idx, building);
     }
-    const other_ps = db.packageState(def.pkg) catch return null;
+    const other_ps = db.packageState(def.pkg) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return null,
+    };
     if (other_ps.nominal_models.get(def.idx)) |m| return m;
     // 预编译包没有提前构建 nominal_models 时，现场只读收集其声明成员视图
     const a = state.arena.allocator();
@@ -960,7 +963,10 @@ fn checkExtendShadows(
             .nominal => |d| d,
             else => continue,
         };
-        const target_ps: *const PackageState = if (target_def.pkg == state.pkg_id) state else db.packageState(target_def.pkg) catch continue;
+        const target_ps: *const PackageState = if (target_def.pkg == state.pkg_id) state else db.packageState(target_def.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         const target_model = target_ps.nominal_models.get(target_def.idx);
         const target_tps: []const ids.TypeParamRef = if (target_ps.nominal_headers.get(target_def.idx)) |nh| nh.type_params else &.{};
         const target_args: []const TypeId = switch (db.types.get(ext.target_ty)) {
@@ -1051,7 +1057,10 @@ fn checkExtendShadowAgainstInterfaces(
             else => continue,
         };
         const ext_entry = state.getDef(ext.def.idx) orelse continue;
-        const target_ps = if (target_def.pkg == state.pkg_id) state else db.packageState(target_def.pkg) catch null;
+        const target_ps = if (target_def.pkg == state.pkg_id) state else db.packageState(target_def.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => null,
+        };
         for (ext_entry.members) |m_def| {
             const m_entry = state.getDef(m_def.idx) orelse continue;
             if (m_entry.kind != .method and m_entry.kind != .prop) continue;
@@ -1062,7 +1071,10 @@ fn checkExtendShadowAgainstInterfaces(
                     for (hdr.supertypes) |st_ty| {
                         const st_data = db.types.get(st_ty);
                         if (st_data != .nominal) continue;
-                        const ips = if (st_data.nominal.def.pkg == state.pkg_id) state else db.packageState(st_data.nominal.def.pkg) catch continue;
+                        const ips = if (st_data.nominal.def.pkg == state.pkg_id) state else db.packageState(st_data.nominal.def.pkg) catch |err| switch (err) {
+                            error.FileCompacted => return err,
+                            else => continue,
+                        };
                         const ientry = ips.getDef(st_data.nominal.def.idx) orelse continue;
                         if (ientry.kind != .interface_) continue;
                         for (ientry.members) |im_def| {
@@ -1086,7 +1098,10 @@ fn checkExtendShadowAgainstInterfaces(
                     for (other.implemented_interfaces) |iface_ty| {
                         const d = db.types.get(iface_ty);
                         if (d != .nominal) continue;
-                        const ips = if (d.nominal.def.pkg == state.pkg_id) state else db.packageState(d.nominal.def.pkg) catch continue;
+                        const ips = if (d.nominal.def.pkg == state.pkg_id) state else db.packageState(d.nominal.def.pkg) catch |err| switch (err) {
+                            error.FileCompacted => return err,
+                            else => continue,
+                        };
                         const ientry = ips.getDef(d.nominal.def.idx) orelse continue;
                         for (ientry.members) |im_def| {
                             const im = ips.getDef(im_def.idx) orelse continue;
@@ -1176,12 +1191,18 @@ fn checkExtendInterfaceDefaultConflicts(
             for (ext1.implemented_interfaces) |if1| {
                 const d1 = db.types.get(if1);
                 if (d1 != .nominal) continue;
-                const ps1 = if (d1.nominal.def.pkg == state.pkg_id) state else db.packageState(d1.nominal.def.pkg) catch continue;
+                const ps1 = if (d1.nominal.def.pkg == state.pkg_id) state else db.packageState(d1.nominal.def.pkg) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 const e1 = ps1.getDef(d1.nominal.def.idx) orelse continue;
                 for (ext2.implemented_interfaces) |if2| {
                     const d2 = db.types.get(if2);
                     if (d2 != .nominal) continue;
-                    const ps2 = if (d2.nominal.def.pkg == state.pkg_id) state else db.packageState(d2.nominal.def.pkg) catch continue;
+                    const ps2 = if (d2.nominal.def.pkg == state.pkg_id) state else db.packageState(d2.nominal.def.pkg) catch |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => continue,
+                    };
                     const e2 = ps2.getDef(d2.nominal.def.idx) orelse continue;
                     if (interfaceInherits(db, d1.nominal.def, d2.nominal.def, 0) or
                         interfaceInherits(db, d2.nominal.def, d1.nominal.def, 0)) continue;
@@ -1262,13 +1283,19 @@ fn checkExtendShadowAcrossExtends(
                     for (ext.implemented_interfaces) |it1| {
                         const d1 = db.types.get(it1);
                         if (d1 != .nominal) continue;
-                        const ps1 = if (d1.nominal.def.pkg == state.pkg_id) state else db.packageState(d1.nominal.def.pkg) catch continue;
+                        const ps1 = if (d1.nominal.def.pkg == state.pkg_id) state else db.packageState(d1.nominal.def.pkg) catch |err| switch (err) {
+                            error.FileCompacted => return err,
+                            else => continue,
+                        };
                         const ie1 = ps1.getDef(d1.nominal.def.idx) orelse continue;
                         for (other.implemented_interfaces) |it2| {
                             const d2 = db.types.get(it2);
                             if (d2 != .nominal) continue;
                             if (!DefId.eql(d1.nominal.def, d2.nominal.def)) continue;
-                            const ps2 = if (d2.nominal.def.pkg == state.pkg_id) state else db.packageState(d2.nominal.def.pkg) catch continue;
+                            const ps2 = if (d2.nominal.def.pkg == state.pkg_id) state else db.packageState(d2.nominal.def.pkg) catch |err| switch (err) {
+                                error.FileCompacted => return err,
+                                else => continue,
+                            };
                             const ie2 = ps2.getDef(d2.nominal.def.idx) orelse continue;
                             for (ie1.members) |m1_def| {
                                 const m1 = ps1.getDef(m1_def.idx) orelse continue;

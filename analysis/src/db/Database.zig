@@ -13,6 +13,7 @@ const ids = @import("../ids.zig");
 const string_interner_mod = @import("../interner/StringInterner.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
 const file_state_mod = @import("FileState.zig");
+const compact_state = @import("CompactState.zig");
 const expansion_store_mod = @import("ExpansionStore.zig");
 const pkg_state_mod = @import("PackageState.zig");
 const preload_mod = @import("PreloadIndex.zig");
@@ -39,7 +40,9 @@ const DefEntry = pkg_state_mod.DefEntry;
 const DefId = ids.DefId;
 const ExpansionRecord = expansion_mod.ExpansionRecord;
 const FileQueryState = file_state_mod.FileQueryState;
+const FileStorageState = file_state_mod.FileStorageState;
 const FileResolveData = scope_mod.FileResolveData;
+const Residence = compact_state.Residence;
 const GlobalItemId = ids.GlobalItemId;
 const InternedId = ids.InternedId;
 const ItemTypeckData = checker_mod.ItemTypeckData;
@@ -482,6 +485,7 @@ pub const Database = struct {
 
         var fs_it = self.file_states.valueIterator();
         while (fs_it.next()) |fs| {
+            if (fs.*.residence == .symbol_only) continue;
             fs.*.expansions = &.{};
             fs.*.macro_calls = &.{};
             fs.*.expanded_version = null;
@@ -666,11 +670,15 @@ pub const Database = struct {
             if (self.source.expansionOrigin(entry.id) != null) continue;
             if (self.isPreloadViewFile(entry.id)) continue;
             if (common.FileId.eql(entry.id, skip)) continue;
+            if (self.file_states.get(entry.id)) |fs| {
+                if (fs.residence == .symbol_only) continue;
+            }
             if ((try self.packageOfFile(entry.id)) != pkg) continue;
             try files.append(self.gpa, entry.id);
         }
         for (files.items) |fid| {
             const fs = self.file_states.get(fid) orelse continue;
+            if (fs.residence == .symbol_only) continue;
             fs.expanded_version = null;
             try self.ensureExpansions(fid);
         }
@@ -686,11 +694,13 @@ pub const Database = struct {
             if (self.isPreloadViewFile(entry.id)) continue;
             if ((try self.packageOfFile(entry.id)) == macro_pkg) continue;
             const fs = self.file_states.get(entry.id) orelse continue;
+            if (fs.residence == .symbol_only) continue;
             if (fs.macro_calls.len == 0) continue;
             try files.append(self.gpa, entry.id);
         }
         for (files.items) |fid| {
             const fs = self.file_states.get(fid) orelse continue;
+            if (fs.residence == .symbol_only) continue;
             fs.expanded_version = null;
             try self.ensureExpansions(fid);
         }
@@ -734,6 +744,8 @@ pub const Database = struct {
     ///
     /// 实现位于 `db/ExpansionStore.zig`。
     pub fn ensureExpansions(self: *Database, file: common.FileId) PlatformError!void {
+        const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        if (fs.residence == .symbol_only) return;
         return expansion_store_mod.ensureExpansions(self, file);
     }
 
@@ -806,7 +818,10 @@ pub const Database = struct {
             self.purgeFileInferredCaches(op, file);
         }
         const origin = self.source.expansionOrigin(file);
-        const had_macro = try self.fileDeclaresMacro(file);
+        const had_macro = if (fs.residence == .symbol_only)
+            (if (fs.snapshot) |snap| snap.has_macro_decl else return error.FileCompacted)
+        else
+            try self.fileDeclaresMacro(file);
         if (origin) |og| {
             try expansion_store_mod.destroySyntheticFile(self, file);
             // 调用点自身是合成源时不再推展开：产物里的宏调用只报诊断（见 `ensureExpansions`），
@@ -833,8 +848,10 @@ pub const Database = struct {
         file: common.FileId,
         edits: []const common.Edit,
     ) PlatformError!void {
-        if (edits.len == 0) return;
         const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        const src_file = self.source.get(file) orelse return error.InvalidFileId;
+        if (src_file.kind != .workspace) return error.ReadOnlyFile;
+        if (edits.len == 0) return;
         const cur_text = try self.source.content(file);
 
         // 1. 前置原文等值短路
@@ -1029,16 +1046,271 @@ pub const Database = struct {
         }
         for (affected_files.items) |fid| {
             const fs = self.file_states.get(fid) orelse continue;
+            if (fs.residence == .symbol_only) continue;
             fs.invalidateSemaAndView();
             self.notifyLintInvalidateFile(fid);
         }
+    }
+
+    /// 在预提交阶段构建文件的符号态快照。
+    ///
+    /// 所有字符串与切片分配在快照自有 `arena` 中；失败时由 `errdefer` 释放该 arena。
+    fn buildSymbolSnapshot(
+        self: *Database,
+        file: common.FileId,
+        pkg: PackageId,
+        ps: *const PackageState,
+        rd: *const FileResolveData,
+        lowered: *const frontend.LoweredFile,
+    ) PlatformError!compact_state.SymbolSnapshot {
+        var snap = compact_state.SymbolSnapshot.init(self.gpa, pkg);
+        errdefer snap.deinit();
+        const a = snap.arena.allocator();
+        var tmp_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer tmp_state.deinit();
+        const tmp = tmp_state.allocator();
+
+        var macro_names: std.ArrayListUnmanaged([]const u8) = .empty;
+        var annotation_names: std.ArrayListUnmanaged([]const u8) = .empty;
+        var alias_targets: std.ArrayListUnmanaged(compact_state.AliasTarget) = .empty;
+        for (lowered.hir_file.items) |*item| {
+            if (!(try when_mod.isItemActive(.{ .db = self, .file = file, .arena = tmp }, item))) continue;
+            if (package_mod.macroDeclName(item)) |name| {
+                try macro_names.append(a, try a.dupe(u8, name.text));
+            }
+            const unwrapped = package_mod.unwrapMacroItem(item);
+            switch (unwrapped.*) {
+                .class => |cls| {
+                    var is_annotation = false;
+                    for (cls.annotations) |anno| {
+                        if (anno.builtin == .annotation) {
+                            is_annotation = true;
+                            break;
+                        }
+                    }
+                    if (is_annotation) try annotation_names.append(a, try a.dupe(u8, cls.name.text));
+                },
+                .type_alias => |ta| {
+                    if (ta.target.* == .path and ta.target.path.segments.len != 0) {
+                        const last = ta.target.path.segments[ta.target.path.segments.len - 1];
+                        try alias_targets.append(a, .{
+                            .name = try a.dupe(u8, ta.name.text),
+                            .target = try a.dupe(u8, last.name.text),
+                        });
+                    }
+                },
+                else => {},
+            }
+        }
+        snap.macro_names = try macro_names.toOwnedSlice(a);
+        snap.has_macro_decl = snap.macro_names.len > 0;
+        snap.annotation_names = try annotation_names.toOwnedSlice(a);
+        snap.annotation_alias_targets = try alias_targets.toOwnedSlice(a);
+
+        var locations: std.ArrayListUnmanaged(compact_state.DefLocation) = .empty;
+        var info_it = rd.def_source_infos.iterator();
+        while (info_it.next()) |kv| {
+            const def = kv.key_ptr.*;
+            const info = kv.value_ptr.*;
+            const loc: ?compact_state.SnapshotLocation = blk: {
+                if (self.mapToOrigin(info.file, info.name_range)) |mapped| {
+                    break :blk .{ .file = mapped.file, .range = mapped.range };
+                }
+                if (common.FileId.eql(info.file, file)) {
+                    break :blk .{ .file = info.file, .range = info.name_range };
+                }
+                break :blk null;
+            };
+            if (loc) |value| try locations.append(a, .{ .def = def, .loc = value });
+        }
+        snap.locations = try locations.toOwnedSlice(a);
+
+        var public_defs: std.ArrayListUnmanaged(compact_state.PublicSymbol) = .empty;
+        if (ps.file_defs.get(file)) |def_ids| {
+            for (def_ids) |def_id| {
+                const entry = ps.getDef(def_id.idx) orelse continue;
+                if (entry.effective_vis != .public) continue;
+                try public_defs.append(a, .{
+                    .def = entry.id,
+                    .name = try a.dupe(u8, self.strings.get(entry.name)),
+                    .kind = entry.kind,
+                    .declared_vis = entry.declared_vis,
+                    .effective_vis = entry.effective_vis,
+                    .owner = entry.owner,
+                    .doc = if (entry.doc) |doc_id| try a.dupe(u8, self.strings.get(doc_id)) else null,
+                    .flags = entry.flags,
+                    .macro_params = entry.macro_params,
+                    .loc = snapshotLocationOf(&snap, entry.id),
+                });
+            }
+        }
+        snap.public_defs = try public_defs.toOwnedSlice(a);
+        return snap;
+    }
+
+    /// 在快照位置索引中查找声明定义名位置；未命中返回 `null`。
+    fn snapshotLocationOf(snap: *const compact_state.SymbolSnapshot, def: DefId) ?compact_state.SnapshotLocation {
+        for (snap.locations) |item| {
+            if (DefId.eql(item.def, def)) return item.loc;
+        }
+        return null;
+    }
+
+    /// 把指定外部文件压缩为符号态：释放五个单文件内存池、文本与展开产物，只保留快照与指纹。
+    ///
+    /// 全部可失败步骤在提交阶段之前完成；提交阶段不分配。成功后文件满足 5.4 不变量。
+    pub fn compactFile(self: *Database, file: common.FileId) PlatformError!void {
+        const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        const src = self.source.get(file) orelse return error.InvalidFileId;
+        if (src.kind != .external) return error.InvalidFileKind;
+        if (fs.residence == .symbol_only) return;
+        if (fs.parse_in_progress or fs.diag_query_in_progress) return error.ReentrantQuery;
+        if (!try self.source.isTextResident(file)) return error.ContentReleased;
+        // `File` 位于 `Source.slots` 内，后续展开准备可能新建合成源使槽位数组重新分配，
+        // 因此需要在任何可能新增文件的步骤之前复制出与指针无关的标记。
+        const can_release = src.extra.reloadable and src.path != null;
+
+        if (fs.expanded_version == null) try self.ensureExpansions(file);
+        const pkg = try self.packageOfFile(file);
+        const ps = try self.packageState(pkg);
+        _ = try self.resolve(file);
+        const lowered = try self.lower(file);
+        const rd = fs.resolve_data orelse return error.InvalidFileId;
+
+        var snap_opt: ?compact_state.SymbolSnapshot = try self.buildSymbolSnapshot(file, pkg, ps, rd, lowered);
+        errdefer if (snap_opt) |*snap| snap.deinit();
+
+        const text = try self.source.content(file);
+        const fingerprint = compact_state.TextFingerprint.compute(text);
+        const prepared = try expansion_store_mod.prepareDestroyExpansions(self, file);
+        defer self.gpa.free(prepared);
+
+        // 提交阶段：不分配、不改变可恢复状态
+        expansion_store_mod.destroyPreparedExpansions(self, prepared);
+        fs.syntax_tree = null;
+        fs.lowered = null;
+        fs.tokens = &.{};
+        fs.green_to_hir = .empty;
+        fs.parse_diagnostics = &.{};
+        fs.lint_parse_diagnostics = &.{};
+        fs.parse_lint_bridge_ctx = null;
+        fs.decl_diagnostics = null;
+        fs.resolve_data = null;
+        fs.item_typeck = &.{};
+        fs.expansions = &.{};
+        fs.macro_calls = &.{};
+        fs.expanded_version = null;
+        fs.cached_version = null;
+        fs.sema_recheck_count = 0;
+        fs.sema_generation +%= 1;
+        _ = fs.ast_hir_arena.reset(.free_all);
+        _ = fs.sema_arena.reset(.free_all);
+        _ = fs.view_arena.reset(.free_all);
+        _ = fs.expansion_arena.reset(.free_all);
+        _ = fs.diag_arena.reset(.free_all);
+        if (can_release) self.source.releaseText(file) catch unreachable;
+        fs.snapshot = snap_opt.?;
+        snap_opt = null;
+        fs.residence = .symbol_only;
+        fs.text_fingerprint = fingerprint;
+        self.notifyLintForgetFile(file);
+    }
+
+    /// 把符号态文件恢复为完整态；可重读文件需要传入压缩时的原文。
+    ///
+    /// 校验顺序与错误语义见设计文档 3.2 与 5.3。提交时先恢复文本，再翻转状态并重建展开。
+    pub fn restoreFile(self: *Database, file: common.FileId, text: ?[]const u8) PlatformError!void {
+        const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        const src = self.source.get(file) orelse return error.InvalidFileId;
+        if (src.kind != .external) return error.InvalidFileKind;
+
+        if (fs.residence == .full) {
+            var text_restored = false;
+            if (!try self.source.isTextResident(file)) {
+                const restored = text orelse return error.ContentReleased;
+                try self.source.restoreText(file, restored);
+                text_restored = true;
+            } else if (text) |provided| {
+                const current = try self.source.content(file);
+                if (!std.mem.eql(u8, current, provided)) return error.ContentMismatch;
+            }
+            const needs_expand = fs.expanded_version == null;
+            if (needs_expand or text_restored) {
+                fs.cached_version = null;
+                try self.ensureExpansions(file);
+                self.notifyLintInvalidateFile(file);
+            }
+            return;
+        }
+
+        const resident = try self.source.isTextResident(file);
+        const fp = fs.text_fingerprint orelse return error.ContentMismatch;
+        if (resident) {
+            if (text) |provided| {
+                const current = try self.source.content(file);
+                if (!std.mem.eql(u8, current, provided)) return error.ContentMismatch;
+            }
+        } else {
+            const provided = text orelse return error.ContentReleased;
+            if (!fp.matches(provided)) return error.ContentMismatch;
+            try self.source.restoreText(file, provided);
+        }
+
+        if (fs.snapshot) |*snap| snap.deinit();
+        fs.snapshot = null;
+        fs.text_fingerprint = null;
+        fs.residence = .full;
+        fs.cached_version = null;
+        _ = fs.view_arena.reset(.free_all);
+        try self.ensureExpansions(file);
+        self.notifyLintInvalidateFile(file);
+    }
+
+    /// 把外部文件转为可编辑工作区文件，不可转换。
+    ///
+    /// 文本驻留的符号态文件先内部恢复完整态并重建展开；文本已释放返回 `ContentReleased`。
+    pub fn openForEdit(self: *Database, file: common.FileId) PlatformError!void {
+        const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        const src = self.source.get(file) orelse return error.InvalidFileId;
+        if (src.kind == .view or src.kind == .expansion) return error.ReadOnlyFile;
+        if (src.kind == .workspace) return;
+        if (fs.residence == .symbol_only) {
+            if (!try self.source.isTextResident(file)) return error.ContentReleased;
+            try self.restoreFile(file, null);
+        }
+        try self.source.openForEdit(file);
+        self.notifyLintInvalidateFile(file);
+    }
+
+    /// 查询文件存储态与文本驻留状态。
+    pub fn fileStorageState(self: *Database, file: common.FileId) PlatformError!FileStorageState {
+        const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        return .{
+            .residence = fs.residence,
+            .text_resident = try self.source.isTextResident(file),
+        };
+    }
+
+    /// 返回文件路径借用切片；`view`、`expansion` 与无路径工作区返回 `null`，移除文件前有效。
+    pub fn filePath(self: *Database, file: common.FileId) PlatformError!?[]const u8 {
+        _ = self.file_states.get(file) orelse return error.InvalidFileId;
+        const src = self.source.get(file) orelse return error.InvalidFileId;
+        return src.path;
     }
 
     // --- 源码与语法树只读透传 API ---
 
     /// 获取文件当前只读文本切片；借用自 `Database.source`，在下次 `updateFile`/`removeFile` 前有效，调用者不得释放。
     pub fn fileContent(self: *Database, file: common.FileId) PlatformError![]const u8 {
+        _ = try self.requireFullFile(file);
         return self.source.content(file);
+    }
+
+    /// 校验文件存在且处于完整态；符号态返回 `error.FileCompacted`。
+    fn requireFullFile(self: *Database, file: common.FileId) PlatformError!*FileQueryState {
+        const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        if (fs.residence == .symbol_only) return error.FileCompacted;
+        return fs;
     }
 
     /// 获取文件根只读 `SyntaxNode` 视图；底层 `GreenNode` 借用自 `FileQueryState.ast_hir_arena`，调用者不得释放。
@@ -1054,31 +1326,37 @@ pub const Database = struct {
 
     /// 字节位置转行列号（列号按 UTF-8 字节计数）。
     pub fn positionOf(self: *Database, file: common.FileId, offset: u32) PlatformError!common.Position {
+        _ = try self.requireFullFile(file);
         return self.source.positionOf(file, offset);
     }
 
     /// 行列号转字节位置。
     pub fn offsetOf(self: *Database, file: common.FileId, pos: common.Position) PlatformError!u32 {
+        _ = try self.requireFullFile(file);
         return self.source.offsetOf(file, pos);
     }
 
     /// 字节位置在指定编码下的行列。UTF-16 换算表在首次以 `utf16` 调用时按需构建。
     pub fn encodedPositionOf(self: *Database, file: common.FileId, encoding: common.Encoding, offset: u32) PlatformError!common.EncodedPosition {
+        _ = try self.requireFullFile(file);
         return self.source.encodedPositionOf(file, encoding, offset);
     }
 
     /// 指定编码的行列对应的字节位置。列超过该行内容长度时返回 `error.InvalidPosition`。
     pub fn offsetOfEncoded(self: *Database, file: common.FileId, encoding: common.Encoding, pos: common.EncodedPosition) PlatformError!u32 {
+        _ = try self.requireFullFile(file);
         return self.source.offsetOfEncoded(file, encoding, pos);
     }
 
     /// 指定行的列数，不含末尾换行符。行号越界返回 `error.InvalidLine`。
     pub fn encodedLineLength(self: *Database, file: common.FileId, encoding: common.Encoding, line: u32) PlatformError!u32 {
+        _ = try self.requireFullFile(file);
         return self.source.encodedLineLength(file, encoding, line);
     }
 
     /// 获取指定行的半开字节区间（含末尾换行符）。
     pub fn lineRange(self: *Database, file: common.FileId, line: u32) PlatformError!common.TextRange {
+        _ = try self.requireFullFile(file);
         return self.source.lineRange(file, line);
     }
 
@@ -1093,6 +1371,7 @@ pub const Database = struct {
     /// `error.ReentrantQuery`。
     pub fn parse(self: *Database, file: common.FileId) PlatformError!common.SyntaxTree {
         const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        if (fs.residence == .symbol_only) return error.FileCompacted;
         if (fs.parse_in_progress) return error.ReentrantQuery;
         fs.parse_in_progress = true;
         defer fs.parse_in_progress = false;
@@ -1256,12 +1535,18 @@ pub const Database = struct {
 
     /// 查询文件所属 `PackageId`（无 `package` 头时归入 `config.default_pkg_name`）。
     ///
-    /// 合成源归属调用点文件所属的包。
+    /// 合成源归属调用点文件所属的包。符号态文件直接返回快照记录的包标识。
     pub fn packageOfFile(self: *Database, file: common.FileId) PlatformError!PackageId {
         if (self.source.get(file)) |f| {
             if (f.kind == .view) return error.InvalidFileId;
         }
         if (self.source.expansionOrigin(file)) |origin| return self.packageOfFile(origin.file);
+        if (self.file_states.get(file)) |fs| {
+            if (fs.residence == .symbol_only) {
+                const snap = fs.snapshot orelse return error.FileCompacted;
+                return snap.pkg;
+            }
+        }
         const lowered = try self.lower(file);
         if (lowered.hir_file.package) |ph| {
             const org_id: ?InternedId = if (ph.org) |o| try self.strings.intern(o.text) else null;
@@ -1285,6 +1570,7 @@ pub const Database = struct {
             return ps;
         }
         if (self.building_pkg_states.get(pkg)) |ps| return ps;
+        if (self.hasSymbolOnlyFileInPackage(pkg)) return error.FileCompacted;
 
         // 构建其他包前先完成引导 `std.core` 的源码替换，避免其释放的引导声明句柄残留在 types.known 中
         if (self.types.known.std_core_pkg) |core_pkg| {
@@ -1321,6 +1607,18 @@ pub const Database = struct {
         return ps;
     }
 
+    /// 判定包内是否存在符号态文件。
+    fn hasSymbolOnlyFileInPackage(self: *Database, pkg: PackageId) bool {
+        var it = self.file_states.valueIterator();
+        while (it.next()) |fs_ptr| {
+            const fs = fs_ptr.*;
+            if (fs.residence != .symbol_only) continue;
+            const snap = fs.snapshot orelse return true;
+            if (snap.pkg == pkg) return true;
+        }
+        return false;
+    }
+
     /// 用源码构建的包替换内置引导 `std.core`：失效下游包与文件语义层、释放引导状态、
     /// 在原类型池上从源码重建包并重新绑定核心声明句柄（不重置类型池，避免其它预编译包头部持有的 `TypeId` 失效）。
     fn replaceBootstrapFromSource(self: *Database, pkg: PackageId, bootstrap: *PackageState) PlatformError!*const PackageState {
@@ -1328,6 +1626,7 @@ pub const Database = struct {
             self.std_core_source_pending = false;
             return bootstrap;
         }
+        if (self.hasSymbolOnlyFileInPackage(pkg)) return error.FileCompacted;
         try self.invalidatePackageDecls(pkg);
         _ = self.packages.fetchRemove(pkg);
         bootstrap.deinit();
@@ -1561,10 +1860,16 @@ pub const Database = struct {
     }
 
     /// 按需获取函数、方法或构造器的返回类型：显式标注时 `O(1)` 返回；
-    /// 省略返回类型时触发按需推导与三色环路截断。
+    /// 省略返回类型时触发按需推导与三色环路截断。符号态文件的省略类型查询返回 `FileCompacted`。
     pub fn returnTypeOf(self: *Database, def: DefId) PlatformError!TypeId {
         const sig = try self.callableHeaderSig(.{ .def = def });
         if (sig.explicit_ret) |er| return er;
+        const entry = try self.getDef(def);
+        if (entry.source_file) |sf| {
+            if (self.file_states.get(sf)) |sf_state| {
+                if (sf_state.residence == .symbol_only) return error.FileCompacted;
+            }
+        }
 
         if (self.inferred_ret_cache.get(def)) |st| {
             return switch (st) {
@@ -1594,6 +1899,12 @@ pub const Database = struct {
         const ps = try self.packageState(def.pkg);
         if (ps.generation != def.pkg_gen) return error.InvalidDefId;
         if (ps.explicit_var_types.get(def.idx)) |et| return et;
+        const entry = try self.getDef(def);
+        if (entry.source_file) |sf| {
+            if (self.file_states.get(sf)) |sf_state| {
+                if (sf_state.residence == .symbol_only) return error.FileCompacted;
+            }
+        }
 
         if (self.inferred_var_cache.get(def)) |st| {
             return switch (st) {
@@ -1617,8 +1928,9 @@ pub const Database = struct {
         return inferred;
     }
 
-    /// 解析类型别名目标类型（优先读取三色缓存或已冻结的 `TypeAliasHeader.target`）。
+    /// 解析类型别名目标类型（先校验 `TypeAliasHeader`，再读取三色缓存或返回冻结目标）。
     pub fn typeAliasTargetOf(self: *Database, def: DefId) PlatformError!TypeId {
+        const tah = try self.typeAliasHeaderOf(def);
         if (self.type_alias_cache.get(def)) |st| {
             return switch (st) {
                 .computed => |ty| ty,
@@ -1626,7 +1938,6 @@ pub const Database = struct {
                 .uncomputed => unreachable,
             };
         }
-        const tah = try self.typeAliasHeaderOf(def);
         return tah.target;
     }
 
@@ -1636,12 +1947,18 @@ pub const Database = struct {
     pub fn typeDocOf(self: *Database, ty: TypeId) PlatformError!?[]const u8 {
         switch (self.types.get(ty)) {
             .nominal => |n| {
-                const nh = self.nominalHeaderOf(n.def) catch return null;
+                const nh = self.nominalHeaderOf(n.def) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => return null,
+                };
                 const doc_id = nh.doc orelse return null;
                 return self.strings.get(doc_id);
             },
             .class_this => |def| {
-                const nh = self.nominalHeaderOf(def) catch return null;
+                const nh = self.nominalHeaderOf(def) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => return null,
+                };
                 const doc_id = nh.doc orelse return null;
                 return self.strings.get(doc_id);
             },
@@ -1707,6 +2024,9 @@ pub const Database = struct {
     ///
     /// 返回切片借用自 lint 会话缓存，调用方不得释放；需要跨失效点持有时由调用方自行复制。
     pub fn lintFileDiagnostics(self: *Database, file: common.FileId) PlatformError![]const common.Diagnostic {
+        if (self.file_states.get(file)) |fs| {
+            if (fs.residence == .symbol_only) return error.FileCompacted;
+        }
         const bridge = self.lint_bridge orelse return &.{};
         return bridge.fileDiagnostics(bridge.ctx, self, file);
     }
@@ -1784,6 +2104,7 @@ pub const Database = struct {
     /// 定位单文件字节位置 `offset` 处的最内层词法作用域视图 `ScopeView`。
     pub fn scopeAt(self: *Database, file: common.FileId, offset: u32) PlatformError!?ScopeView {
         if (self.isPreloadViewFile(file)) return null;
+        _ = try self.requireFullFile(file);
         const rd = try self.resolve(file);
         const s = rd.scopeAt(offset) orelse return null;
         return .{

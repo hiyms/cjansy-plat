@@ -132,6 +132,65 @@ pub fn destroyExpansions(db: *Database, caller: common.FileId) PlatformError!voi
     for (synthetic.items) |fid| try destroySyntheticFile(db, fid);
 }
 
+/// 预收集调用点文件关联的全部合成源后代（含多级展开，子项在前）并预留移除槽位容量。
+///
+/// 返回值由 `db.gpa` 分配，调用方使用完毕后通过 `db.gpa.free` 释放。本函数可分配失败，
+/// 失败时已分配的内存全部释放，不修改 `Source` 或文件状态。成功后供
+/// `destroyPreparedExpansions` 在提交阶段无分配地移除这些合成源。
+///
+/// 指针内存约定：返回切片由 `db.gpa` 分配，调用方不得在无分配提交期修改其中的 `FileId`。
+pub fn prepareDestroyExpansions(db: *Database, caller: common.FileId) PlatformError![]const common.FileId {
+    var out: std.ArrayListUnmanaged(common.FileId) = .empty;
+    errdefer out.deinit(db.gpa);
+    try collectExpansionDescendants(db, caller, &out);
+    try db.source.reserveFreeSlots(out.items.len);
+    return out.toOwnedSlice(db.gpa);
+}
+
+/// 递归收集 `parent` 的后代合成源，按子项在前的顺序追加到 `out`。
+///
+/// 指针内存约定：`out` 仅借用当前调用，通过 `db.gpa` 扩容。
+fn collectExpansionDescendants(
+    db: *Database,
+    parent: common.FileId,
+    out: *std.ArrayListUnmanaged(common.FileId),
+) PlatformError!void {
+    var direct: std.ArrayListUnmanaged(common.FileId) = .empty;
+    defer direct.deinit(db.gpa);
+    var it = db.source.iterator();
+    while (it.next()) |entry| {
+        const origin = db.source.expansionOrigin(entry.id) orelse continue;
+        if (!common.FileId.eql(origin.file, parent)) continue;
+        try direct.append(db.gpa, entry.id);
+    }
+    for (direct.items) |child| try collectExpansionDescendants(db, child, out);
+    for (direct.items) |child| try out.append(db.gpa, child);
+}
+
+/// 按 `prepareDestroyExpansions` 产出的顺序无分配地移除合成源并清理调用点展开记录。
+///
+/// 前提：列表由 `prepareDestroyExpansions` 生成且期间没有新增或删除文件，槽位容量已预留。
+/// 本函数不执行分配、不返回错误。
+pub fn destroyPreparedExpansions(db: *Database, prepared: []const common.FileId) void {
+    for (prepared) |fid| {
+        if (db.expansion_index.get(fid)) |rec| {
+            if (db.file_states.get(rec.caller)) |caller_fs| {
+                if (rec.caller_item.index() < caller_fs.expansions.len) {
+                    @constCast(caller_fs.expansions)[rec.caller_item.index()] = null;
+                }
+                caller_fs.expanded_version = null;
+            }
+        }
+        _ = db.expansion_index.remove(fid);
+        if (db.file_states.fetchRemove(fid)) |entry| {
+            entry.value.deinit();
+            db.gpa.destroy(entry.value);
+        }
+        db.notifyLintForgetFile(fid);
+        db.source.removeReserved(fid);
+    }
+}
+
 /// 移除单个合成源，并同步作废它在调用点文件里的展开记录。
 ///
 /// 合成源与展开记录是同一个不变量：产物本身还可以是别的合成源的调用点（多级展开），先递归

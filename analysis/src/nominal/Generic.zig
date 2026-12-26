@@ -296,7 +296,10 @@ fn supertypeChainInfinite(
     const nom = data.nominal;
     if (visited.contains(nom.def)) return false;
     try visited.put(db.gpa, nom.def, {});
-    const ps = if (nom.def.pkg == state.pkg_id) state else db.packageState(nom.def.pkg) catch return false;
+    const ps = if (nom.def.pkg == state.pkg_id) state else db.packageState(nom.def.pkg) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
     const h = ps.nominal_headers.get(nom.def.idx) orelse return false;
     const args = db.types.getList(nom.args);
     for (h.supertypes) |st| {

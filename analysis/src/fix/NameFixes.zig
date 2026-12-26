@@ -76,7 +76,7 @@ fn appendImportScheme(
         if (pkg == rd.pkg_id) continue;
         // 候选包是被动枚举来的，与本次诊断无关的包构建失败不终止修复；内存耗尽仍需上抛。
         const ps = db.packageState(pkg) catch |err| switch (err) {
-            error.OutOfMemory => return err,
+            error.OutOfMemory, error.FileCompacted => return err,
             else => continue,
         };
         if (!access_mod.canImportPackage(&db.pkg_interner, rd.pkg_id, pkg, ps.pkg_vis)) continue;
@@ -97,7 +97,7 @@ fn appendImportScheme(
             if (match.pkg == rd.pkg_id) continue;
             if (is_type_position and !isTypeKind(match.kind)) continue;
             const ps = db.packageState(match.pkg) catch |err| switch (err) {
-                error.OutOfMemory => return err,
+                error.OutOfMemory, error.FileCompacted => return err,
                 else => continue,
             };
             if (!access_mod.canImportPackage(&db.pkg_interner, rd.pkg_id, match.pkg, ps.pkg_vis)) continue;

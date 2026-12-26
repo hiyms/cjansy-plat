@@ -2,7 +2,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! 单个文件的表示：内容缓冲、附加信息、换行缓存、两个内存池，以及文件的可编辑性。
+//! 单个文件的表示：内容缓冲、附加信息、换行缓存、两个内存池、文本释放状态，以及文件的可编辑性。
 
 const std = @import("std");
 const Edit = @import("Edit.zig");
@@ -19,12 +19,14 @@ pub const FileExtraInfo = struct {
     /// 特性开关，键与值都由本结构持有。
     features: std.StringHashMapUnmanaged(bool) = .empty,
     typ: FileType = .Source,
+    /// 文本是否允许释放后由宿主重新供给。只对 `FileKind.external` 有效，其他文件类型在创建时强制为 `false`。
+    reloadable: bool = false,
 
     /// 深拷贝。所有字符串与 `features` 的键都重新分配，返回的结构由调用方释放。
     ///
     /// 中途分配失败时已经复制的部分会释放，不留下半初始化的结果。
     pub fn clone(self: FileExtraInfo, gpa: std.mem.Allocator) std.mem.Allocator.Error!FileExtraInfo {
-        var result: FileExtraInfo = .{ .typ = self.typ };
+        var result: FileExtraInfo = .{ .typ = self.typ, .reloadable = self.reloadable };
         errdefer result.deinit(gpa);
 
         if (self.requirePackageName) |constraint| {
@@ -104,10 +106,9 @@ pub const FileType = enum { Source, Header };
 
 /// 文件的可编辑性。
 ///
-/// 四类文件的存储形状完全相同，差别只在于 `Source.applyEdits` 的入口检查，因此工作区
-/// 与外部文件相互转换只需要修改一个字段，不需要重建内容或丢弃换行缓存。合成源与声明
-/// 视图没有磁盘来源，只由 `Source.addExpansion` / `Source.addReadOnlyView` 创建，在删除之前
-/// 不可编辑、内容不变。
+/// 完整态下四类文件的存储形状相同；符号态的外部文件可以没有文本与行索引。外部文件可以
+/// 单向转为工作区文件，工作区文件不能转回外部文件。合成源与声明视图没有磁盘来源，只由
+/// `Source.addExpansion` / `Source.addReadOnlyView` 创建，在删除之前不可编辑、内容不变。
 pub const FileKind = enum {
     /// 工作区文件，允许应用 Edit。
     workspace,
@@ -147,9 +148,11 @@ pub const File = struct {
     extra: FileExtraInfo,
     /// 文本内容。`len` 是当前长度，容量供编辑预留。
     ///
-    /// 编辑会移动后续字节，因此之前取得的切片在 `applyEdits` 之后全部失效。
+    /// 编辑、释放或恢复文本都会移动或替换缓冲区，因此之前取得的切片在这些操作之后全部失效。
     text: std.ArrayListUnmanaged(u8) = .empty,
-    /// 每次成功应用一批 Edit 递增。调用方可以拿它做缓存失效的判据。
+    /// 文本是否已经通过 `Source.releaseText` 释放；释放后 `text` 与 `line_index` 为空状态。
+    text_released: bool = false,
+    /// 每次成功应用一批 Edit 或完成文本释放/恢复递增。调用方可以拿它做缓存失效的判据。
     version: u32 = 0,
     /// 换行缓存，与 `text` 一同维护。
     line_index: LineIndex = .{},
@@ -160,7 +163,9 @@ pub const File = struct {
     /// 写入之后的值在文件存续期间不再更改，编辑不会清空。
     contract_arena: std.heap.ArenaAllocator,
 
-    /// 当前文本。切片在使用期间只读；再次编辑之后需要重新取得。
+    /// 当前文本。切片在使用期间只读；再次编辑、释放或恢复之后需要重新取得。
+    ///
+    /// 文本已释放时返回空切片，且无法报告错误；带错误检查的读取入口是 `Source.content`。
     pub fn content(self: *const File) []const u8 {
         return self.text.items;
     }
@@ -216,6 +221,7 @@ test "FileExtraInfo 深拷贝" {
         .requirePackageName = .{ .org = "myorg", .root_package = "root", .sub_package = sub },
         .features = raw_features,
         .typ = .Header,
+        .reloadable = true,
     };
 
     var cloned = try raw.clone(gpa);
@@ -230,4 +236,5 @@ test "FileExtraInfo 深拷贝" {
     try std.testing.expectEqualStrings("root", cloned.requirePackageName.?.root_package);
     try std.testing.expectEqualStrings("inner", cloned.requirePackageName.?.sub_package.?[0]);
     try std.testing.expectEqual(true, cloned.features.get("compiler").?);
+    try std.testing.expectEqual(true, cloned.reloadable);
 }

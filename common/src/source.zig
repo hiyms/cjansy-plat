@@ -4,9 +4,10 @@
 
 //! 全局源文件管理：为每个文件分配 FileId，持有内容、附加信息、换行缓存与两个内存池。
 //!
-//! 文件分为三类：工作区文件允许在程序运行期间通过应用 Edit 变更内容；外部文件通常由
-//! 磁盘上的真实文件载入，内容在运行期间不变；合成源由宏展开产物构成，内容在创建时给定、
-//! 禁止编辑，也不关联磁盘路径。工作区文件与外部文件可以相互转换。
+//! 文件分为四类：工作区文件允许在程序运行期间通过应用 Edit 变更内容；外部文件通常由
+//! 磁盘上的真实文件载入，内容在运行期间不变且可单向转为工作区文件；合成源由宏展开产物构成，
+//! 内容在创建时给定、禁止编辑，也不关联磁盘路径；预编译声明视图只读且不关联磁盘路径。
+//! 外部文件在附加信息标记可重读时可以释放文本与行号缓存，并由宿主通过 `restoreText` 恢复。
 //!
 //! `Source` 只读取磁盘，从不写回：Edit 只修改内存中的内容，磁盘上的文件保持原样。
 
@@ -59,6 +60,10 @@ pub const Error = std.mem.Allocator.Error || error{
     InvalidFileId,
     /// 对非工作区文件应用 Edit。
     ReadOnlyFile,
+    /// 操作不适用于当前文件类型或文本状态。
+    InvalidFileKind,
+    /// 文本已经释放，需要先通过 `restoreText` 恢复。
+    ContentReleased,
     /// 区间起点大于终点，或终点超出文本长度。
     InvalidRange,
     /// 批量编辑乱序或相交。
@@ -246,6 +251,7 @@ pub const Source = struct {
             .contract_arena = .init(self.gpa),
         };
         errdefer f.deinit(self.gpa);
+        if (kind != .external) f.extra.reloadable = false;
         try f.text.appendSlice(self.gpa, text);
         if (origin) |org| {
             f.origin = .{
@@ -296,7 +302,11 @@ pub const Source = struct {
         const real_path = try dir.realPathFileAlloc(io, sub_path, self.gpa);
         defer self.gpa.free(real_path);
 
-        if (self.path_index.get(real_path)) |id| return id;
+        if (self.path_index.get(real_path)) |id| {
+            const existing = self.get(id) orelse return error.InvalidFileId;
+            if (existing.text_released) return error.ContentReleased;
+            return id;
+        }
 
         const text = try dir.readFileAlloc(io, real_path, self.gpa, .limited(max_file_bytes));
         defer self.gpa.free(text);
@@ -324,28 +334,97 @@ pub const Source = struct {
         self.live_count -= 1;
     }
 
-    /// 当前文本。切片在下次 `applyEdits` 之前有效。
+    /// 当前文本。切片在下次 `applyEdits`、`releaseText` 或 `restoreText` 之前有效。
     pub fn content(self: *Source, id: FileId) Error![]const u8 {
         const f = try self.getOrError(id);
+        if (f.text_released) return error.ContentReleased;
         return f.content();
     }
 
     /// 非工作区文件转为工作区文件，此后可以应用 Edit。
     ///
     /// 只修改可编辑性标志，内容与换行缓存原样保留。已经是工作区文件时是空操作。
-    /// 合成源没有磁盘来源，不可转为工作区文件，返回 `error.ReadOnlyFile`。
+    /// 合成源与预编译声明视图没有磁盘来源，返回 `error.ReadOnlyFile`。文本已释放的外部文件
+    /// 返回 `error.ContentReleased`。外部文件转为工作区文件后不能再转回外部文件。
     pub fn openForEdit(self: *Source, id: FileId) Error!void {
         const f = try self.getOrError(id);
         if (f.kind == .expansion or f.kind == .view) return error.ReadOnlyFile;
+        if (f.text_released) return error.ContentReleased;
+        if (f.kind == .workspace) return;
         f.kind = .workspace;
     }
 
-    /// 工作区文件转为非工作区文件，此后内容冻结。路径关联保留，再次 `loadExternal`
-    /// 同一路径返回同一个 FileId 与当前内存内容。合成源保持合成源身份不变。
-    pub fn freeze(self: *Source, id: FileId) Error!void {
+    /// 释放外部文件的文本与行号缓存，保留路径、附加信息与类型。
+    ///
+    /// 要求文件类型为 `external`、附加信息 `reloadable` 为真且存在路径；否则返回
+    /// `error.InvalidFileKind`。文本已经释放时幂等返回。成功时递增 `File.version`。
+    pub fn releaseText(self: *Source, id: FileId) Error!void {
         const f = try self.getOrError(id);
-        if (f.kind == .expansion or f.kind == .view) return;
-        f.kind = .external;
+        if (f.kind != .external or !f.extra.reloadable or f.path == null) return error.InvalidFileKind;
+        if (f.text_released) return;
+        f.text.deinit(self.gpa);
+        f.text = .empty;
+        f.line_index.deinit(self.gpa);
+        f.text_released = true;
+        f.version +%= 1;
+    }
+
+    /// 把 `text` 复制进外部文件，恢复已释放的文本并递增 `File.version`。
+    ///
+    /// 要求文件类型为 `external` 且文本处于已释放状态；否则返回 `error.InvalidFileKind`。
+    /// 超过 `u32` 偏移上限返回 `error.TooLarge`。分配失败时原状态不变。恢复后的行索引为空，
+    /// 后续行号查询按现有懒扫描逻辑重建。
+    pub fn restoreText(self: *Source, id: FileId, text: []const u8) Error!void {
+        try self.restoreTextImpl(id, text);
+    }
+
+    /// `restoreText` 的实现体，声明分离以便保持错误集合文档集中。
+    fn restoreTextImpl(self: *Source, id: FileId, text: []const u8) Error!void {
+        const f = try self.getOrError(id);
+        if (f.kind != .external) return error.InvalidFileKind;
+        if (!f.text_released) return error.InvalidFileKind;
+        if (text.len > std.math.maxInt(u32)) return error.TooLarge;
+        var new_text: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer new_text.deinit(self.gpa);
+        try new_text.appendSlice(self.gpa, text);
+        f.text.deinit(self.gpa);
+        f.line_index.deinit(self.gpa);
+        f.text = new_text;
+        f.text_released = false;
+        f.version +%= 1;
+    }
+
+    /// 查询文本当前是否驻留（未通过 `releaseText` 释放）。
+    pub fn isTextResident(self: *Source, id: FileId) Error!bool {
+        const f = try self.getOrError(id);
+        return !f.text_released;
+    }
+
+    /// 为后续 `removeReserved` 调用预留空槽位容量。
+    ///
+    /// 分配失败时容量保持不变。调用方在预留 `count` 个位置后连续调用 `count` 次
+    /// `removeReserved` 不需要再次分配。
+    pub fn reserveFreeSlots(self: *Source, slot_count: usize) Error!void {
+        try self.free_slots.ensureUnusedCapacity(self.gpa, slot_count);
+    }
+
+    /// 在已预留空槽位容量的前提下移除文件，不执行分配。
+    ///
+    /// 调用方必须保证 `id` 有效且空闲槽位列表容量充足；前提不成立时在调试构建触发断言，
+    /// 在发布构建为未定义行为。移除步骤与 `remove` 相同。
+    pub fn removeReserved(self: *Source, id: FileId) void {
+        const f = self.get(id) orelse unreachable;
+        std.debug.assert(self.free_slots.items.len < self.free_slots.capacity);
+        if (f.path) |p| {
+            _ = self.path_index.fetchRemove(p);
+        }
+        f.deinit(self.gpa);
+
+        const slot = &self.slots.items[id.index];
+        slot.file = null;
+        slot.generation +%= 1;
+        self.free_slots.appendAssumeCapacity(id.index);
+        self.live_count -= 1;
     }
 
     /// 应用单条 Edit，等价于只含一条的 `applyEdits`。
@@ -402,48 +481,56 @@ pub const Source = struct {
     /// 总行数。首次调用会扫描整份文本，之后只处理新增部分。
     pub fn lineCount(self: *Source, id: FileId) Error!u32 {
         const f = try self.getOrError(id);
+        if (f.text_released) return error.ContentReleased;
         return f.line_index.lineCount(self.gpa, f.text.items);
     }
 
     /// 包含 `offset` 的行号。
     pub fn lineOf(self: *Source, id: FileId, offset: u32) Error!u32 {
         const f = try self.getOrError(id);
+        if (f.text_released) return error.ContentReleased;
         return f.line_index.lineOf(self.gpa, f.text.items, offset);
     }
 
     /// 字节偏移对应的行列。列号按字节计。
     pub fn positionOf(self: *Source, id: FileId, offset: u32) Error!Position {
         const f = try self.getOrError(id);
+        if (f.text_released) return error.ContentReleased;
         return f.line_index.positionOf(self.gpa, f.text.items, offset);
     }
 
     /// 行列对应的字节偏移，与 `positionOf` 互为逆运算。
     pub fn offsetOf(self: *Source, id: FileId, pos: Position) Error!u32 {
         const f = try self.getOrError(id);
+        if (f.text_released) return error.ContentReleased;
         return f.line_index.offsetOf(self.gpa, f.text.items, pos);
     }
 
     /// 字节位置在指定编码下的行列。UTF-16 换算表在首次以 `utf16` 调用时构建。
     pub fn encodedPositionOf(self: *Source, id: FileId, encoding: Encoding, offset: u32) Error!EncodedPosition {
         const f = try self.getOrError(id);
+        if (f.text_released) return error.ContentReleased;
         return f.line_index.encodedPositionOf(self.gpa, f.text.items, encoding, offset);
     }
 
     /// 指定编码的行列对应的字节位置。列超过该行内容长度时返回 `error.InvalidPosition`。
     pub fn offsetOfEncoded(self: *Source, id: FileId, encoding: Encoding, pos: EncodedPosition) Error!u32 {
         const f = try self.getOrError(id);
+        if (f.text_released) return error.ContentReleased;
         return f.line_index.offsetOfEncoded(self.gpa, f.text.items, encoding, pos);
     }
 
     /// 指定行的列数，不含末尾换行符。行号越界返回 `error.InvalidLine`。
     pub fn encodedLineLength(self: *Source, id: FileId, encoding: Encoding, line: u32) Error!u32 {
         const f = try self.getOrError(id);
+        if (f.text_released) return error.ContentReleased;
         return f.line_index.encodedLineLength(self.gpa, f.text.items, encoding, line);
     }
 
     /// 行区间，半开，包含该行末尾的换行符。
     pub fn lineRange(self: *Source, id: FileId, line: u32) Error!TextRange {
         const f = try self.getOrError(id);
+        if (f.text_released) return error.ContentReleased;
         return f.line_index.lineRange(self.gpa, f.text.items, line);
     }
 };
@@ -615,7 +702,7 @@ test "删除文件释放两个内存池" {
     try source.remove(id);
 }
 
-test "两类文件相互转换" {
+test "外部文件单向转为工作区文件" {
     const gpa = std.testing.allocator;
     var source = Source.init(gpa);
     defer source.deinit();
@@ -627,11 +714,6 @@ test "两类文件相互转换" {
     try source.openForEdit(external);
     try std.testing.expectEqual(FileKind.workspace, source.get(external).?.kind);
     try source.applyEdit(external, .{ .range = TextRange.zero, .new_text = "x" });
-    try std.testing.expectEqualStrings("xabc", try source.content(external));
-
-    try source.freeze(external);
-    try std.testing.expectEqual(FileKind.external, source.get(external).?.kind);
-    try std.testing.expectError(error.ReadOnlyFile, source.applyEdit(external, .{ .range = TextRange.zero, .new_text = "y" }));
     try std.testing.expectEqualStrings("xabc", try source.content(external));
 
     try source.openForEdit(external);
@@ -805,7 +887,6 @@ test "合成源不进入路径索引且禁止编辑" {
 
     try std.testing.expectError(error.ReadOnlyFile, source.applyEdit(id, .{ .range = .{ .start = 0, .end = 0 }, .new_text = "x" }));
     try std.testing.expectError(error.ReadOnlyFile, source.openForEdit(id));
-    try source.freeze(id);
     try std.testing.expectEqual(FileKind.expansion, source.get(id).?.kind);
     try std.testing.expect(source.expansionOrigin(caller) == null);
 }
@@ -824,6 +905,152 @@ test "声明视图无路径且保持只读" {
 
     try std.testing.expectError(error.ReadOnlyFile, source.applyEdit(id, .{ .range = .{ .start = 0, .end = 0 }, .new_text = "x" }));
     try std.testing.expectError(error.ReadOnlyFile, source.openForEdit(id));
-    try source.freeze(id);
     try std.testing.expectEqual(FileKind.view, source.get(id).?.kind);
+}
+
+test "文本释放与恢复的生命周期与错误边界" {
+    const gpa = std.testing.allocator;
+    var source = Source.init(gpa);
+    defer source.deinit();
+
+    const good = try source.addExternal("/virtual/reloadable.cj", "let 中 = 1\nline2\n", .{ .reloadable = true });
+    const f = source.get(good).?;
+    try std.testing.expectEqual(false, f.text_released);
+    try std.testing.expectEqual(true, try source.isTextResident(good));
+    const version_before = f.version;
+    try std.testing.expectEqual(@as(u32, 9), try source.encodedLineLength(good, .utf16, 0));
+    const count_before = try source.lineCount(good);
+    const line_of_before = try source.lineOf(good, 4);
+    const pos_before = try source.positionOf(good, 4);
+    const offset_before = try source.offsetOf(good, pos_before);
+    const range_before = try source.lineRange(good, 1);
+    try std.testing.expect(f.line_index.starts.capacity > 0);
+    try std.testing.expect(f.line_index.wide.lines.capacity > 0);
+    try std.testing.expect(f.line_index.wide.chars.capacity > 0);
+
+    try source.releaseText(good);
+    try std.testing.expectError(error.ReadOnlyFile, source.applyEdit(good, .{ .range = .{ .start = 0, .end = 0 }, .new_text = "x" }));
+    try source.applyEdits(good, &.{});
+    try std.testing.expectEqual(true, f.text_released);
+    try std.testing.expectEqual(false, try source.isTextResident(good));
+    try std.testing.expectEqual(version_before + 1, f.version);
+    try std.testing.expectEqual(@as(usize, 0), f.content().len);
+    try std.testing.expectEqual(@as(usize, 0), f.line_index.starts.capacity);
+    try std.testing.expectEqual(@as(usize, 0), f.line_index.wide.lines.capacity);
+    try std.testing.expectEqual(@as(usize, 0), f.line_index.wide.chars.capacity);
+    try std.testing.expect(source.find("/virtual/reloadable.cj") != null);
+
+    try source.releaseText(good);
+    try std.testing.expectError(error.ContentReleased, source.content(good));
+    try std.testing.expectError(error.ContentReleased, source.lineCount(good));
+    try std.testing.expectError(error.ContentReleased, source.lineOf(good, 0));
+    try std.testing.expectError(error.ContentReleased, source.positionOf(good, 0));
+    try std.testing.expectError(error.ContentReleased, source.offsetOf(good, .{ .line = 0, .column = 0 }));
+    try std.testing.expectError(error.ContentReleased, source.encodedPositionOf(good, .utf16, 0));
+    try std.testing.expectError(error.ContentReleased, source.offsetOfEncoded(good, .utf16, .{ .line = 0, .column = 0 }));
+    try std.testing.expectError(error.ContentReleased, source.encodedLineLength(good, .utf16, 0));
+    try std.testing.expectError(error.ContentReleased, source.lineRange(good, 0));
+    try std.testing.expectError(error.ContentReleased, source.openForEdit(good));
+
+    try source.restoreText(good, "let 中 = 1\nline2\n");
+    try std.testing.expectEqual(false, f.text_released);
+    try std.testing.expectEqual(true, try source.isTextResident(good));
+    try std.testing.expectEqual(version_before + 2, f.version);
+    try std.testing.expectEqualStrings("let 中 = 1\nline2\n", try source.content(good));
+    try std.testing.expectEqual(@as(u32, 9), try source.encodedLineLength(good, .utf16, 0));
+    try std.testing.expectEqual(count_before, try source.lineCount(good));
+    try std.testing.expectEqual(line_of_before, try source.lineOf(good, 4));
+    try std.testing.expectEqual(pos_before, try source.positionOf(good, 4));
+    try std.testing.expectEqual(offset_before, try source.offsetOf(good, pos_before));
+    try std.testing.expectEqual(range_before, try source.lineRange(good, 1));
+    try std.testing.expectError(error.InvalidFileKind, source.restoreText(good, "x"));
+}
+
+test "文本释放与恢复对非外部文件与默认附加信息返回错误" {
+    const gpa = std.testing.allocator;
+    var source = Source.init(gpa);
+    defer source.deinit();
+
+    const workspace = try source.addWorkspace("/virtual/ws.cj", "a\n", .{ .reloadable = true });
+    const external = try source.addExternal("/virtual/ext.cj", "a\n", .{});
+    try std.testing.expectEqual(false, external_extra_reloadable(&source, external));
+    try std.testing.expectEqual(false, source.get(external).?.text_released);
+    try std.testing.expectEqual(true, try source.isTextResident(external));
+    const view = try source.addReadOnlyView("a\n", .{ .reloadable = true });
+    const caller = try source.addWorkspace("/virtual/caller.cj", "@Foo()\n", .{});
+    const macro_name = "a.Foo";
+    const expansion = try source.addExpansion("func f() {}\n", .{
+        .file = caller,
+        .call_range = .{ .start = 0, .end = 6 },
+        .macro_name = macro_name,
+        .expansion_id = 0,
+    }, .{ .reloadable = true });
+
+    try std.testing.expectError(error.InvalidFileKind, source.releaseText(workspace));
+    try std.testing.expectError(error.InvalidFileKind, source.releaseText(external));
+    try std.testing.expectError(error.InvalidFileKind, source.releaseText(view));
+    try std.testing.expectError(error.InvalidFileKind, source.releaseText(expansion));
+    try std.testing.expectEqual(false, source.get(expansion).?.extra.reloadable);
+    try std.testing.expectError(error.InvalidFileId, source.releaseText(.{ .index = 99, .generation = 0 }));
+    try std.testing.expectError(error.InvalidFileKind, source.restoreText(workspace, "x"));
+}
+
+test "释放文本后从磁盘重新加载同一路径返回 ContentReleased" {
+    const gpa = std.testing.allocator;
+    var source = Source.init(gpa);
+    defer source.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.cj", .data = "let x = 1\n" });
+
+    const first = try source.loadExternal(std.testing.io, tmp.dir, "a.cj", .{ .reloadable = true });
+    try source.releaseText(first);
+    try std.testing.expectError(error.ContentReleased, source.loadExternal(std.testing.io, tmp.dir, "a.cj", .{}));
+    try source.restoreText(first, "let x = 1\n");
+    try std.testing.expectEqual(first, try source.loadExternal(std.testing.io, tmp.dir, "a.cj", .{}));
+}
+
+test "文本释放后移除文件与槽位预留移除" {
+    const gpa = std.testing.allocator;
+    var source = Source.init(gpa);
+    defer source.deinit();
+
+    const c = try source.addExternal("/virtual/c.cj", "xyz", .{ .reloadable = true });
+    try source.releaseText(c);
+    try source.remove(c);
+    try std.testing.expect(source.get(c) == null);
+
+    const a = try source.addExternal("/virtual/a.cj", "abc", .{ .reloadable = true });
+    const b = try source.addExternal("/virtual/b.cj", "def", .{ .reloadable = true });
+    try source.releaseText(a);
+    try source.releaseText(b);
+    try source.reserveFreeSlots(2);
+    source.removeReserved(a);
+    source.removeReserved(b);
+    try std.testing.expect(source.get(a) == null);
+    try std.testing.expect(source.get(b) == null);
+    try std.testing.expectEqual(@as(usize, 0), source.count());
+}
+
+/// 读取外部文件附加信息中的 `reloadable` 标记，供标量断言使用。
+fn external_extra_reloadable(source: *Source, id: FileId) bool {
+    return source.get(id).?.extra.reloadable;
+}
+
+test "restoreText 在任意分配失败点上不泄漏且不改变状态" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, restoreWithAllocationFailure, .{});
+}
+
+fn restoreWithAllocationFailure(gpa: std.mem.Allocator) !void {
+    var source = Source.init(gpa);
+    defer source.deinit();
+    const id = try source.addExternal("/virtual/c.cj", "let x = 1\n", .{ .reloadable = true });
+    try source.releaseText(id);
+    source.restoreText(id, "let x = 1\n") catch |err| {
+        try std.testing.expectEqual(false, try source.isTextResident(id));
+        try std.testing.expectError(error.ContentReleased, source.content(id));
+        return err;
+    };
+    try std.testing.expectEqualStrings("let x = 1\n", try source.content(id));
 }

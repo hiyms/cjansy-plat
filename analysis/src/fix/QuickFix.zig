@@ -36,6 +36,11 @@ pub fn quickFix(
     alloc: std.mem.Allocator,
     diagnostic: common.Diagnostic,
 ) PlatformError![]common.QuickFix {
+    // 诊断文件已压缩为符号态时优先返回 FileCompacted，先于诊断 id 与文件类型检查。
+    if (db.source.get(diagnostic.file) == null) return try alloc.alloc(common.QuickFix, 0);
+    if (db.file_states.get(diagnostic.file)) |fs| {
+        if (fs.residence == .symbol_only) return error.FileCompacted;
+    }
     const id = diagnostic.id orelse return try alloc.alloc(common.QuickFix, 0);
 
     // 诊断必须指向当前可编辑文件，且区间落在文件内容内。

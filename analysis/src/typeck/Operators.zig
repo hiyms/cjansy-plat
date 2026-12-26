@@ -165,14 +165,23 @@ pub fn checkOperatorDecl(
 
     // 检查内置运算符覆写：仅当扩展目标基础类型与形参签名完全命中内置运算符表时拒绝（cjc CheckOperatorOverloadFunc）。
     if (owner_def) |od| {
-        const owner_entry = db.getDef(od) catch null;
+        const owner_entry = db.getDef(od) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => null,
+        };
         if (owner_entry != null and owner_entry.?.kind == .extend_) {
-            const ps = db.packageState(od.pkg) catch null;
+            const ps = db.packageState(od.pkg) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => null,
+            };
             if (ps) |pkg_s| {
                 if (pkg_s.findExtend(od)) |ext| {
                     if (ext.is_direct and ext.target_kind == .prim) {
                         const base_prim = ext.target_kind.prim;
-                        const sig = if (def_id) |did| (db.callableHeaderSig(.{ .def = did }) catch null) else null;
+                        const sig = if (def_id) |did| (db.callableHeaderSig(.{ .def = did }) catch |err| switch (err) {
+                            error.FileCompacted => return err,
+                            else => null,
+                        }) else null;
                         var builtin_hit = false;
                         if (sig) |sg| {
                             if (sg.params.len == 0) {
@@ -268,9 +277,15 @@ pub fn checkOperatorDecl(
 
 /// 判定容器是否为不允许声明下标 set 形式的不可变类型（`enum` 或基础类型扩展）。
 fn isImmutableSubscriptOwner(db: *Database, owner_def: DefId) PlatformError!bool {
-    const entry = db.getDef(owner_def) catch return false;
+    const entry = db.getDef(owner_def) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
     if (entry.kind == .extend_) {
-        const ps = db.packageState(owner_def.pkg) catch return false;
+        const ps = db.packageState(owner_def.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => return false,
+        };
         if (ps.findExtend(owner_def)) |ext| {
             return ext.target_kind == .prim;
         }

@@ -107,26 +107,41 @@ pub fn collect(
 }
 
 /// 判定接口 `child` 是否直接或间接继承接口 `ancestor`。
-fn interfaceInheritsDef(db: *Database, child: DefId, ancestor: DefId, depth: u8) bool {
+fn interfaceInheritsDef(db: *Database, child: DefId, ancestor: DefId, depth: u8) PlatformError!bool {
     if (depth > 12) return false;
-    const ce = db.getDef(child) catch return false;
+    const ce = db.getDef(child) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
     if (ce.kind != .interface_) return false;
-    const nh = db.nominalHeaderOf(child) catch return false;
+    const nh = db.nominalHeaderOf(child) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
     for (nh.supertypes) |st| {
         const sd = db.types.get(st);
         if (sd != .nominal) continue;
         if (DefId.eql(sd.nominal.def, ancestor)) return true;
-        if (interfaceInheritsDef(db, sd.nominal.def, ancestor, depth + 1)) return true;
+        if (try interfaceInheritsDef(db, sd.nominal.def, ancestor, depth + 1)) return true;
     }
     return false;
 }
 
 /// 取得候选成员的实例化后类型（按宿主泛型实参替换）。
-fn candidateMemberType(db: *Database, cand: EarlyCandidate) ?TypeId {
+fn candidateMemberType(db: *Database, cand: EarlyCandidate) PlatformError!?TypeId {
     const d = cand.ref.def;
-    const entry = db.getDef(d) catch return null;
-    const ps = db.packageState(d.pkg) catch return null;
-    var ty = nominal_model.memberTypeFromPackage(db, ps, entry) catch return null;
+    const entry = db.getDef(d) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return null,
+    };
+    const ps = db.packageState(d.pkg) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return null,
+    };
+    var ty = nominal_model.memberTypeFromPackage(db, ps, entry) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return null,
+    };
     if (cand.member_type_params.len > 0 and cand.member_type_args != TypeListId.empty) {
         const args = db.types.getList(cand.member_type_args);
         if (args.len == cand.member_type_params.len) {
@@ -137,14 +152,20 @@ fn candidateMemberType(db: *Database, cand: EarlyCandidate) ?TypeId {
 }
 
 /// 判定两个候选成员是否为同名同签名（方法按 α 等价形参列表，其它成员按种类与名称）。
-fn sameCandidateSignature(db: *Database, a: EarlyCandidate, b: EarlyCandidate) bool {
+fn sameCandidateSignature(db: *Database, a: EarlyCandidate, b: EarlyCandidate) PlatformError!bool {
     if (a.ref != .def or b.ref != .def) return false;
-    const ea = db.getDef(a.ref.def) catch return false;
-    const eb = db.getDef(b.ref.def) catch return false;
+    const ea = db.getDef(a.ref.def) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
+    const eb = db.getDef(b.ref.def) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
     if (ea.name != eb.name or ea.kind != eb.kind or ea.flags.is_static != eb.flags.is_static) return false;
     if (ea.kind == .method or ea.kind == .func_) {
-        const ta = candidateMemberType(db, a) orelse return false;
-        const tb = candidateMemberType(db, b) orelse return false;
+        const ta = (try candidateMemberType(db, a)) orelse return false;
+        const tb = (try candidateMemberType(db, b)) orelse return false;
         return nominal_model.sameMethodParamsAlpha(db, ta, tb);
     }
     return true;
@@ -157,27 +178,39 @@ fn pruneShadowedMembers(db: *Database, alloc: std.mem.Allocator, items: []const 
     @memset(keep, true);
     for (items, 0..) |a, i| {
         if (a.ref != .def) continue;
-        const ea = db.getDef(a.ref.def) catch continue;
+        const ea = db.getDef(a.ref.def) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         const a_iface_owner: ?DefId = blk: {
             const ow = ea.owner orelse break :blk null;
-            const oe = db.getDef(ow) catch break :blk null;
+            const oe = db.getDef(ow) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => break :blk null,
+            };
             break :blk if (oe.kind == .interface_) ow else null;
         };
         for (items[i + 1 ..], i + 1..) |bobj, j| {
             if (!keep[i]) break;
             if (!keep[j] or bobj.ref != .def) continue;
-            if (!sameCandidateSignature(db, a, bobj)) continue;
-            const eb = db.getDef(bobj.ref.def) catch continue;
+            if (!(try sameCandidateSignature(db, a, bobj))) continue;
+            const eb = db.getDef(bobj.ref.def) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             const b_iface_owner: ?DefId = blk: {
                 const ow = eb.owner orelse break :blk null;
-                const oe = db.getDef(ow) catch break :blk null;
+                const oe = db.getDef(ow) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => break :blk null,
+                };
                 break :blk if (oe.kind == .interface_) ow else null;
             };
             const b_concrete = b_iface_owner == null and !eb.flags.is_abstract and eb.flags.has_body;
             const a_concrete = a_iface_owner == null and !ea.flags.is_abstract and ea.flags.has_body;
             if (a_iface_owner) |ao| {
                 if (b_iface_owner) |bo| {
-                    if (interfaceInheritsDef(db, bo, ao, 0)) keep[i] = false else if (interfaceInheritsDef(db, ao, bo, 0)) keep[j] = false;
+                    if (try interfaceInheritsDef(db, bo, ao, 0)) keep[i] = false else if (try interfaceInheritsDef(db, ao, bo, 0)) keep[j] = false;
                 } else if (b_concrete) {
                     // 具体声明（类/结构体/枚举/extend）遮蔽接口抽象/默认成员
                     keep[i] = false;
@@ -220,7 +253,10 @@ fn collectInheritedRecursive(
     cands: *std.ArrayListUnmanaged(EarlyCandidate),
     visited: *std.AutoHashMapUnmanaged(DefId, void),
 ) PlatformError!?DefId {
-    const nh = db.nominalHeaderOf(nominal_def) catch return null;
+    const nh = db.nominalHeaderOf(nominal_def) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return null,
+    };
     for (nh.supertypes) |st_ty| {
         const st_data = db.types.get(st_ty);
         if (st_data != .nominal) continue;
@@ -228,10 +264,19 @@ fn collectInheritedRecursive(
         if (visited.contains(super_def)) continue;
         try visited.put(db.gpa, super_def, {});
 
-        const super_entry = db.getDef(super_def) catch continue;
-        const super_nh = db.nominalHeaderOf(super_def) catch null;
+        const super_entry = db.getDef(super_def) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
+        const super_nh = db.nominalHeaderOf(super_def) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => null,
+        };
         for (super_entry.members) |m_def| {
-            const me = db.getDef(m_def) catch continue;
+            const me = db.getDef(m_def) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             if (me.kind == .primary_ctor or me.kind == .constructor or me.kind == .finalizer) continue;
             if (me.declared_vis == .private) continue;
             if (me.name != name_id) continue;
@@ -281,11 +326,20 @@ fn appendExtendMembersForEarlyBind(
     cands: *std.ArrayListUnmanaged(EarlyCandidate),
 ) PlatformError!?DefId {
     for (ext_defs) |ext_def| {
-        const ps = db.packageState(ext_def.pkg) catch continue;
+        const ps = db.packageState(ext_def.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         const ext = ps.findExtend(ext_def) orelse continue;
-        const oe = db.getDef(ext_def) catch continue;
+        const oe = db.getDef(ext_def) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         for (oe.members) |m_def| {
-            const me = db.getDef(m_def) catch continue;
+            const me = db.getDef(m_def) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             if (me.kind == .primary_ctor or me.kind == .constructor or me.kind == .finalizer) continue;
             if (me.declared_vis == .private) continue;
             if (me.name != name_id) continue;
@@ -503,7 +557,10 @@ fn appendExtendCandidates(
     query: MemberQuery,
 ) PlatformError!void {
     for (ext_defs) |ext_def| {
-        const ps = db.packageState(ext_def.pkg) catch continue;
+        const ps = db.packageState(ext_def.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         const ext = ps.findExtend(ext_def) orelse continue;
         var ext_args = fixed_args;
         if (match_ty) |mty| {
@@ -511,9 +568,15 @@ fn appendExtendCandidates(
             defer db.gpa.free(matched);
             ext_args = try db.types.internList(matched);
         }
-        const oe = db.getDef(ext_def) catch continue;
+        const oe = db.getDef(ext_def) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         for (oe.members) |m_def| {
-            const me = db.getDef(m_def) catch continue;
+            const me = db.getDef(m_def) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             if (me.name != query.name) continue;
             if (query.operators_only and !me.flags.is_operator and !isOverloadableOperatorName(db.strings.get(me.name))) continue;
             if (query.this_mode) |req_mode| {
@@ -559,12 +622,18 @@ fn appendExtendInterfaceCandidates(
         const iface_nom = db.types.get(iface_ty).nominal;
         if (visited.contains(iface_nom.def)) continue;
         try visited.put(db.gpa, iface_nom.def, {});
-        const ps = db.packageState(iface_nom.def.pkg) catch continue;
+        const ps = db.packageState(iface_nom.def.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         const iface_entry = ps.getDef(iface_nom.def.idx) orelse continue;
         const header = ps.nominal_headers.get(iface_nom.def.idx);
         const tps: []const TypeParamRef = if (header) |h| h.type_params else &.{};
         for (iface_entry.members) |m_def| {
-            const me = db.getDef(m_def) catch continue;
+            const me = db.getDef(m_def) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             if (me.declared_vis == .private) continue;
             if (me.name != query.name) continue;
             if (query.operators_only and !me.flags.is_operator and !isOverloadableOperatorName(db.strings.get(me.name))) continue;

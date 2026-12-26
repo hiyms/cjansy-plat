@@ -309,6 +309,15 @@ fn isDeclSyntaxKind(kind: common.SyntaxKind) bool {
 /// 返回指针所有权移交 `Database` 托管。
 pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageState {
     const pkg_info = db.pkg_interner.tryGetPackage(pkg) orelse return error.InvalidPackageId;
+    {
+        var guard_it = db.file_states.valueIterator();
+        while (guard_it.next()) |fs_ptr| {
+            const fs = fs_ptr.*;
+            if (fs.residence != .symbol_only) continue;
+            const snap = fs.snapshot orelse return error.FileCompacted;
+            if (snap.pkg == pkg) return error.FileCompacted;
+        }
+    }
     const next_gen: u32 = (db.pkg_generations.get(pkg) orelse 0) + 1;
     try db.pkg_generations.put(db.gpa, pkg, next_gen);
 
@@ -545,7 +554,10 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
                         });
                         continue;
                     }
-                    const tgt_state = db.packageState(tgt_pkg) catch continue;
+                    const tgt_state = db.packageState(tgt_pkg) catch |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => continue,
+                    };
                     if (!access_mod.canImportPackage(&db.pkg_interner, pkg, tgt_pkg, tgt_state.pkg_vis)) {
                         try diags.append(a, .{
                             .file = fid,
@@ -696,7 +708,10 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
                             .message = "目标包访问级别不足，无法导入",
                         });
                     }
-                } else |_| {}
+                } else |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => {},
+                }
             }
 
             if (!resolved_member) {
@@ -745,7 +760,10 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
                             });
                             continue;
                         }
-                    } else |_| {}
+                    } else |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => {},
+                    }
                     try bundle.explicit_pkgs.put(a, bind_name, imp_pkg);
                 } else if (!import_diag_emitted) {
                     try diags.append(a, .{
@@ -781,16 +799,25 @@ pub fn buildPackageState(db: *Database, pkg: PackageId) PlatformError!*PackageSt
             while (exp_it.next()) |entries| {
                 for (entries.*) |exp| {
                     const enum_def = (try db.enumDeclOf(exp.def)) orelse continue;
-                    const enum_entry = db.getDef(enum_def) catch continue;
+                    const enum_entry = db.getDef(enum_def) catch |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => continue,
+                    };
                     for (enum_entry.members) |m_def| {
-                        const me = db.getDef(m_def) catch continue;
+                        const me = db.getDef(m_def) catch |err| switch (err) {
+                            error.FileCompacted => return err,
+                            else => continue,
+                        };
                         if (me.kind != .enum_variant) continue;
                         try appendImportedEnumCtor(a, &imported_acc, me.name, m_def);
                     }
                 }
             }
             for (bundle.globs.items) |gp| {
-                const gp_state = db.packageState(gp) catch continue;
+                const gp_state = db.packageState(gp) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 var ctor_it = gp_state.enum_ctors.iterator();
                 while (ctor_it.next()) |kv| {
                     for (kv.value_ptr.*) |ctor_def| {
@@ -919,7 +946,8 @@ pub fn macroDeclName(item: *const common.HirItem) ?common.Name {
 /// 不收集展开产物里的声明（产物在宏展开前并不存在）；比较使用单段名字（`GetFullName()`）。
 ///
 /// 指针内存约定：返回值是 `alloc` 分配的字符串表，调用方负责 `deinit(alloc)`；键切片借用各文件的
-/// `LoweredFile`（位于对应 `FileQueryState.ast_hir_arena`），随这些文件的内容变更失效。
+/// `LoweredFile`（位于对应 `FileQueryState.ast_hir_arena`）或符号态文件的快照 arena，随文件内容变更、
+/// `restoreFile` 或文件移除失效，调用方不得跨这些事件持有返回表。
 pub fn collectPackageMacroNames(
     db: *Database,
     alloc: std.mem.Allocator,
@@ -932,6 +960,13 @@ pub fn collectPackageMacroNames(
         if (db.source.expansionOrigin(entry.id) != null) continue;
         if (db.isPreloadViewFile(entry.id)) continue;
         if ((try db.packageOfFile(entry.id)) != pkg) continue;
+        if (db.file_states.get(entry.id)) |fs| {
+            if (fs.residence == .symbol_only) {
+                const snap = fs.snapshot orelse return error.FileCompacted;
+                for (snap.macro_names) |name| try names.put(alloc, name, {});
+                continue;
+            }
+        }
         const lowered = try db.lower(entry.id);
         for (lowered.hir_file.items) |*item| {
             const name = macroDeclName(item) orelse continue;
@@ -945,7 +980,8 @@ pub fn collectPackageMacroNames(
 /// 收集包 `pkg` 内所有活跃顶层 `@Annotation` 类的类名，供宏展开前的自定义注解消歧使用。
 ///
 /// 指针内存约定：返回值是 `alloc` 分配的字符串表，调用方负责 `deinit(alloc)`；键切片借用各文件的
-/// `LoweredFile`（位于对应 `FileQueryState.ast_hir_arena`），随这些文件的内容变更失效。
+/// `LoweredFile`（位于对应 `FileQueryState.ast_hir_arena`）或符号态文件的快照 arena，随文件内容变更、
+/// `restoreFile` 或文件移除失效，调用方不得跨这些事件持有返回表。
 pub fn collectPackageAnnotationNames(
     db: *Database,
     alloc: std.mem.Allocator,
@@ -960,6 +996,16 @@ pub fn collectPackageAnnotationNames(
         if (db.source.expansionOrigin(entry.id) != null) continue;
         if (db.isPreloadViewFile(entry.id)) continue;
         if ((try db.packageOfFile(entry.id)) != pkg) continue;
+        if (db.file_states.get(entry.id)) |fs| {
+            if (fs.residence == .symbol_only) {
+                const snap = fs.snapshot orelse return error.FileCompacted;
+                for (snap.annotation_names) |name| try names.put(alloc, name, {});
+                for (snap.annotation_alias_targets) |alias| {
+                    try alias_targets.append(alloc, .{ .name = alias.name, .target = alias.target });
+                }
+                continue;
+            }
+        }
         const lowered = try db.lower(entry.id);
         for (lowered.hir_file.items) |*item| {
             if (!try when_mod.isItemActive(.{ .db = db, .file = entry.id, .arena = alloc }, item)) continue;
@@ -2581,7 +2627,10 @@ fn collectDuplicateAncestorInterfaces(
     if (data != .nominal) return;
     const def = data.nominal.def;
     if (path.contains(def)) return;
-    const ps = if (def.pkg == state.pkg_id) state else db.packageState(def.pkg) catch return;
+    const ps = if (def.pkg == state.pkg_id) state else db.packageState(def.pkg) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return,
+    };
     const entry = ps.getDef(def.idx) orelse return;
     if (entry.kind == .interface_) {
         const prev = counts.get(def) orelse 0;
@@ -2605,7 +2654,10 @@ fn collectInterfaceRequiredMembers(
     depth: u8,
 ) PlatformError!void {
     if (depth > 8) return;
-    const ps = if (iface_def.pkg == state.pkg_id) state else db.packageState(iface_def.pkg) catch return;
+    const ps = if (iface_def.pkg == state.pkg_id) state else db.packageState(iface_def.pkg) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return,
+    };
     const entry = ps.getDef(iface_def.idx) orelse return;
     for (entry.members) |m_def| {
         const me = try db.getDef(m_def);
@@ -2631,7 +2683,7 @@ fn extendProvidesInterfaceMember(
     target_kind: ExtendTargetKind,
     req_entry: *const DefEntry,
     iface_ty: TypeId,
-) bool {
+) PlatformError!bool {
     const req_is_fn = req_entry.kind == .method or req_entry.kind == .func_;
     const req_static = req_entry.flags.is_static;
     const req_arity = if (req_is_fn) blk: {
@@ -2668,7 +2720,10 @@ fn extendProvidesInterfaceMember(
         while (work.pop()) |cur_def| {
             if (visited.contains(cur_def)) continue;
             visited.put(db.gpa, cur_def, {}) catch {};
-            const tps = if (cur_def.pkg == state.pkg_id) state else db.packageState(cur_def.pkg) catch continue;
+            const tps = if (cur_def.pkg == state.pkg_id) state else db.packageState(cur_def.pkg) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             const oe = tps.getDef(cur_def.idx) orelse continue;
             if (check_entry.run(db, tps, oe, req_entry.name, req_is_fn, req_static, req_arity, true)) return true;
             for (tps.extends) |other_ext| {
@@ -2733,7 +2788,10 @@ fn interfaceProvidesConcreteMember(db: *Database, state: *const PackageState, if
         const cdef = cd.nominal.def;
         if (visited.contains(cdef)) continue;
         try visited.put(db.gpa, cdef, {});
-        const ps = if (cdef.pkg == state.pkg_id) state else db.packageState(cdef.pkg) catch continue;
+        const ps = if (cdef.pkg == state.pkg_id) state else db.packageState(cdef.pkg) catch |err| switch (err) {
+            error.FileCompacted => return err,
+            else => continue,
+        };
         const ie = ps.getDef(cdef.idx) orelse continue;
         for (ie.members) |md| {
             const me = ps.getDef(md.idx) orelse continue;
@@ -2778,9 +2836,12 @@ fn validateExtendInterfaceImplementations(
             defer reqs.deinit(db.gpa);
             try collectInterfaceRequiredMembers(db, state, data.nominal.def, &reqs, 0);
             for (reqs.items) |req_def| {
-                const rps = if (req_def.pkg == state.pkg_id) state else db.packageState(req_def.pkg) catch continue;
+                const rps = if (req_def.pkg == state.pkg_id) state else db.packageState(req_def.pkg) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 const re = rps.getDef(req_def.idx) orelse continue;
-                if (extendProvidesInterfaceMember(db, state, ext_entry, target_entry, ext.target_kind, re, iface_ty)) continue;
+                if (try extendProvidesInterfaceMember(db, state, ext_entry, target_entry, ext.target_kind, re, iface_ty)) continue;
                 var satisfied_by_default = false;
                 for (ext.implemented_interfaces) |other_iface| {
                     if (other_iface == iface_ty) continue;
@@ -2986,7 +3047,7 @@ fn validateExtendInterfaceDefaultConflicts(
                                 break;
                             }
                         }
-                        if (!overridden and extendProvidesInterfaceMember(db, state, ext_entry, target_entry, ext.target_kind, mea, ty_a)) {
+                        if (!overridden and try extendProvidesInterfaceMember(db, state, ext_entry, target_entry, ext.target_kind, mea, ty_a)) {
                             overridden = true;
                         }
                         if (!overridden) {
@@ -3165,7 +3226,10 @@ fn collectIfaceDefsRecursive(
 ) PlatformError!void {
     if (depth > 16) return;
     for (out.items) |x| if (ids.DefId.eql(x, iface_def)) return;
-    const ps = if (iface_def.pkg == state.pkg_id) state else db.packageState(iface_def.pkg) catch return;
+    const ps = if (iface_def.pkg == state.pkg_id) state else db.packageState(iface_def.pkg) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return,
+    };
     if (ps.getDef(iface_def.idx) == null) return;
     try out.append(db.gpa, iface_def);
     const nh = ps.nominal_headers.get(iface_def.idx) orelse return;
@@ -3186,7 +3250,10 @@ fn collectSupertypesIfaceDefs(
     depth: u8,
 ) PlatformError!void {
     if (depth > 16) return;
-    const ps = if (def.pkg == state.pkg_id) state else db.packageState(def.pkg) catch return;
+    const ps = if (def.pkg == state.pkg_id) state else db.packageState(def.pkg) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return,
+    };
     const nh = ps.nominal_headers.get(def.idx) orelse return;
     for (nh.supertypes) |st| {
         const sd = db.types.get(st);
@@ -3232,7 +3299,10 @@ fn validateInterfaceMemberCompatibility(
             const derived_hide = hideInfo(db_, state_, me) orelse hideInfo(db_, state_, owner_entry);
             var reported = false;
             for (iface_defs) |idef| {
-                const ips = if (idef.pkg == state_.pkg_id) state_ else db_.packageState(idef.pkg) catch continue;
+                const ips = if (idef.pkg == state_.pkg_id) state_ else db_.packageState(idef.pkg) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 const ie = ips.getDef(idef.idx) orelse continue;
                 for (ie.members) |bm_def| {
                     const be = ips.getDef(bm_def.idx) orelse continue;
@@ -3441,7 +3511,10 @@ fn validateMultiBaseCompatibility(
                             const me = state.getDef(md.idx) orelse continue;
                             if ((me.kind != .func_ and me.kind != .method) or me.flags.is_override or me.flags.is_redef) continue;
                             for (ifaces2.items) |idef| {
-                                const ips = if (idef.pkg == state.pkg_id) state else db.packageState(idef.pkg) catch continue;
+                                const ips = if (idef.pkg == state.pkg_id) state else db.packageState(idef.pkg) catch |err| switch (err) {
+                                    error.FileCompacted => return err,
+                                    else => continue,
+                                };
                                 const ie = ips.getDef(idef.idx) orelse continue;
                                 for (ie.members) |bm| {
                                     const be = ips.getDef(bm.idx) orelse continue;
@@ -3476,7 +3549,10 @@ fn validateMultiBaseCompatibility(
             const range = nominal_model_mod.memberOriginRange(lowered, mo);
             const dh = db.callableHeaderSig(.{ .def = me.id }) catch continue;
             for (bases.items) |idef| {
-                const ips = if (idef.pkg == state.pkg_id) state else db.packageState(idef.pkg) catch continue;
+                const ips = if (idef.pkg == state.pkg_id) state else db.packageState(idef.pkg) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 const ie = ips.getDef(idef.idx) orelse continue;
                 for (ie.members) |bm| {
                     const be = ips.getDef(bm.idx) orelse continue;
@@ -3504,7 +3580,10 @@ fn validateInheritedMemberKindConflicts(
             var mems: std.ArrayListUnmanaged(DefId) = .empty;
             defer mems.deinit(db_.gpa);
             for (ifaces) |idef| {
-                const ips = if (idef.pkg == state_.pkg_id) state_ else db_.packageState(idef.pkg) catch continue;
+                const ips = if (idef.pkg == state_.pkg_id) state_ else db_.packageState(idef.pkg) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 const ie = ips.getDef(idef.idx) orelse continue;
                 for (ie.members) |md| try mems.append(db_.gpa, md);
             }
@@ -3680,7 +3759,10 @@ fn validateMiscDeclarationRules(
                 const sub_ji = try subtype_mod.isSubtype(db, eo1.fileId(), tj, ti, .{});
                 const anc_def = if (sub_ij) id_j.nominal.def else if (sub_ji) id_i.nominal.def else null;
                 const anc = anc_def orelse continue;
-                const aps = if (anc.pkg == state.pkg_id) state else db.packageState(anc.pkg) catch continue;
+                const aps = if (anc.pkg == state.pkg_id) state else db.packageState(anc.pkg) catch |err| switch (err) {
+                    error.FileCompacted => return err,
+                    else => continue,
+                };
                 const ae = aps.getDef(anc.idx) orelse continue;
                 for (ae.members) |amd| {
                     const ame = aps.getDef(amd.idx) orelse continue;

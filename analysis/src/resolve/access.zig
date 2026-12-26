@@ -166,7 +166,7 @@ pub fn isExtendMemberAccessibleWithView(
 
     // 2. 校验被扩展类型与泛型约束上界对当前文件可见
     for (ext_entry.constraint_types) |ct_def| {
-        if (!isTypeVisibleInView(db, view, ct_def)) return false;
+        if (!(try isTypeVisibleInView(db, view, ct_def))) return false;
     }
 
     return true;
@@ -329,10 +329,13 @@ pub fn isTypeVisibleInView(
     db: *Database,
     view: ImportVisibilityView,
     target_def: DefId,
-) bool {
+) PlatformError!bool {
     if (view.pkg_id == target_def.pkg) return true;
     if (db.types.known.std_core_pkg == target_def.pkg) return true;
-    const target_entry = db.getDef(target_def) catch return false;
+    const target_entry = db.getDef(target_def) catch |err| switch (err) {
+        error.FileCompacted => return err,
+        else => return false,
+    };
     const rel = db.pkg_interner.relation(view.pkg_id, target_def.pkg);
     if (!isVisibleInRelation(target_entry.declared_vis, rel)) return false;
     for (view.glob_import_pkgs) |gp| {

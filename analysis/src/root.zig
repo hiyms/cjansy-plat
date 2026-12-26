@@ -34,6 +34,7 @@ pub const nominal = struct {
 pub const string_interner = @import("interner/StringInterner.zig");
 pub const type_interner = @import("interner/TypeInterner.zig");
 pub const file_state = @import("db/FileState.zig");
+pub const compact_state = @import("db/CompactState.zig");
 pub const package_state = @import("db/PackageState.zig");
 pub const preload_index = @import("db/PreloadIndex.zig");
 pub const lint_bridge = @import("lint_bridge.zig");
@@ -127,6 +128,8 @@ pub const KnownDefs = type_interner.KnownDefs;
 pub const TypeInterner = type_interner.TypeInterner;
 
 pub const PlatformError = file_state.PlatformError;
+pub const FileStorageState = file_state.FileStorageState;
+pub const Residence = compact_state.Residence;
 pub const FileDeclFingerprint = file_state.FileDeclFingerprint;
 pub const FileQueryState = file_state.FileQueryState;
 pub const DefOrigin = package_state.DefOrigin;
@@ -186,6 +189,7 @@ pub const CompletionCandidate = queries.CompletionCandidate;
 
 test {
     _ = ids;
+    _ = @import("db/CompactTests.zig");
     _ = diag.Specs;
     _ = string_interner;
     _ = type_interner;

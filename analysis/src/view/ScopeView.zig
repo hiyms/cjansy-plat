@@ -84,7 +84,10 @@ pub const ScopeView = struct {
                 if (s.owner_def) |owner_def| {
                     if (db.getDef(owner_def)) |oe| {
                         for (oe.members) |m_def| {
-                            const me = db.getDef(m_def) catch continue;
+                            const me = db.getDef(m_def) catch |err| switch (err) {
+                                error.FileCompacted => return err,
+                                else => continue,
+                            };
                             if (shadowed_non_fn.contains(me.name) or seen_defs.contains(m_def)) continue;
                             try seen_defs.put(db.gpa, m_def, {});
                             if (me.kind != .method and me.kind != .func_) {
@@ -97,7 +100,10 @@ pub const ScopeView = struct {
                                 .doc = if (me.doc) |d| db.strings.get(d) else null,
                             });
                         }
-                    } else |_| {}
+                    } else |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => {},
+                    }
                 }
             }
             cur_opt = s.parent;
@@ -113,7 +119,10 @@ pub const ScopeView = struct {
                         if (exp.source_file == null or !common.FileId.eql(exp.source_file.?, self.scope_id.file)) continue;
                     }
                     if (seen_defs.contains(exp.def)) continue;
-                    const de = db.getDef(exp.def) catch continue;
+                    const de = db.getDef(exp.def) catch |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => continue,
+                    };
                     try seen_defs.put(db.gpa, exp.def, {});
                     try out.append(alloc, .{
                         .target = .{ .def = exp.def },
@@ -132,7 +141,10 @@ pub const ScopeView = struct {
                 if (shadowed_non_fn.contains(kv.key_ptr.*)) continue;
                 for (kv.value_ptr.*) |exp| {
                     if (seen_defs.contains(exp.def)) continue;
-                    const de = db.getDef(exp.def) catch continue;
+                    const de = db.getDef(exp.def) catch |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => continue,
+                    };
                     try seen_defs.put(db.gpa, exp.def, {});
                     try out.append(alloc, .{
                         .target = .{ .def = exp.def },
@@ -155,7 +167,10 @@ pub const ScopeView = struct {
 
         // 4. 当前文件通配符导入包（含隐式 std.core）
         for (rd.glob_import_pkgs) |gp| {
-            const ps = db.packageState(gp) catch continue;
+            const ps = db.packageState(gp) catch |err| switch (err) {
+                error.FileCompacted => return err,
+                else => continue,
+            };
             const rel = db.pkg_interner.relation(rd.pkg_id, gp);
             var it = ps.top_exports.iterator();
             while (it.next()) |kv| {
@@ -163,7 +178,10 @@ pub const ScopeView = struct {
                 for (kv.value_ptr.*) |exp| {
                     if (!access_mod.isVisibleInRelation(exp.vis, rel)) continue;
                     if (seen_defs.contains(exp.def)) continue;
-                    const de = db.getDef(exp.def) catch continue;
+                    const de = db.getDef(exp.def) catch |err| switch (err) {
+                        error.FileCompacted => return err,
+                        else => continue,
+                    };
                     try seen_defs.put(db.gpa, exp.def, {});
                     try out.append(alloc, .{
                         .target = .{ .def = exp.def },
