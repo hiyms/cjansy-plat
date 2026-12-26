@@ -15,6 +15,13 @@ const type_interner_mod = @import("../interner/TypeInterner.zig");
 
 const Format = @import("Format.zig").Format;
 
+/// `DefFlags` 中 `_pad` 位的掩码；由位布局推导，结构体字段调整后不会与实际格式失配。
+const def_flags_pad_mask: u16 = blk: {
+    var flags: DefFlags = .{};
+    flags._pad = 1;
+    break :blk @bitCast(flags);
+};
+
 const AnnotationMeta = pkg_state_mod.AnnotationMeta;
 const BuiltinExtendTarget = pkg_state_mod.BuiltinExtendTarget;
 const CallableHeaderSig = pkg_state_mod.CallableHeaderSig;
@@ -375,7 +382,7 @@ fn decodeDef(
     const effective_vis = try readEnum(Visibility, cursor, error.InvalidDefRecord);
     const macro_params = try cursor.readU8();
     const flags_bits = try cursor.readU16();
-    if (flags_bits & 0xC000 != 0) return error.InvalidDefRecord;
+    if (flags_bits & def_flags_pad_mask != 0) return error.InvalidDefRecord;
     const type_param_count = try cursor.readU16();
     const name_id = try cursor.readU32();
     const name = try db.strings.internStatic(try bundle.string(name_id));
@@ -889,7 +896,7 @@ fn decodeTypeAliasHeaders(ctx: *const LoadCtx) PlatformError!void {
 /// 判定声明种类是否携带可调用头。
 fn isCallableKind(kind: SymbolKind) bool {
     return switch (kind) {
-        .func_, .method, .constructor, .primary_ctor, .finalizer, .enum_variant => true,
+        .func_, .method, .constructor, .primary_ctor, .finalizer, .enum_variant, .macro_ => true,
         else => false,
     };
 }
@@ -1526,7 +1533,7 @@ fn scanDefRecords(
         _ = std.enums.fromInt(Visibility, try cursor.readU8()) orelse return error.InvalidDefRecord;
         _ = try cursor.readU8();
         const flags = try cursor.readU16();
-        if (flags & 0xC000 != 0) return error.InvalidDefRecord;
+        if (flags & def_flags_pad_mask != 0) return error.InvalidDefRecord;
         const type_param_count = try cursor.readU16();
         const name_id = try cursor.readU32();
         _ = try strings.get(name_id);

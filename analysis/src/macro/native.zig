@@ -141,7 +141,7 @@ fn expandRaw(
     _ = self.arena.reset(.retain_capacity);
     const arena = self.arena.allocator();
 
-    const session_request = try toSessionRequest(arena, request, self.config.macro_libs);
+    const session_request = try toSessionRequest(arena, request, self.config.macro_libs, self.config.runtime_lib);
     const result = self.engine.expandBlocking(arena, session_request) catch |err| return mapError(err);
     return toProduct(arena, result);
 }
@@ -185,7 +185,7 @@ fn expandManyRaw(
         }
     }
     for (requests, 0..) |request, index| {
-        const session_request = try toSessionRequest(arena, request, self.config.macro_libs);
+        const session_request = try toSessionRequest(arena, request, self.config.macro_libs, self.config.runtime_lib);
         tickets[index] = self.engine.submitWith(arena, session_request) catch |err| return mapError(err);
         submitted += 1;
     }
@@ -231,10 +231,13 @@ fn toSessionRequest(
     alloc: std.mem.Allocator,
     request: provider.Request,
     macro_libs: []const macro_rt.MacroLibEntry,
+    runtime_lib: []const u8,
 ) provider.Error!macro_rt.SessionRequest {
     const root = request.root;
     return .{
         .file_id = request.file_id,
+        .source_package = request.source_package,
+        .source_file = request.source_file,
         .root = .{
             .name = root.name,
             .package = root.package,
@@ -250,18 +253,30 @@ fn toSessionRequest(
             .scope = toCallScope(root.scope),
             .begin = .{ .line = root.begin.line, .column = root.begin.column },
             .end = .{ .line = root.end.line, .column = root.end.column },
-            .lib_path = libPathOf(macro_libs, root.package),
+            .lib_path = try libPathOf(alloc, macro_libs, runtime_lib, root.package),
+            .symbol_name = root.symbol_name,
+            .adaptive_product = root.adaptive_product,
         },
-        .bindings = try toWireBindings(alloc, request.bindings, macro_libs),
+        .bindings = try toWireBindings(alloc, request.bindings, macro_libs, runtime_lib),
     };
 }
 
-/// 宏包全名到动态库路径；配置里没有时返回空串。
-fn libPathOf(macro_libs: []const macro_rt.MacroLibEntry, package: []const u8) []const u8 {
+/// 宏包全名到动态库路径；配置里没有时对 `std.*` 宏包按运行时库同目录的
+/// `libcangjie-<点分名替换为连字符>.so` 约定回退，仍无则返回空串。
+fn libPathOf(
+    alloc: std.mem.Allocator,
+    macro_libs: []const macro_rt.MacroLibEntry,
+    runtime_lib: []const u8,
+    package: []const u8,
+) provider.Error![]const u8 {
     for (macro_libs) |entry| {
         if (std.mem.eql(u8, entry.package, package)) return entry.path;
     }
-    return "";
+    if (!std.mem.startsWith(u8, package, "std.")) return "";
+    const dir = std.fs.path.dirname(runtime_lib) orelse return "";
+    var name = try alloc.alloc(u8, package.len);
+    for (package, 0..) |ch, i| name[i] = if (ch == '.') '-' else ch;
+    return std.fmt.allocPrint(alloc, "{s}/libcangjie-{s}.so", .{ dir, name });
 }
 
 /// 宏名绑定转换：名称与包名借用，库路径按配置填写。
@@ -269,13 +284,16 @@ fn toWireBindings(
     alloc: std.mem.Allocator,
     bindings: []const provider.MacroBinding,
     macro_libs: []const macro_rt.MacroLibEntry,
+    runtime_lib: []const u8,
 ) provider.Error![]RuntimeBinding {
     const out = alloc.alloc(RuntimeBinding, bindings.len) catch return error.OutOfMemory;
     for (bindings, 0..) |binding, index| {
         out[index] = .{
             .name = binding.name,
             .package = binding.package,
-            .lib_path = libPathOf(macro_libs, binding.package),
+            .lib_path = try libPathOf(alloc, macro_libs, runtime_lib, binding.package),
+            .symbol_name = binding.symbol_name,
+            .parameter_count = binding.parameter_count,
         };
     }
     return out;
@@ -329,12 +347,43 @@ fn toProduct(
         };
     }
 
+    const product_tokens = try toProductTokens(alloc, result);
     return .{
         .product_text = result.product_text,
         .product_events = result.product_events,
+        .product_tokens = product_tokens,
         .calls = calls,
         .diagnostics = diagnostics,
     };
+}
+
+/// 把宏体返回的 token 流与其产物文本区间转换成可映射的调用点坐标。
+///
+/// `layoutText` 与 worker 渲染 `product_text` 使用同一布局规则；文本不一致说明两侧布局
+/// 规则漂移，返回 `error.Internal` 避免产出错误的位置映射。
+fn toProductTokens(
+    alloc: std.mem.Allocator,
+    result: macro_rt.SessionResult,
+) provider.Error![]provider.ProductTokenOrigin {
+    if (result.root_tokens.len == 0) return &.{};
+    var layout = macro_rt.layoutText(alloc, result.root_tokens) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Internal,
+    };
+    defer layout.deinit(alloc);
+    if (!std.mem.eql(u8, layout.text, result.product_text)) return error.Internal;
+
+    const out = alloc.alloc(provider.ProductTokenOrigin, result.root_tokens.len) catch return error.OutOfMemory;
+    for (result.root_tokens, layout.spans, 0..) |tok, span, index| {
+        out[index] = .{
+            .product_range = span,
+            .tag = tok.tag,
+            .line = tok.line,
+            .column = tok.column,
+            .file_id = tok.file_id,
+        };
+    }
+    return out;
 }
 
 /// 调用位置枚举转换。
@@ -380,6 +429,7 @@ fn toCallStatus(status: runtime_status) analysis_status {
 fn mapError(err: macro_rt.Error) provider.Error {
     return switch (err) {
         error.SpawnFailed, error.WorkerCrashed => error.WorkerUnavailable,
+        error.WorkerExitedCleanly => error.MacroTerminated,
         error.MacroLibMissing => error.MacroLibraryMissing,
         error.Timeout => error.Timeout,
         error.OutOfMemory => error.OutOfMemory,
@@ -454,4 +504,32 @@ test "宏包全名匹配配置项" {
     };
     try std.testing.expect(native.hasMacroPackage("org::a.b"));
     try std.testing.expect(!native.hasMacroPackage("org::a.c"));
+}
+
+test "toProductTokens 保留产物区间与调用点 token 坐标" {
+    const gpa = std.testing.allocator;
+    const tokens = [_]macro_rt.WireToken{
+        .{ .tag = .identifier, .value = "a", .file_id = 3, .line = 2, .column = 5 },
+        .{ .tag = .equal, .value = "==", .file_id = 3, .line = 2, .column = 7 },
+        .{ .tag = .identifier, .value = "b", .file_id = 3, .line = 2, .column = 10 },
+    };
+    const result: macro_rt.SessionResult = .{
+        .root_tokens = &tokens,
+        .product_text = "a == b",
+        .product_events = &.{},
+        .calls = &.{},
+        .diagnostics = &.{},
+    };
+    const origins = try toProductTokens(gpa, result);
+    defer gpa.free(origins);
+    try std.testing.expectEqual(@as(usize, 3), origins.len);
+    try std.testing.expectEqual(common.TextRange{ .start = 0, .end = 1 }, origins[0].product_range);
+    try std.testing.expectEqual(common.TokenTag.identifier, origins[0].tag);
+    try std.testing.expectEqual(@as(i32, 2), origins[0].line);
+    try std.testing.expectEqual(@as(i32, 5), origins[0].column);
+    try std.testing.expectEqual(common.TextRange{ .start = 2, .end = 4 }, origins[1].product_range);
+    try std.testing.expectEqual(common.TokenTag.equal, origins[1].tag);
+    try std.testing.expectEqual(@as(i32, 7), origins[1].column);
+    try std.testing.expectEqual(common.TextRange{ .start = 5, .end = 6 }, origins[2].product_range);
+    try std.testing.expectEqual(@as(i32, 10), origins[2].column);
 }

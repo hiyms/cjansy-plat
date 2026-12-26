@@ -118,10 +118,14 @@ pub fn appendImportEdits(
         errdefer text.deinit(alloc);
         if (anchor > 0 and content[anchor - 1] != '\n') try text.append(alloc, '\n');
         try text.appendSlice(alloc, new_lines.items);
-        try out.append(alloc, .{
+        const new_text = try text.toOwnedSlice(alloc);
+        out.append(alloc, .{
             .range = .{ .start = anchor, .end = anchor },
-            .new_text = try text.toOwnedSlice(alloc),
-        });
+            .new_text = new_text,
+        }) catch |err| {
+            alloc.free(new_text);
+            return err;
+        };
     }
 
     std.mem.sort(common.Edit, out.items[start_index..], {}, editLessThan);
@@ -322,10 +326,14 @@ fn appendToGroup(
         try text.appendSlice(alloc, ", ");
         try text.appendSlice(alloc, name);
     }
-    try out.append(alloc, .{
+    const new_text = try text.toOwnedSlice(alloc);
+    out.append(alloc, .{
         .range = .{ .start = insert_at, .end = insert_at },
-        .new_text = try text.toOwnedSlice(alloc),
-    });
+        .new_text = new_text,
+    }) catch |err| {
+        alloc.free(new_text);
+        return err;
+    };
     return true;
 }
 
@@ -354,10 +362,14 @@ fn rewriteToGroup(
         try text.appendSlice(alloc, name);
     }
     try text.append(alloc, '}');
-    try out.append(alloc, .{
+    const new_text = try text.toOwnedSlice(alloc);
+    out.append(alloc, .{
         .range = .{ .start = start, .end = end },
-        .new_text = try text.toOwnedSlice(alloc),
-    });
+        .new_text = new_text,
+    }) catch |err| {
+        alloc.free(new_text);
+        return err;
+    };
 }
 
 /// 把目标包的新导入语句追加到 `new_lines` 缓冲区。

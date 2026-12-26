@@ -79,6 +79,7 @@ const entries = [_]struct { []const u8, []const u8 }{
     .{ "std.math.native", "cp" },
     .{ "std.math.numeric.native", "cq" },
     .{ "std.concurrent", "cr" },
+    .{ "std.interop.arkts", "cs" },
 };
 
 /// 由 `entries` 构建的查表结构。
@@ -97,12 +98,13 @@ test "std 包短名与 StdPkg.inc 一致" {
     try t.expectEqualStrings("ad", shortNameOf("std.deriving").?);
     try t.expectEqualStrings("at", shortNameOf("std.core").?);
     try t.expectEqualStrings("cq", shortNameOf("std.math.numeric.native").?);
+    try t.expectEqualStrings("cs", shortNameOf("std.interop.arkts").?);
     try t.expect(shortNameOf("demo.macros") == null);
     try t.expect(shortNameOf("std.ast.extra") == null);
     try t.expect(shortNameOf("std") == null);
 
-    // 表与 `StdPkg.inc` 的 66 条逐条对应：键都是 `std.` 前缀，短名都是两位且互不相同。
-    try t.expectEqual(@as(usize, 66), entries.len);
+    // 表与 `StdPkg.inc` 的 67 条逐条对应：键都是 `std.` 前缀，短名都是两位且互不相同。
+    try t.expectEqual(@as(usize, 67), entries.len);
     for (entries) |entry| {
         try t.expect(std.mem.startsWith(u8, entry[0], "std."));
         try t.expectEqual(@as(usize, 2), entry[1].len);

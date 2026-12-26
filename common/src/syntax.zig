@@ -677,11 +677,15 @@ pub inline fn toSyntaxKind(token_tag: TokenTag) ?SyntaxKind {
 
 /// 按注释源码文本区分单行注释、文档注释与块注释。
 ///
-/// 文档注释为 `///...`（不含 `////...`）与 `/**...*/`（不含 `/**/` 与 `/***...`）；
-/// 其余 `//` 开头为单行注释，`/*` 开头为块注释。
+/// 文档注释为 `///...`（不含 `////...`、`///*...`）与 `/**...*/`（不含 `/**/` 与 `/***...`）；
+/// 其余 `//` 开头为单行注释，`/*` 开头为块注释。`///*` 以 `*` 紧接 `///`，仍属普通行注释，
+/// 与编译器 `Parse/AttachComment.cpp:GetCommentKind` 的字节前缀口径保持一致（本项目保留
+/// 文档注释扩展前缀 `///`）。
 pub fn classifyComment(text: []const u8) SyntaxKind {
     if (std.mem.startsWith(u8, text, "//")) {
-        if (text.len >= 3 and text[2] == '/' and (text.len == 3 or text[3] != '/')) {
+        if (text.len >= 3 and text[2] == '/' and
+            (text.len == 3 or (text[3] != '/' and text[3] != '*')))
+        {
             return .doc_comment;
         }
         return .line_comment;
@@ -750,6 +754,8 @@ test "注释文本按形态分类" {
     try std.testing.expectEqual(SyntaxKind.line_comment, classifyComment("//// note"));
     try std.testing.expectEqual(SyntaxKind.doc_comment, classifyComment("///"));
     try std.testing.expectEqual(SyntaxKind.doc_comment, classifyComment("/// doc"));
+    try std.testing.expectEqual(SyntaxKind.line_comment, classifyComment("///*"));
+    try std.testing.expectEqual(SyntaxKind.line_comment, classifyComment("///* note */"));
     try std.testing.expectEqual(SyntaxKind.doc_comment, classifyComment("/** x */"));
     try std.testing.expectEqual(SyntaxKind.block_comment, classifyComment("/* note */"));
     try std.testing.expectEqual(SyntaxKind.block_comment, classifyComment("/**/"));

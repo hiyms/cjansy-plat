@@ -65,6 +65,7 @@ fn isCTypeDepth(db: *Database, ty: TypeId, depth: u32) PlatformError!bool {
     if (depth > 16) return false;
     return switch (db.types.get(ty)) {
         .prim => |p| p.isNumeric() or p == .bool_ or p == .unit or p == .cstring,
+        .ideal_int, .ideal_float => true,
         .cpointer => true,
         .func => |f| f.is_cfunc,
         .varray => |v| try isCTypeDepth(db, v.elem, depth + 1),
@@ -72,13 +73,19 @@ fn isCTypeDepth(db: *Database, ty: TypeId, depth: u32) PlatformError!bool {
             const bounds = try getTypeParamUpperBounds(db, db.gpa, tp);
             defer db.gpa.free(bounds);
             for (bounds) |b| {
+                const bd = db.types.get(b);
+                if (bd == .nominal) {
+                    if (db.types.known.ctype_iface) |ct| {
+                        if (DefId.eql(bd.nominal.def, ct)) break :blk true;
+                    }
+                }
                 if (try isCTypeDepth(db, b, depth + 1)) break :blk true;
             }
             break :blk false;
         },
         .nominal => |n| blk: {
             if (db.types.known.ctype_iface) |ct| {
-                if (DefId.eql(n.def, ct)) break :blk true;
+                if (DefId.eql(n.def, ct)) break :blk false;
             }
             // `@C` 修饰的 `struct` 与 `CFunc` 同为 `CType` 约束的复杂类型成员
             const nh = db.nominalHeaderOf(n.def) catch {
@@ -217,16 +224,19 @@ fn isSubtypeDepth(
 
     // 6. ClassThisTy 退化为其所属名义类型（保留泛型形参列表）再继续检查
     if (sub_data == .class_this) {
-        if (sup_data == .class_this and DefId.eql(sub_data.class_this, sup_data.class_this)) return true;
+        if (sup_data == .class_this) {
+            if (DefId.eql(sub_data.class_this, sup_data.class_this)) return true;
+            const sub_nom = try classThisAsNominal(db, sub_data.class_this);
+            const sup_nom = try classThisAsNominal(db, sup_data.class_this);
+            return isSubtypeDepth(db, file, sub_nom, sup_nom, opts, depth + 1);
+        }
         const as_nom = try classThisAsNominal(db, sub_data.class_this);
         return isSubtypeDepth(db, file, as_nom, sup, opts, depth + 1);
     }
 
-    // 6b. 目标为 ClassThisTy：`This` 不变地等同“所属声明以其自身形参实例化”的名义类型，
-    // 仅当实参完全一致时成立（子类实例不能当作父类声明的 `This`）。
+    // 6b. 目标为 ClassThisTy：`This` 是动态自身类型，普通子类值不能作为任意 `This(E)` 使用。
     if (sup_data == .class_this) {
-        const sup_as_nom = try classThisAsNominal(db, sup_data.class_this);
-        return isTypeEqual(db, file, sub, sup_as_nom);
+        return false;
     }
 
     // 7. 复合结构子类型判定（Tuple 协变、Func 逆变/协变、VArray 与 CPointer 严格不变）
@@ -299,6 +309,19 @@ fn isSubtypeDepth(
                 if (!try isTypeEqual(db, file, sa, ta)) return false;
             }
             return true;
+        }
+    }
+
+    // 值类型（`struct`/`enum`）到接口的声明实现需要隐式装箱；元组/函数协变与逆变检查
+    // 关闭 `implicit_boxed` 时不允许该关系（对应 cjc `IsStructOrEnumSubtype`）。
+    if (!opts.implicit_boxed and sub_data == .nominal) {
+        const sub_entry = db.getDef(sub_data.nominal.def) catch null;
+        const sup_entry = db.getDef(sup_nom.def) catch null;
+        if (sub_entry != null and sup_entry != null and
+            (sub_entry.?.kind == .struct_ or sub_entry.?.kind == .enum_) and
+            sup_entry.?.kind == .interface_)
+        {
+            return false;
         }
     }
 
@@ -385,6 +408,14 @@ pub fn collectDirectSupertypes(
                         try out.append(alloc, iface);
                     }
                 }
+            }
+        },
+        .type_param => |tp| {
+            const bounds = try getTypeParamUpperBounds(db, alloc, tp);
+            defer alloc.free(bounds);
+            for (bounds) |b| {
+                if (b == ty) continue;
+                try out.append(alloc, b);
             }
         },
         .cpointer, .raw_array, .varray, .func => {
@@ -716,6 +747,8 @@ fn unifyPatternArgsOpt(
             }
             break :blk true;
         },
+        .prim => |pp| p_data == .prim and pp == a_data.prim,
+        .class_this => |pd| a_data == .class_this and DefId.eql(pd, a_data.class_this),
         .cpointer => |pc| unifyPatternArgsOpt(db, pc, a_data.cpointer, type_params, resolved, allow_unknown, promote_file),
         .raw_array => |pr| unifyPatternArgsOpt(db, pr, a_data.raw_array, type_params, resolved, allow_unknown, promote_file),
         .varray => |pv| pv.len == a_data.varray.len and try unifyPatternArgsOpt(db, pv.elem, a_data.varray.elem, type_params, resolved, allow_unknown, promote_file),
@@ -770,6 +803,23 @@ pub fn getTypeParamUpperBounds(
                 if (ps.findExtend(owner_def)) |ext| {
                     for (ext.where_bounds) |wb| {
                         if (wb.subject == tp_ty) try out.appendSlice(alloc, wb.upper_bounds);
+                    }
+                    // 目标类型自身的 where 约束按 extend 实参替换后并入 extend 类型形参上界。
+                    if (db.types.get(ext.target_ty) == .nominal) {
+                        const target_nom = db.types.get(ext.target_ty).nominal;
+                        if (db.nominalHeaderOf(target_nom.def)) |tnh| {
+                            const target_args = db.types.getList(target_nom.args);
+                            if (tnh.where_bounds.len > 0 and tnh.type_params.len == target_args.len) {
+                                for (tnh.where_bounds) |twb| {
+                                    const subj = try substituteNominalParams(db, twb.subject, tnh.type_params, target_args);
+                                    if (subj != tp_ty) continue;
+                                    for (twb.upper_bounds) |ub| {
+                                        const inst = try substituteNominalParams(db, ub, tnh.type_params, target_args);
+                                        if (inst != TypeInterner.err_ty) try out.append(alloc, inst);
+                                    }
+                                }
+                            }
+                        } else |_| {}
                     }
                     // `CPointer<T>` 内建声明本身约束 `T <: CType`，`extend<T> CPointer<T>` 的 T 继承该上界
                     switch (ext.target_kind) {

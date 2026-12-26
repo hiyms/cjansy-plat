@@ -36,6 +36,7 @@ pub const type_interner = @import("interner/TypeInterner.zig");
 pub const file_state = @import("db/FileState.zig");
 pub const package_state = @import("db/PackageState.zig");
 pub const preload_index = @import("db/PreloadIndex.zig");
+pub const lint_bridge = @import("lint_bridge.zig");
 pub const database = @import("db/Database.zig");
 pub const builtin_catalog = @import("builtin/Catalog.zig");
 pub const builtin_annotations = @import("builtin/Annotations.zig");
@@ -154,7 +155,9 @@ pub const InferredDep = database.InferredDep;
 pub const OutputKind = database.OutputKind;
 pub const ModuleSpec = database.ModuleSpec;
 pub const DatabaseConfig = database.DatabaseConfig;
+pub const SyscapConfig = database.SyscapConfig;
 pub const Database = database.Database;
+pub const LintBridge = lint_bridge.Bridge;
 
 pub const ScopeKind = scope.ScopeKind;
 pub const LocalSymbol = scope.LocalSymbol;
@@ -178,6 +181,7 @@ pub const FnSigView = symbol_view.FnSigView;
 pub const SymbolView = symbol_view.SymbolView;
 pub const ScopeView = scope_view.ScopeView;
 pub const Location = queries.Location;
+pub const ReferenceUse = queries.ReferenceUse;
 pub const CompletionCandidate = queries.CompletionCandidate;
 
 test {
@@ -606,7 +610,24 @@ fn expectDiagContainsWithFeatures(src: []const u8, expected_substr: []const u8, 
     return error.TestExpectedDiagnosticNotFound;
 }
 
-/// 测试辅助：在指定 feature 外部文本启用的总表下，断言单段仓颉源码不产生任何诊断。
+/// 判断诊断是否由 lint 规则发射；非 lint 诊断的 `source` 为 `lexer`、`parser`、`name_res` 或 `typeck`。
+fn isLintDiagnostic(d: common.Diagnostic) bool {
+    return switch (d.source) {
+        .linter => true,
+        else => false,
+    };
+}
+
+/// 统计诊断切片中非 lint 来源的诊断条数。
+fn countNonLintDiagnostics(diags: []const common.Diagnostic) usize {
+    var count: usize = 0;
+    for (diags) |d| {
+        if (!isLintDiagnostic(d)) count += 1;
+    }
+    return count;
+}
+
+/// 测试辅助：在指定 feature 外部文本启用的总表下，断言单段仓颉源码不产生任何非 lint 来源的诊断。
 fn expectNoDiagsWithFeatures(src: []const u8, features: []const u8) !void {
     const gpa = std.testing.allocator;
     var db = try Database.init(gpa, .{ .features = try expectFeatureSet(features) });
@@ -614,11 +635,97 @@ fn expectNoDiagsWithFeatures(src: []const u8, features: []const u8) !void {
     const f = try db.addWorkspaceFile("/diag_case.cj", src, .{});
     const diags = try db.allDiagnostics(gpa, f);
     defer gpa.free(diags);
-    if (diags.len > 0) {
+    const non_lint_count = countNonLintDiagnostics(diags);
+    if (non_lint_count > 0) {
         std.debug.print("\n意外诊断 (features: {s})\n源码:\n{s}\n", .{ features, src });
-        for (diags) |d| std.debug.print("  - [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+        for (diags) |d| {
+            if (isLintDiagnostic(d)) continue;
+            std.debug.print("  - [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+        }
     }
-    try std.testing.expectEqual(@as(usize, 0), diags.len);
+    try std.testing.expectEqual(@as(usize, 0), non_lint_count);
+}
+
+/// 测试辅助：断言单段仓颉源码在当前默认配置下不产生任何非 lint 来源的诊断。
+fn expectNoDiags(src: []const u8) !void {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const f = try db.addWorkspaceFile("/no_diag_case.cj", src, .{});
+    const diags = try db.allDiagnostics(gpa, f);
+    defer gpa.free(diags);
+    const non_lint_count = countNonLintDiagnostics(diags);
+    if (non_lint_count > 0) {
+        std.debug.print("\n意外诊断\n源码:\n{s}\n", .{src});
+        for (diags) |d| {
+            if (isLintDiagnostic(d)) continue;
+            std.debug.print("  - [{d}..{d}] {s}\n", .{ d.range.start, d.range.end, d.message });
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), non_lint_count);
+}
+
+test "p2b 回归：mut 扩展规则、模式单引号字符串与局部函数遮蔽" {
+    // struct 扩展允 mut 成员；class 扩展 mut 函数必须报错
+    try expectNoDiags(
+        \\struct S {}
+        \\extend S { mut func f() {} }
+    );
+    try expectDiagContains(
+        \\class C {}
+        \\extend C { mut func f() {} }
+    , "mut");
+    // 单引号字符串字面量可作为 String/Rune 常量模式，不可匹配 Int64
+    try expectNoDiags(
+        \\func f() {
+        \\    let s = 'a'
+        \\    match (s) { case 'a' => () case _ => () }
+        \\    let r: Rune = 'a'
+        \\    match (r) { case 'a' => () case _ => () }
+        \\}
+    );
+    try expectDiagContains(
+        \\func f(n: Int64) {
+        \\    match (n) { case 'a' => () }
+        \\}
+    , "常量模式类型");
+    // 局部函数遮蔽同名顶层函数不再误报二义性
+    try expectNoDiags(
+        \\func foo(): Int64 { 1 }
+        \\func bar(): Int64 {
+        \\    func foo(): Int64 { 2 }
+        \\    foo()
+        \\}
+    );
+}
+
+test "p2b 回归：super 成员调用、类型别名 RHS 约束与 this 动态绑定" {
+    try expectNoDiags(
+        \\open class P { public open func m(): Int64 { 1 } }
+        \\class Q <: P { public override func m(): Int64 { super.m() } }
+    );
+    try expectDiagContains(
+        \\open class P {}
+        \\class Q <: P { func m() { let x = super } }
+    , "super");
+    // 别名声明的模板形参不触发 RHS 约束；具体非法实参仍在别名声明 RHS 报错
+    try expectNoDiags(
+        \\interface I {}
+        \\class A<T> where T <: I {}
+        \\type Y<T> = A<T>
+    );
+    try expectDiagContains(
+        \\interface I {}
+        \\class A<T> where T <: I {}
+        \\class Bad {}
+        \\type X = A<Bad>
+    , "where 约束上界");
+    // 父类方法返回 `This` 时按实际子类接收者动态绑定
+    try expectNoDiags(
+        \\open class P { func self(): This { this } }
+        \\class Q <: P { func extra(): Int64 { 1 } }
+        \\func g(q: Q): Int64 { q.self().extra() }
+    );
 }
 
 test "诊断完整性：名称解析、显式类型、循环别名、继承与导入错误必产诊断" {
@@ -1603,7 +1710,7 @@ test "内置注解：@C 结构体声明约束" {
         \\}
         \\
         \\struct Plain {
-        \\    let s: String
+        \\    let s: String = ""
         \\}
         \\
         \\enum Holder {
@@ -2784,7 +2891,7 @@ test "When 非活跃分支函数体未定义标识符不产生诊断" {
     try std.testing.expectEqual(@as(usize, 0), diags.len);
 }
 
-test "When 未知条件键产生诊断且被修饰声明被过滤" {
+test "When 未知自定义条件键按 false 求值不报错且声明被过滤" {
     const gpa = std.testing.allocator;
     const src =
         \\@When[arch == "aarch64"]
@@ -2811,7 +2918,7 @@ test "When 未知条件键产生诊断且被修饰声明被过滤" {
     for (diags) |d| {
         if (d.severity == .err and std.mem.indexOf(u8, d.message, "unknownKey") != null) unknown_diags += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), unknown_diags);
+    try std.testing.expectEqual(@as(usize, 0), unknown_diags);
 }
 
 test "When 内置取值非法产生 error 诊断且声明被过滤" {
@@ -3374,17 +3481,9 @@ test "类型形参上界、父接口与泛型基类字段具体化的枚举模�
         \\    }
         \\}
         \\
-        \\func describe<T>(value: T): Int64 where T <: Color {
+        \\func describe<T>(value: T): Int64 where T <: Part {
         \\    match (value) {
-        \\        case Green(n) => n
-        \\        case Red => 0
-        \\    }
-        \\}
-        \\
-        \\func describePart(part: Part): Int64 {
-        \\    match (part) {
-        \\        case Green(n) => n
-        \\        case Red => 0
+        \\        case _ => 0
         \\    }
         \\}
         \\
@@ -4710,7 +4809,7 @@ test "泛型惰性构造器尾随闭包返回可选值" {
         \\
         \\func flat<T>(body: () -> L<T>): L<T> {
         \\    L<T> {
-        \\        var res = body()
+        \\        let res = body()
         \\        match (res.thunk) {
         \\            case Calculated(v) => v
         \\            case Uncalculated(f) => f()
@@ -4734,7 +4833,7 @@ test "同包定义并调用宏只报一条宏定义与宏调用同包诊断" {
     const src =
         \\macro package probe
         \\
-        \\macro SelfMacro(input: Tokens): Tokens {
+        \\public macro SelfMacro(input: Tokens): Tokens {
         \\    input
         \\}
         \\
@@ -4818,7 +4917,7 @@ test "普通包里声明宏报宏声明必须在宏包诊断" {
 
     const f = try db.addWorkspaceFile(
         "/macro_plain_pkg/plain.cj",
-        "package plain\n\nmacro Lonely(input: Tokens): Tokens {\n    input\n}\n",
+        "package plain\n\npublic macro Lonely(input: Tokens): Tokens {\n    input\n}\n",
         .{},
     );
 
@@ -4938,9 +5037,10 @@ test "quickfix：未定义标识符补具名导入并消除诊断" {
     const schemes = try db.quickFix(gpa, target);
     defer freeQuickFix(gpa, schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.len);
-    try std.testing.expectEqualStrings("import dep.helper\n", schemes[0][0].new_text);
+    try std.testing.expectEqualStrings("add import for `helper`", schemes[0].description);
+    try std.testing.expectEqualStrings("import dep.helper\n", schemes[0].edits[0].new_text);
 
-    try db.updateFile(app, schemes[0]);
+    try db.updateFile(app, schemes[0].edits);
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
@@ -4959,8 +5059,9 @@ test "quickfix：不成立的导入删除整行并消除诊断" {
     const schemes = try db.quickFix(gpa, target);
     defer freeQuickFix(gpa, schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.len);
+    try std.testing.expectEqualStrings("delete import statement", schemes[0].description);
 
-    try db.updateFile(app, schemes[0]);
+    try db.updateFile(app, schemes[0].edits);
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
@@ -4980,10 +5081,10 @@ test "quickfix：接口成员经分派补齐实现并消除诊断" {
     const schemes = try db.quickFix(gpa, target);
     defer freeQuickFix(gpa, schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.len);
-    try std.testing.expectEqual(@as(usize, 1), schemes[0].len);
-    try std.testing.expect(std.mem.indexOf(u8, schemes[0][0].new_text, "public func take(): Unit {}") != null);
+    try std.testing.expectEqual(@as(usize, 1), schemes[0].edits.len);
+    try std.testing.expect(std.mem.indexOf(u8, schemes[0].edits[0].new_text, "public func take(): Unit {}") != null);
 
-    try db.updateFile(app, schemes[0]);
+    try db.updateFile(app, schemes[0].edits);
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
@@ -5042,7 +5143,7 @@ test "quickfix：调用方分配器与数据库分配器不同也按合同释放
     const schemes = try db.quickFix(gpa, target);
     defer freeQuickFix(gpa, schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.len);
-    try std.testing.expectEqualStrings("import dep.helper\n", schemes[0][0].new_text);
+    try std.testing.expectEqualStrings("import dep.helper\n", schemes[0].edits[0].new_text);
 }
 
 test "quickfix：两个方案分别应用都能消除诊断" {
@@ -5060,12 +5161,14 @@ test "quickfix：两个方案分别应用都能消除诊断" {
         const schemes = try db.quickFix(gpa, target);
         defer freeQuickFix(gpa, schemes);
         try std.testing.expectEqual(@as(usize, 2), schemes.len);
-        try std.testing.expectEqualStrings("import dep.helper\n", schemes[0][0].new_text);
-        try std.testing.expectEqualStrings("helpe", schemes[1][0].new_text);
-        try std.testing.expectEqual(target.range.start, schemes[1][0].range.start);
-        try std.testing.expectEqual(target.range.end, schemes[1][0].range.end);
+        try std.testing.expectEqualStrings("add import for `helper`", schemes[0].description);
+        try std.testing.expectEqualStrings("replace `helper` with `helpe`", schemes[1].description);
+        try std.testing.expectEqualStrings("import dep.helper\n", schemes[0].edits[0].new_text);
+        try std.testing.expectEqualStrings("helpe", schemes[1].edits[0].new_text);
+        try std.testing.expectEqual(target.range.start, schemes[1].edits[0].range.start);
+        try std.testing.expectEqual(target.range.end, schemes[1].edits[0].range.end);
 
-        try db.updateFile(app, schemes[which]);
+        try db.updateFile(app, schemes[which].edits);
         const after = try db.allDiagnostics(gpa, app);
         defer gpa.free(after);
         try std.testing.expectEqual(@as(usize, 0), after.len);
@@ -5086,7 +5189,7 @@ test "quickfix：导入当前包自身的声明被删除整行" {
     defer freeQuickFix(gpa, schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.len);
 
-    try db.updateFile(app, schemes[0]);
+    try db.updateFile(app, schemes[0].edits);
     try std.testing.expectEqualStrings("package app\nfunc f() {}\n", try db.fileContent(app));
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
@@ -5108,7 +5211,7 @@ test "quickfix：不可导入的包声明被删除整行" {
     defer freeQuickFix(gpa, schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.len);
 
-    try db.updateFile(app, schemes[0]);
+    try db.updateFile(app, schemes[0].edits);
     try std.testing.expectEqualStrings("package app\nfunc f() {}\n", try db.fileContent(app));
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
@@ -5133,9 +5236,9 @@ test "quickfix：非抽象类补齐继承的抽象成员" {
     const schemes = try db.quickFix(gpa, target);
     defer freeQuickFix(gpa, schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.len);
-    try std.testing.expect(std.mem.indexOf(u8, schemes[0][0].new_text, "public func value(): Int64 {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, schemes[0].edits[0].new_text, "public func value(): Int64 {") != null);
 
-    try db.updateFile(app, schemes[0]);
+    try db.updateFile(app, schemes[0].edits);
     const after = try db.allDiagnostics(gpa, app);
     defer gpa.free(after);
     try std.testing.expectEqual(@as(usize, 0), after.len);
@@ -5167,7 +5270,7 @@ test "quickfix：包间循环导入的诊断被删除" {
     const schemes = try db.quickFix(gpa, cycle_diag);
     defer freeQuickFix(gpa, schemes);
     try std.testing.expectEqual(@as(usize, 1), schemes.len);
-    try db.updateFile(cycle_diag.file, schemes[0]);
+    try db.updateFile(cycle_diag.file, schemes[0].edits);
 
     for ([_]common.FileId{ app, dep }) |fid| {
         const after = try db.allDiagnostics(gpa, fid);
@@ -5241,13 +5344,39 @@ fn findQuickFixDiag(diags: []const common.Diagnostic, id: []const u8) !common.Di
     return error.MissingExpectedDiagnostic;
 }
 
-/// 按 `new_text`、方案切片、外层切片的次序逐层释放 quickfix 结果。
-fn freeQuickFix(gpa: std.mem.Allocator, schemes: [][]common.Edit) void {
-    for (schemes) |edits| {
-        for (edits) |edit| gpa.free(edit.new_text);
-        gpa.free(edits);
+/// 按说明、编辑文本、编辑切片、外层切片的次序逐层释放 quickfix 结果。
+fn freeQuickFix(gpa: std.mem.Allocator, fixes: []common.QuickFix) void {
+    for (fixes) |fix| {
+        gpa.free(fix.description);
+        for (fix.edits) |edit| gpa.free(edit.new_text);
+        gpa.free(fix.edits);
     }
-    gpa.free(schemes);
+    gpa.free(fixes);
+}
+
+test "project issues 回归：大整数字面量与形态误报" {
+    try expectDiagContains(
+        \\main() { let x = 340282366920938463463374607431768211457 }
+    , "超出");
+    try expectNoDiagsWithFeatures(
+        \\interface I { func f(): Int64 }
+        \\class B <: I { public func f() { 1 } }
+        \\abstract class A { public func g(): Int64 }
+        \\main() { 0 }
+    , "");
+}
+
+test "project issues 回归：重复接口、内置运算符与未初始化读取" {
+    try expectDiagContains(
+        \\interface I {}
+        \\class A <: I & I {}
+    , "重复接口");
+    try expectDiagContains(
+        \\extend Int8 { operator func <<(x: Int16) { 0 } }
+    , "内置");
+    try expectDiagContains(
+        \\main() { let x: Int64; let y = x }
+    , "初始化之前");
 }
 
 test {

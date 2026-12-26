@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const common = @import("common");
+const lint_hook = @import("lint_hook.zig");
 const TokenTag = common.TokenTag;
 
 /// 标识符的首字符。规则来自 `cangjie_deveco_plugins` 的 `DeclarationLexer.g4`：
@@ -248,8 +249,31 @@ const max_interpolation_depth: u32 = 128;
 /// 使用方式：通过 `new` 或 `newWithFeatures` 创建实例后循环调用 `gen`，直至返回 `TokenTag.end`。
 /// 词法非法片段产出 `TokenTag.illegal` 并继续推进游标；超出 `u32` 长度上限、游标越界
 /// 或插值嵌套超出深度上限时返回 `Error`。
+/// 词法诊断种类。
+pub const LexDiagnosticCode = enum {
+    /// 裸 `#` 之后既不是 `#` 也不是引号，非原始字符串前缀。
+    expected_quote_in_raw_string,
+};
+
+/// 一条词法诊断。
+pub const LexDiagnostic = struct {
+    /// 诊断种类。
+    code: LexDiagnosticCode,
+    /// 出错字节区间。
+    span: common.Span,
+    /// 后继字符（EOF 为 `null`），用于诊断消息展示。
+    found: ?u8 = null,
+};
+
+/// 单个 Lexer 最多保存的词法诊断条数。
+pub const max_lex_diagnostics: usize = 64;
+
+/// 仓颉源码词法分析器。
 pub const Lexer = struct {
-    /// 无法表示为单个词法单元（包括 `TokenTag.illegal`）的结构性错误。
+    /// 词法分析及词法阶段 lint 钩子的错误集合。
+    ///
+    /// 发射器未登记 `opencj::style_unsecure_unicode` 规则或收到非法区间属于调用方装配错误，
+    /// 由词法调用点经 `lint_hook.toAllocatorError` 按 fail-fast 直接 panic。
     pub const Error = error{
         /// 输入源码长度超过 `std.math.maxInt(u32)`，无法用 `common.Span` 表示字节区间。
         SourceTooLarge,
@@ -257,6 +281,8 @@ pub const Lexer = struct {
         InvalidCursor,
         /// 字符串插值嵌套层级超过 `max_interpolation_depth`。
         InterpolationDepthExceeded,
+        /// 发射 lint 诊断时内存分配失败。
+        OutOfMemory,
     };
 
     /// 待扫描的 UTF-8 源码切片（由调用方持有内存，长度不超过 `std.math.maxInt(u32)`）。
@@ -267,33 +293,91 @@ pub const Lexer = struct {
     plain_hash_end: u32 = 0,
     /// 本实例使用的 lexer 部分启用表，决定 Rune 字面量与代数效应关键字的识别。
     feature_table: common.features.PartTable = common.features.default_lexer_table,
+    /// 词法诊断（如裸 `#` 未起原始字符串）的环形缓冲计数；Token 标签保持既有形态。
+    lex_diag_count: u16 = 0,
+    /// 词法诊断数组，最多保留 `max_lex_diagnostics` 条。
+    lex_diags: [max_lex_diagnostics]LexDiagnostic = undefined,
+    /// 可选前端 lint 钩子；为 `null` 时词法钩子直接跳过，不产生额外分配。
+    ///
+    /// 钩子的 `ctx` 与回调函数指针仅借用，调用方须保证在 `Lexer` 全部使用期间持续有效。
+    lint_hook: ?lint_hook.LintHook = null,
+    /// 当前源码对应的文件标识，写入 lint 钩子产生的诊断。
+    ///
+    /// 构造时传入的 `file` 原样保存，即使未启用 lint 钩子也不改写；未启用钩子时不会发射诊断。
+    file: common.FileId = common.FileId.invalid,
+    /// 词法扫描期间 lint 钩子返回的首个错误，由 `gen` 向外传播。
+    lint_error: ?Error = null,
+    /// 已成功提交 lint 钩子的最高码点结束字节下标（0 表示尚未提交）。
+    ///
+    /// `gen` 因 `OutOfMemory` 把游标退回本次调用起点后，再次扫描同一词法单元时用它跳过
+    /// 已成功回调的码点，避免重复发射诊断；此前失败的码点仍会重新回调。
+    lint_reported_end: u32 = 0,
 
     fn validateSourceLen(len: usize) Error!void {
         if (len > std.math.maxInt(u32)) return error.SourceTooLarge;
     }
 
-    /// 用默认启用表创建词法分析器，借用 `source` 切片（不拷贝也不负责释放）。
+    /// 用默认启用表创建词法分析器，借用 `source` 切片（不拷贝也不负责释放），不启用 lint 钩子。
     ///
     /// 当 `source.len > std.math.maxInt(u32)` 时返回 `error.SourceTooLarge`。
     pub inline fn new(source: []const u8) Error!Lexer {
-        return newWithTable(source, common.features.default_lexer_table);
+        return newWithTableAndLint(source, common.features.default_lexer_table, null, common.FileId.invalid);
     }
 
-    /// 用总表 `set` 派生出的 lexer 部分表创建词法分析器，借用 `source` 切片（不拷贝也不负责释放）。
+    /// 用总表 `set` 派生出的 lexer 部分表创建词法分析器，借用 `source` 切片（不拷贝也不负责释放），不启用 lint 钩子。
     ///
     /// 当 `source.len > std.math.maxInt(u32)` 时返回 `error.SourceTooLarge`。
     pub inline fn newWithFeatures(source: []const u8, set: common.features.FeatureSet) Error!Lexer {
-        return newWithTable(source, set.part(.lexer));
+        return newWithTableAndLint(source, set.part(.lexer), null, common.FileId.invalid);
     }
 
-    /// 用已经派生好的 lexer 部分表 `table` 创建词法分析器，借用 `source` 切片（不拷贝也不负责释放）。
+    /// 用已经派生好的 lexer 部分表 `table` 创建词法分析器，借用 `source` 切片（不拷贝也不负责释放），不启用 lint 钩子。
     ///
     /// `table.part` 必须是 `.lexer`，调试构建下断言；当 `source.len > std.math.maxInt(u32)` 时
     /// 返回 `error.SourceTooLarge`。
     pub inline fn newWithTable(source: []const u8, table: common.features.PartTable) Error!Lexer {
+        return newWithTableAndLint(source, table, null, common.FileId.invalid);
+    }
+
+    /// 用已经派生好的 lexer 部分表 `table` 创建词法分析器，并绑定前端 lint 钩子与所属文件。
+    ///
+    /// `table.part` 必须是 `.lexer`，调试构建下断言；`hook` 为 `null` 时全部 lint 钩子跳过；
+    /// `file` 写入每条词法阶段诊断，且即使 `hook` 为 `null` 也原样保留在 `Lexer.file` 字段中；
+    /// `source` 切片由调用方持有并在使用期间保持有效。
+    /// 启用 `hook` 后 `gen` 会经回调实现分配诊断文本，可能返回 `error.OutOfMemory`；
+    /// 钩子装配错误由词法调用点按 fail-fast panic。
+    ///
+    /// 指针内存约定：`hook.ctx` 与回调函数指针仅作借用，调用方须保证其生命周期覆盖
+    /// 本 `Lexer` 的全部使用期间（包括全部 `gen` 调用）；钩子内保存裸指针指向的状态时，
+    /// 调用方须保证该状态在整个期间保持有效且不被提前释放或移动。
+    pub inline fn newWithTableAndLint(
+        source: []const u8,
+        table: common.features.PartTable,
+        hook: ?lint_hook.LintHook,
+        file: common.FileId,
+    ) Error!Lexer {
         std.debug.assert(table.part == .lexer);
         try validateSourceLen(source.len);
-        return .{ .raw = source, .index = 0, .feature_table = table };
+        return .{
+            .raw = source,
+            .index = 0,
+            .feature_table = table,
+            .lint_hook = hook,
+            .file = file,
+        };
+    }
+
+    /// 返回本词法分析器记录的全部词法诊断。
+    pub fn lexDiagnostics(self: *const @This()) []const LexDiagnostic {
+        const count: usize = @min(@as(usize, self.lex_diag_count), max_lex_diagnostics);
+        return self.lex_diags[0..count];
+    }
+
+    /// 追加一条词法诊断；缓冲满时丢弃后续条目，避免影响 Token 流推进。
+    fn addLexDiagnostic(self: *@This(), code: LexDiagnosticCode, span: common.Span, found: ?u8) void {
+        if (self.lex_diag_count >= max_lex_diagnostics) return;
+        self.lex_diags[self.lex_diag_count] = .{ .code = code, .span = span, .found = found };
+        self.lex_diag_count += 1;
     }
 
     inline fn peekAt(self: *const @This(), offset: usize) ?u8 {
@@ -319,10 +403,37 @@ pub const Lexer = struct {
         return common.utf8.decodeAt(self.raw, pos);
     }
 
+    /// 在 lint 钩子启用时检查单个合法 UTF-8 码点；ASCII 码点直接跳过。
+    ///
+    /// `OutOfMemory` 经统一入口 `lint_hook.toAllocatorError` 记录于 `lint_error` 供 `gen` 返回；
+    /// 钩子装配错误由同一入口按 fail-fast 直接 panic。已成功回调过的码点（见
+    /// `lint_reported_end`）在 OOM 重试时跳过，避免重复发射诊断。
+    fn reportUnsecureCodepoint(self: *@This(), cp: common.utf8.Codepoint, start: u32) void {
+        const hook = self.lint_hook orelse return;
+        if (self.lint_error != null) return;
+        if (cp.value < 0x80) return;
+        const range = common.TextRange{
+            .start = start,
+            .end = start + @as(u32, cp.len),
+        };
+        if (range.end <= self.lint_reported_end) return;
+        hook.unsecureCodepoint(self.file, cp.value, range) catch |err| {
+            self.lint_error = lint_hook.toAllocatorError(err, "lexer");
+            return;
+        };
+        self.lint_reported_end = range.end;
+    }
+
+    /// 消费当前位置的合法 UTF-8 码点并执行词法 lint 钩子。
+    fn consumeCodepoint(self: *@This(), cp: common.utf8.Codepoint) void {
+        self.reportUnsecureCodepoint(cp, self.index);
+        self.index += @intCast(cp.len);
+    }
+
     /// 按合法 UTF-8 码点前进；遇到非法 UTF-8 字节时前进 1 字节并返回 `false`。
     fn advanceCodepoint(self: *@This()) bool {
         if (self.peekCodepoint()) |cp| {
-            self.index += @intCast(cp.len);
+            self.consumeCodepoint(cp);
             return true;
         }
         self.index += 1;
@@ -333,7 +444,7 @@ pub const Lexer = struct {
     fn consumeIdentTrail(self: *@This()) void {
         while (self.peekCodepoint()) |cp| {
             if (!isIdentifierContinue(cp.value)) break;
-            self.index += @intCast(cp.len);
+            self.consumeCodepoint(cp);
         }
     }
 
@@ -371,7 +482,7 @@ pub const Lexer = struct {
         const start = self.index;
         const first = self.peekCodepoint() orelse unreachable;
         std.debug.assert(isIdentifierStart(first.value));
-        self.index += @intCast(first.len);
+        self.consumeCodepoint(first);
         self.consumeIdentTrail();
         return .{ .start = start, .end = self.index };
     }
@@ -612,7 +723,7 @@ pub const Lexer = struct {
                 },
                 '$' => _ = self.scanDollar(),
                 '`' => {
-                    if (self.scanBacktickIdentifier() == .illegal) valid = false;
+                    if (self.scanBacktickIdentifier(true) == .illegal) valid = false;
                 },
                 else => {
                     if (self.scanPrefixedLiteral(c)) |tag| {
@@ -627,7 +738,7 @@ pub const Lexer = struct {
                         if (isIdentifierStart(cp.value)) {
                             _ = self.scanIdentifier();
                         } else {
-                            self.index += @intCast(cp.len);
+                            self.consumeCodepoint(cp);
                         }
                     } else {
                         valid = false;
@@ -771,7 +882,10 @@ pub const Lexer = struct {
     }
 
     /// 扫描反引号包围的原始标识符（`` `if` ``）或包名标识符（`` `a-b.c` ``）。
-    fn scanBacktickIdentifier(self: *@This()) TokenTag {
+    ///
+    /// `emit_lint` 为 `false` 时为前瞻探测模式：只推进游标判定标签，不触发码点 lint 回调，
+    /// 避免试探失败回退后对同一码点重复报告。
+    fn scanBacktickIdentifier(self: *@This(), emit_lint: bool) TokenTag {
         std.debug.assert(self.peekAt(0) == '`');
         self.index += 1;
 
@@ -786,7 +900,17 @@ pub const Lexer = struct {
                 return .illegal;
             }
             if (c == '\n' or c == '\r') return .illegal;
-            self.index += 1;
+            if (c < 0x80) {
+                self.index += 1;
+            } else if (self.peekCodepoint()) |cp| {
+                if (emit_lint) {
+                    self.consumeCodepoint(cp);
+                } else {
+                    self.index += @intCast(cp.len);
+                }
+            } else {
+                self.index += 1;
+            }
         }
         return .illegal;
     }
@@ -796,19 +920,25 @@ pub const Lexer = struct {
         self.index += 1;
         if (self.peekAt(0) == '`') {
             const saved = self.index;
-            if (self.scanBacktickIdentifier() == .identifier) return .dollar_identifier;
+            // 先以不发射 lint 的探测模式判定反引号内容；确认可作为标识符后再回退重扫并提交诊断，
+            // 避免探测失败回退时对同一码点重复回调。
+            if (self.scanBacktickIdentifier(false) == .identifier) {
+                self.index = saved;
+                const committed = self.scanBacktickIdentifier(true);
+                std.debug.assert(committed == .identifier);
+                return .dollar_identifier;
+            }
             self.index = saved;
             return .dollar;
         }
         if (self.peekCodepoint()) |cp| {
             if (isIdentifierStart(cp.value)) {
-                const saved = self.index;
-                const span = self.scanIdentifier();
-                // 单独的 `_` 不构成 `Ident`，回退交由后续产生 `wildcard`
-                if (std.mem.eql(u8, self.raw[span.start..span.end], "_")) {
-                    self.index = saved;
-                    return .dollar;
+                // 单独的 `_` 不构成 `Ident`，先探测下一个码点，避免先扫描再回退导致 lint 重复回调
+                if (cp.value == '_') {
+                    const next = self.peekCodepointAt(@as(usize, cp.len));
+                    if (next == null or !isIdentifierContinue(next.?.value)) return .dollar;
                 }
+                _ = self.scanIdentifier();
                 return .dollar_identifier;
             }
         }
@@ -992,72 +1122,100 @@ pub const Lexer = struct {
                 if (self.hasDotDigit(isDecDigit)) return self.scanDotFloat();
                 return self.take(1, .dot);
             },
-            '*' => {
-                if (self.peekAt(1) == '*') {
-                    return if (self.peekAt(2) == '=') self.take(3, .exp_assign) else self.take(2, .exp);
-                }
-                return if (self.peekAt(1) == '=') self.take(2, .mul_assign) else self.take(1, .mul);
-            },
-            '%' => if (self.peekAt(1) == '=') self.take(2, .mod_assign) else self.take(1, .mod),
             '/' => {
                 if (self.peekAt(1) == '/') return self.scanLineComment();
                 if (self.peekAt(1) == '*') return self.scanBlockComment(true);
-                return if (self.peekAt(1) == '=') self.take(2, .div_assign) else self.take(1, .div);
+                return self.scanOperator('/');
             },
-            '+' => {
-                if (self.peekAt(1) == '+') return self.take(2, .incr);
-                return if (self.peekAt(1) == '=') self.take(2, .add_assign) else self.take(1, .add);
+            '*', '%', '+', '-', '&', '|', '^', '~', '!', '<', ':', '=', '@' => self.scanOperator(c),
+            else => self.take(1, .illegal),
+        };
+    }
+
+    /// 扫描以首字节 `c` 开头的合法运算符，并应用参考编译器的贪婪非法后缀规则。
+    ///
+    /// 首字符分支与编译器 `ScanSymbol*` 的各运算符扫描策略一致；扫描出合法运算符后，
+    /// 由 `absorbIllegalOperatorSuffix` 统一处理参考编译器会贪婪吸收的 `&` / `&=` 后缀。
+    fn scanOperator(self: *@This(), c: u8) TokenTag {
+        const tag: TokenTag = switch (c) {
+            '*' => blk: {
+                if (self.peekAt(1) == '*') {
+                    break :blk if (self.peekAt(2) == '=') self.take(3, .exp_assign) else self.take(2, .exp);
+                }
+                break :blk if (self.peekAt(1) == '=') self.take(2, .mul_assign) else self.take(1, .mul);
             },
-            '-' => {
-                if (self.peekAt(1) == '-') return self.take(2, .decr);
-                if (self.peekAt(1) == '=') return self.take(2, .sub_assign);
-                if (self.peekAt(1) == '>') return self.take(2, .arrow);
-                return self.take(1, .sub);
+            '%' => if (self.peekAt(1) == '=') self.take(2, .mod_assign) else self.take(1, .mod),
+            '/' => if (self.peekAt(1) == '=') self.take(2, .div_assign) else self.take(1, .div),
+            '+' => blk: {
+                if (self.peekAt(1) == '+') break :blk self.take(2, .incr);
+                break :blk if (self.peekAt(1) == '=') self.take(2, .add_assign) else self.take(1, .add);
             },
-            '&' => {
+            '-' => blk: {
+                if (self.peekAt(1) == '-') break :blk self.take(2, .decr);
+                if (self.peekAt(1) == '=') break :blk self.take(2, .sub_assign);
+                if (self.peekAt(1) == '>') break :blk self.take(2, .arrow);
+                break :blk self.take(1, .sub);
+            },
+            '&' => blk: {
                 if (self.peekAt(1) == '&') {
-                    return if (self.peekAt(2) == '=') self.take(3, .logical_and_assign) else self.take(2, .logical_and);
+                    break :blk if (self.peekAt(2) == '=') self.take(3, .logical_and_assign) else self.take(2, .logical_and);
                 }
-                return if (self.peekAt(1) == '=') self.take(2, .bit_and_assign) else self.take(1, .bit_and);
+                break :blk if (self.peekAt(1) == '=') self.take(2, .bit_and_assign) else self.take(1, .bit_and);
             },
-            '|' => {
+            '|' => blk: {
                 if (self.peekAt(1) == '|') {
-                    return if (self.peekAt(2) == '=') self.take(3, .logical_or_assign) else self.take(2, .logical_or);
+                    break :blk if (self.peekAt(2) == '=') self.take(3, .logical_or_assign) else self.take(2, .logical_or);
                 }
-                if (self.peekAt(1) == '>') return self.take(2, .pipeline);
-                return if (self.peekAt(1) == '=') self.take(2, .bit_or_assign) else self.take(1, .bit_or);
+                if (self.peekAt(1) == '>') break :blk self.take(2, .pipeline);
+                break :blk if (self.peekAt(1) == '=') self.take(2, .bit_or_assign) else self.take(1, .bit_or);
             },
             '^' => if (self.peekAt(1) == '=') self.take(2, .bit_xor_assign) else self.take(1, .bit_xor),
             '~' => if (self.peekAt(1) == '>') self.take(2, .composition) else self.take(1, .bit_not),
-            '!' => {
-                if (self.peekAt(1) == '=') return self.take(2, .not_equal);
+            '!' => blk: {
+                if (self.peekAt(1) == '=') break :blk self.take(2, .not_equal);
                 if (self.peekAt(1) == 'i' and self.peekAt(2) == 'n') {
                     const continues = if (self.peekCodepointAt(3)) |after|
                         isIdentifierContinue(after.value)
                     else
                         false;
-                    if (!continues) return self.take(3, .kw_not_in);
+                    if (!continues) break :blk self.take(3, .kw_not_in);
                 }
-                return self.take(1, .not);
+                break :blk self.take(1, .not);
             },
-            '<' => {
+            '<' => blk: {
                 if (self.peekAt(1) == '<') {
-                    return if (self.peekAt(2) == '=') self.take(3, .lshift_assign) else self.take(2, .lshift);
+                    break :blk if (self.peekAt(2) == '=') self.take(3, .lshift_assign) else self.take(2, .lshift);
                 }
-                if (self.peekAt(1) == '=') return self.take(2, .less_equal);
-                if (self.peekAt(1) == ':') return self.take(2, .upperbound);
-                if (self.peekAt(1) == '-') return self.take(2, .backarrow);
-                return self.take(1, .less);
+                if (self.peekAt(1) == '=') break :blk self.take(2, .less_equal);
+                if (self.peekAt(1) == ':') break :blk self.take(2, .upperbound);
+                if (self.peekAt(1) == '-') break :blk self.take(2, .backarrow);
+                break :blk self.take(1, .less);
             },
             ':' => if (self.peekAt(1) == ':') self.take(2, .double_colon) else self.take(1, .colon),
-            '=' => {
-                if (self.peekAt(1) == '=') return self.take(2, .equal);
-                if (self.peekAt(1) == '>') return self.take(2, .double_arrow);
-                return self.take(1, .assign);
+            '=' => blk: {
+                if (self.peekAt(1) == '=') break :blk self.take(2, .equal);
+                if (self.peekAt(1) == '>') break :blk self.take(2, .double_arrow);
+                break :blk self.take(1, .assign);
             },
             '@' => if (self.peekAt(1) == '!') self.take(2, .at_excl) else self.take(1, .at),
-            else => self.take(1, .illegal),
+            else => unreachable,
         };
+        return self.absorbIllegalOperatorSuffix(tag);
+    }
+
+    /// 参考编译器 `ScanSymbolPlus`、`ScanSymbolHyphen` 与 `ScanSymbolAsterisk` 会在
+    /// `+`、`-`、`*`、`**` 后贪婪吸收 `&` 及可选 `=`，组成不在合法运算符表中的单个非法词法单元。
+    /// 其余运算符扫描在匹配失败时回退游标，保持相邻运算符的合法切分。
+    fn absorbIllegalOperatorSuffix(self: *@This(), tag: TokenTag) TokenTag {
+        switch (tag) {
+            .add, .sub, .mul, .exp => {
+                if (self.peekAt(0) != '&') return tag;
+                self.index += 1;
+                if (self.peekAt(0) == '=') self.index += 1;
+                return .illegal;
+            },
+            else => return tag,
+        }
     }
 
     /// 按当前启用表把标识符整词映射为关键字标签；不命中关键字表时返回 `null`。
@@ -1091,12 +1249,20 @@ pub const Lexer = struct {
                     try self.scanMultilineString(first, true, 0)
                 else
                     try self.scanLineString(first, 0),
-                '`' => self.scanBacktickIdentifier(),
+                '`' => self.scanBacktickIdentifier(true),
                 '$' => self.scanDollar(),
                 '#' => {
                     if (self.index < self.plain_hash_end) return self.take(1, .hash);
                     const run = self.scanHashRun();
                     if (run.is_raw_string) return self.scanMultilineRawString(run.count, true);
+                    // 普通上下文中裸 `#` 不是合法前缀：与编译器 `ScanMultiLineRawString` 一致记录
+                    // `expected quote in raw string`。token 仍按 `.hash` 产出，避免级联解析诊断。
+                    const start = self.index;
+                    const found = self.peekAt(run.count);
+                    self.addLexDiagnostic(.expected_quote_in_raw_string, .{
+                        .start = start,
+                        .end = if (found != null) start + 1 else start + run.count,
+                    }, found);
                     self.plain_hash_end = self.index + run.count;
                     return self.take(1, .hash);
                 },
@@ -1110,7 +1276,7 @@ pub const Lexer = struct {
                 return self.keywordTag(self.raw[span.start..span.end]) orelse .identifier;
             }
             // 非 ASCII 的非标识符码点整体消费，避免把单个码点分成多个非法词法单元
-            self.index += @intCast(cp.len);
+            self.consumeCodepoint(cp);
             return .illegal;
         }
 
@@ -1122,15 +1288,28 @@ pub const Lexer = struct {
     /// 扫描并返回下一个词法单元；到达文件末尾时返回 `TokenTag.end`。
     ///
     /// 词法非法的源码片段返回 `TokenTag.illegal` 并推进游标；超出 `u32` 长度上限、
-    /// 游标越界或插值嵌套超出深度上限时返回对应 `Error`。
+    /// 游标越界、插值嵌套超出深度上限或启用 lint 钩子时诊断分配失败返回对应 `Error`。
+    /// 返回 lint 分配错误前恢复游标到本次调用起点，再次调用会重新扫描同一词法单元；
+    /// 本次扫描中已成功回调的 lint 钩子码点不会重复回调，仅重试未成功的码点。
     pub fn gen(self: *@This()) Error!common.Token {
         try validateSourceLen(self.raw.len);
         if (self.index > self.raw.len) return error.InvalidCursor;
+        const restart = self.index;
         if (self.index < self.raw.len and isWhitespace(self.raw[self.index])) {
             _ = self.scanWhitespace();
+            if (self.lint_error) |err| {
+                self.lint_error = null;
+                self.index = restart;
+                return err;
+            }
         }
         const start = self.index;
         const tag = try self.nextTag();
+        if (self.lint_error) |err| {
+            self.lint_error = null;
+            self.index = restart;
+            return err;
+        }
         return .{ .span = .{ .start = start, .end = self.index }, .tag = tag };
     }
 };
@@ -1628,6 +1807,65 @@ test "由语法阶段组合的多字符符号在词法阶段保持单字符输�
     });
 }
 
+test "参考编译器贪婪吸收的非法运算符序列整体返回 illegal" {
+    const cases = [_][]const u8{
+        "+&",
+        "+&=",
+        "-&",
+        "-&=",
+        "*&",
+        "*&=",
+        "**&",
+        "**&=",
+    };
+
+    for (cases) |src| {
+        try expectSingleToken(src, .illegal);
+    }
+}
+
+test "相邻运算符与嵌套泛型保持合法切分" {
+    const src = "&&&%&+*<<<>>>+-";
+    const tokens = try collectTokens(std.testing.allocator, src);
+    defer std.testing.allocator.free(tokens);
+
+    try verify_token_kind(tokens, &.{
+        .logical_and,
+        .bit_and,
+        .mod,
+        .bit_and,
+        .add,
+        .mul,
+        .lshift,
+        .less,
+        .greater,
+        .greater,
+        .greater,
+        .add,
+        .sub,
+    });
+    try std.testing.expectEqual(common.Span{ .start = 0, .end = 2 }, tokens[0].span);
+    try std.testing.expectEqual(common.Span{ .start = 7, .end = 9 }, tokens[6].span);
+    try std.testing.expectEqual(common.Span{ .start = 13, .end = 14 }, tokens[11].span);
+
+    const generic = try collectTokens(std.testing.allocator, "Array<Array<Map<String, Int64>>>");
+    defer std.testing.allocator.free(generic);
+    try verify_token_kind(generic, &.{
+        .identifier,
+        .less,
+        .identifier,
+        .less,
+        .identifier,
+        .less,
+        .identifier,
+        .comma,
+        .kw_int64,
+        .greater,
+        .greater,
+        .greater,
+    });
+}
+
 test "!in 后紧跟标识符字符时不合并为 kw_not_in" {
     const tokens = try collectTokens(std.testing.allocator, "!in !info !in1 !in_a !in(x)");
     defer std.testing.allocator.free(tokens);
@@ -1897,6 +2135,29 @@ test "多行字符串字面量" {
     for (illegal_cases) |src| {
         try expectSingleToken(src, .illegal);
     }
+}
+
+test "裸井号非引号前缀记录词法诊断但保持井号词法单元" {
+    var lexer = try Lexer.new("@M[#]");
+    var saw_diag = false;
+    while (true) {
+        const tok = try lexer.gen();
+        try std.testing.expect(tok.tag != .illegal);
+        if (tok.tag == .end) break;
+    }
+    for (lexer.lexDiagnostics()) |diag| {
+        try std.testing.expectEqual(LexDiagnosticCode.expected_quote_in_raw_string, diag.code);
+        saw_diag = true;
+    }
+    try std.testing.expect(saw_diag);
+
+    var quote_lexer = try Lexer.new("@M(#)");
+    while ((try quote_lexer.gen()).tag != .end) {}
+    try std.testing.expectEqual(@as(usize, 1), quote_lexer.lexDiagnostics().len);
+
+    var clean = try Lexer.new("#\"\"# ##\"x\"##");
+    while ((try clean.gen()).tag != .end) {}
+    try std.testing.expectEqual(@as(usize, 0), clean.lexDiagnostics().len);
 }
 
 test "多行原始字符串字面量与普通井号" {
@@ -2202,6 +2463,28 @@ test "美元符号与美元标识符" {
     });
 }
 
+test "美元反引号前瞻保持既有词法单元与字节区间" {
+    const Case = struct {
+        source: []const u8,
+        tags: []const TokenTag,
+        spans: []const common.Span,
+    };
+    const cases = [_]Case{
+        .{ .source = "$`if`", .tags = &.{.dollar_identifier}, .spans = &.{.{ .start = 0, .end = 5 }} },
+        .{ .source = "$`a-b`", .tags = &.{ .dollar, .package_identifier }, .spans = &.{ .{ .start = 0, .end = 1 }, .{ .start = 1, .end = 6 } } },
+        .{ .source = "$_x", .tags = &.{.dollar_identifier}, .spans = &.{.{ .start = 0, .end = 3 }} },
+        .{ .source = "$_", .tags = &.{ .dollar, .wildcard }, .spans = &.{ .{ .start = 0, .end = 1 }, .{ .start = 1, .end = 2 } } },
+    };
+    for (cases) |case| {
+        const tokens = try collectTokens(std.testing.allocator, case.source);
+        defer std.testing.allocator.free(tokens);
+        try verify_token_kind(tokens, case.tags);
+        for (tokens, case.spans) |tok, span| {
+            try std.testing.expectEqual(span, tok.span);
+        }
+    }
+}
+
 test "完整仓颉代码片段词法分析" {
     const src =
         \\package org::`my-pkg`.sub
@@ -2232,4 +2515,303 @@ test "完整仓颉代码片段词法分析" {
         .l_curl,     .nl,         .identifier,      .add_assign,         .identifier,      .nl,              .r_curl,
         .nl,         .r_curl,     .nl,              .kw_return,          .identifier,      .nl,              .r_curl,
     });
+}
+
+/// 测试钩子记录的一次不安全码点回调参数。
+const TestLintCall = struct {
+    file: common.FileId,
+    cp: u21,
+    range: common.TextRange,
+};
+
+/// 测试用前端 lint 钩子桩：记录码点回调参数，供词法钩子测试断言调用次数、文件、码点与区间。
+const TestLintHook = struct {
+    calls: std.ArrayListUnmanaged(TestLintCall) = .empty,
+
+    /// 释放回调记录列表。
+    fn deinit(self: *TestLintHook) void {
+        self.calls.deinit(std.testing.allocator);
+    }
+
+    /// 记录一次不安全码点回调。
+    fn onUnsecureCodepoint(ctx: *anyopaque, file: common.FileId, cp: u21, byte_range: common.TextRange) lint_hook.Error!void {
+        const self: *TestLintHook = @ptrCast(@alignCast(ctx));
+        try self.calls.append(std.testing.allocator, .{ .file = file, .cp = cp, .range = byte_range });
+    }
+
+    /// 语法回调在词法测试中不应被触发。
+    fn onNewline(_: *anyopaque, _: common.FileId, _: common.TextRange, _: common.TextRange, _: []const u8, _: []const u8) lint_hook.Error!void {}
+
+    /// 语法回调在词法测试中不应被触发。
+    fn onModifier(_: *anyopaque, _: common.FileId, _: common.SyntaxKind, _: lint_hook.ModifierScope, _: bool, _: []const common.Modifier, _: []const common.TextRange, _: common.TextRange) lint_hook.Error!void {}
+
+    /// 构造绑定本测试桩的前端 lint 钩子。
+    fn hook(self: *TestLintHook) lint_hook.LintHook {
+        return .{
+            .ctx = @ptrCast(self),
+            .check_unsecure_unicode = onUnsecureCodepoint,
+            .check_confusing_newline = onNewline,
+            .check_redundant_modifier = onModifier,
+        };
+    }
+};
+
+/// 用测试钩子完成整份源码词法分析，所有回调记录写入 `state`。
+fn lexWithTestHook(source: []const u8, file: common.FileId, state: *TestLintHook) !void {
+    var lexer = try Lexer.newWithTableAndLint(source, common.features.default_lexer_table, state.hook(), file);
+    while (true) {
+        const token = try lexer.gen();
+        if (token.tag == .end) break;
+    }
+}
+
+test "Lexer lint 钩子在各词法容器中按码点字节区间精确回调一次" {
+    const Case = struct {
+        source: []const u8,
+        cp: u21,
+        start: u32,
+        end: u32,
+    };
+    const cases = [_]Case{
+        .{ .source = "// \u{FFFD}", .cp = 0xFFFD, .start = 3, .end = 6 },
+        .{ .source = "/* \u{202E} */", .cp = 0x202E, .start = 3, .end = 6 },
+        .{ .source = "\"\u{FFFD}\"", .cp = 0xFFFD, .start = 1, .end = 4 },
+        .{ .source = "'\u{202E}'", .cp = 0x202E, .start = 1, .end = 4 },
+        .{ .source = "\"a${b\u{202E}}\"", .cp = 0x202E, .start = 5, .end = 8 },
+        .{ .source = "\"\"\"\n\u{FFFD}\"\"\"", .cp = 0xFFFD, .start = 4, .end = 7 },
+        .{ .source = "#\"\u{FFFD}\"#", .cp = 0xFFFD, .start = 2, .end = 5 },
+        .{ .source = "J\"\u{FFFD}\"", .cp = 0xFFFD, .start = 2, .end = 5 },
+        .{ .source = "r'\u{FFFD}'", .cp = 0xFFFD, .start = 2, .end = 5 },
+        .{ .source = "b'\u{FFFD}'", .cp = 0xFFFD, .start = 2, .end = 5 },
+        .{ .source = "x\u{FFFD}y", .cp = 0xFFFD, .start = 1, .end = 4 },
+        .{ .source = "\u{2400}", .cp = 0x2400, .start = 0, .end = 3 },
+        .{ .source = "`\u{FFFD}`", .cp = 0xFFFD, .start = 1, .end = 4 },
+        // 反引号前瞻失败回退后由后续正常扫描提交，同一码点只回调一次。
+        .{ .source = "$`a-\u{FFFD}`", .cp = 0xFFFD, .start = 4, .end = 7 },
+        .{ .source = "\"${$`a-\u{FFFD}`}\"", .cp = 0xFFFD, .start = 7, .end = 10 },
+        // 反引号前瞻成功提交 `$` 标识符时，探测阶段不回调，提交阶段仅回调一次。
+        .{ .source = "$`\u{202E}`", .cp = 0x202E, .start = 2, .end = 5 },
+        // 标识符前瞻回退（单独的 `_`）不消费码点；`_` 后接续字符时提交扫描。
+        .{ .source = "$_\u{202E}", .cp = 0x202E, .start = 2, .end = 5 },
+    };
+    const file = common.FileId{ .index = 0, .generation = 0 };
+
+    for (cases) |case| {
+        var state: TestLintHook = .{};
+        defer state.deinit();
+        try lexWithTestHook(case.source, file, &state);
+        try std.testing.expectEqual(@as(usize, 1), state.calls.items.len);
+        for (state.calls.items) |call| {
+            try std.testing.expectEqual(file, call.file);
+            try std.testing.expectEqual(case.cp, call.cp);
+            try std.testing.expectEqual(common.TextRange{ .start = case.start, .end = case.end }, call.range);
+        }
+    }
+}
+
+test "Lexer 反引号前瞻在 lint 分配失败前不触发探测回调" {
+    const FailingHook = struct {
+        calls: usize = 0,
+
+        /// 记录回调次数并固定返回 `OutOfMemory`。
+        fn onUnsecureCodepoint(ctx: *anyopaque, _: common.FileId, _: u21, _: common.TextRange) lint_hook.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return error.OutOfMemory;
+        }
+
+        /// 语法回调在词法测试中不应被触发。
+        fn onNewline(_: *anyopaque, _: common.FileId, _: common.TextRange, _: common.TextRange, _: []const u8, _: []const u8) lint_hook.Error!void {}
+
+        /// 语法回调在词法测试中不应被触发。
+        fn onModifier(_: *anyopaque, _: common.FileId, _: common.SyntaxKind, _: lint_hook.ModifierScope, _: bool, _: []const common.Modifier, _: []const common.TextRange, _: common.TextRange) lint_hook.Error!void {}
+
+        /// 构造绑定本测试钩子的前端 lint 钩子。
+        fn hook(self: *@This()) lint_hook.LintHook {
+            return .{
+                .ctx = @ptrCast(self),
+                .check_unsecure_unicode = onUnsecureCodepoint,
+                .check_confusing_newline = onNewline,
+                .check_redundant_modifier = onModifier,
+            };
+        }
+    };
+
+    const source = "$`a-\u{FFFD}`";
+    var state: FailingHook = .{};
+    var lexer = try Lexer.newWithTableAndLint(
+        source,
+        common.features.default_lexer_table,
+        state.hook(),
+        common.FileId{ .index = 1, .generation = 0 },
+    );
+    const dollar = try lexer.gen();
+    try std.testing.expectEqual(TokenTag.dollar, dollar.tag);
+    try std.testing.expectEqual(common.Span{ .start = 0, .end = 1 }, dollar.span);
+    // 前瞻探测未提交词法单元，不提前回调 lint，也不因分配失败反复回退重扫。
+    try std.testing.expectEqual(@as(usize, 0), state.calls);
+    try std.testing.expectError(error.OutOfMemory, lexer.gen());
+    try std.testing.expectEqual(@as(usize, 1), state.calls);
+    try std.testing.expectEqual(@as(u32, 1), lexer.index);
+}
+
+test "Lexer lint 钩子 OOM 重试不重复回调已成功码点" {
+    const FlakyHook = struct {
+        calls: usize = 0,
+        applied: usize = 0,
+        fail_at: usize = 2,
+        seen: [4]TestLintCall = undefined,
+
+        /// 第 `fail_at` 次回调返回 `OutOfMemory`，成功回调记录码点与区间。
+        fn onUnsecureCodepoint(ctx: *anyopaque, file: common.FileId, cp: u21, byte_range: common.TextRange) lint_hook.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == self.fail_at) return error.OutOfMemory;
+            self.seen[self.applied] = .{ .file = file, .cp = cp, .range = byte_range };
+            self.applied += 1;
+        }
+
+        /// 语法回调在词法测试中不应被触发。
+        fn onNewline(_: *anyopaque, _: common.FileId, _: common.TextRange, _: common.TextRange, _: []const u8, _: []const u8) lint_hook.Error!void {}
+
+        /// 语法回调在词法测试中不应被触发。
+        fn onModifier(_: *anyopaque, _: common.FileId, _: common.SyntaxKind, _: lint_hook.ModifierScope, _: bool, _: []const common.Modifier, _: []const common.TextRange, _: common.TextRange) lint_hook.Error!void {}
+
+        /// 构造绑定本测试钩子的前端 lint 钩子。
+        fn hook(self: *@This()) lint_hook.LintHook {
+            return .{
+                .ctx = @ptrCast(self),
+                .check_unsecure_unicode = onUnsecureCodepoint,
+                .check_confusing_newline = onNewline,
+                .check_redundant_modifier = onModifier,
+            };
+        }
+    };
+
+    const file = common.FileId{ .index = 2, .generation = 1 };
+    // 单个标识符内含两个非 ASCII 码点：首个成功回调后第二个回调失败。
+    const source = "x\u{FFFD}\u{202E} y";
+    var state: FlakyHook = .{};
+    var lexer = try Lexer.newWithTableAndLint(source, common.features.default_lexer_table, state.hook(), file);
+    try std.testing.expectError(error.OutOfMemory, lexer.gen());
+    try std.testing.expectEqual(@as(u32, 0), lexer.index);
+    try std.testing.expectEqual(@as(usize, 2), state.calls);
+    try std.testing.expectEqual(@as(usize, 1), state.applied);
+
+    // 重试同一词法单元：首个码点不重复回调，仅重试失败的第二个码点。
+    const tok = try lexer.gen();
+    try std.testing.expectEqual(TokenTag.identifier, tok.tag);
+    try std.testing.expectEqual(common.Span{ .start = 0, .end = 7 }, tok.span);
+    try std.testing.expectEqual(@as(usize, 3), state.calls);
+    try std.testing.expectEqual(@as(usize, 2), state.applied);
+    try std.testing.expectEqual(file, state.seen[0].file);
+    try std.testing.expectEqual(@as(u21, 0xFFFD), state.seen[0].cp);
+    try std.testing.expectEqual(common.TextRange{ .start = 1, .end = 4 }, state.seen[0].range);
+    try std.testing.expectEqual(@as(u21, 0x202E), state.seen[1].cp);
+    try std.testing.expectEqual(common.TextRange{ .start = 4, .end = 7 }, state.seen[1].range);
+
+    // 后续词法单元保持既有词法结果且不重复回调。
+    const next = try lexer.gen();
+    try std.testing.expectEqual(TokenTag.identifier, next.tag);
+    try std.testing.expectEqual(common.Span{ .start = 8, .end = 9 }, next.span);
+    try std.testing.expectEqual(@as(usize, 3), state.calls);
+}
+
+test "Lexer lint 钩子处理连续码点并忽略非法 UTF-8 字节" {
+    const file = common.FileId{ .index = 4, .generation = 1 };
+    {
+        var state: TestLintHook = .{};
+        defer state.deinit();
+        try lexWithTestHook("    // \u{FFFD}\u{FFFD} \u{07FF}", file, &state);
+        // 钩子对全部非 ASCII 码点触发，安全码点由 lint 规则实现自行忽略。
+        try std.testing.expectEqual(@as(usize, 3), state.calls.items.len);
+        try std.testing.expectEqual(common.TextRange{ .start = 7, .end = 10 }, state.calls.items[0].range);
+        try std.testing.expectEqual(common.TextRange{ .start = 10, .end = 13 }, state.calls.items[1].range);
+        try std.testing.expectEqual(common.TextRange{ .start = 14, .end = 16 }, state.calls.items[2].range);
+        try std.testing.expectEqual(@as(u21, 0xFFFD), state.calls.items[0].cp);
+        try std.testing.expectEqual(@as(u21, 0xFFFD), state.calls.items[1].cp);
+        try std.testing.expectEqual(@as(u21, 0x07FF), state.calls.items[2].cp);
+        try std.testing.expectEqual(file, state.calls.items[0].file);
+    }
+
+    const malformed = [_][]const u8{
+        "// \xff",
+        "\"\xff\"",
+        "/* \xc0\xaf */",
+        "#\"\xef\xbf\"#",
+        "`a-\xff`",
+    };
+    for (malformed) |source| {
+        var state: TestLintHook = .{};
+        defer state.deinit();
+        try lexWithTestHook(source, file, &state);
+        try std.testing.expectEqual(@as(usize, 0), state.calls.items.len);
+    }
+
+    {
+        var state: TestLintHook = .{};
+        defer state.deinit();
+        try lexWithTestHook("// \xff\u{FFFD}", file, &state);
+        try std.testing.expectEqual(@as(usize, 1), state.calls.items.len);
+        try std.testing.expectEqual(common.TextRange{ .start = 4, .end = 7 }, state.calls.items[0].range);
+    }
+}
+
+test "Lexer lint 钩子关闭与启用状态保持既有词法单元" {
+    const source = "let \u{FFFD}x = \"\u{202E}\"\n";
+    const baseline = try collectTokens(std.testing.allocator, source);
+    defer std.testing.allocator.free(baseline);
+
+    var disabled = try Lexer.newWithTableAndLint(
+        source,
+        common.features.default_lexer_table,
+        null,
+        common.FileId.invalid,
+    );
+    try std.testing.expect(disabled.lint_hook == null);
+    try std.testing.expectEqual(common.FileId.invalid, disabled.file);
+    var disabled_tokens: std.ArrayListUnmanaged(common.Token) = .empty;
+    defer disabled_tokens.deinit(std.testing.allocator);
+    while (true) {
+        const token = try disabled.gen();
+        if (token.tag == .end) break;
+        try disabled_tokens.append(std.testing.allocator, token);
+    }
+    try std.testing.expectEqual(baseline.len, disabled_tokens.items.len);
+    for (baseline, disabled_tokens.items) |expected, actual| {
+        try std.testing.expectEqual(expected.tag, actual.tag);
+        try std.testing.expectEqual(expected.span, actual.span);
+    }
+
+    var state: TestLintHook = .{};
+    defer state.deinit();
+    try lexWithTestHook(source, common.FileId{ .index = 0, .generation = 0 }, &state);
+    try std.testing.expectEqual(@as(usize, 2), state.calls.items.len);
+}
+
+test "Lexer.file 原样保存构造参数且不因钩子关闭改写" {
+    const file = common.FileId{ .index = 7, .generation = 2 };
+    var disabled = try Lexer.newWithTableAndLint(
+        "abc",
+        common.features.default_lexer_table,
+        null,
+        file,
+    );
+    try std.testing.expect(disabled.lint_hook == null);
+    try std.testing.expectEqual(file, disabled.file);
+    const tok = try disabled.gen();
+    try std.testing.expectEqual(TokenTag.identifier, tok.tag);
+
+    const default_lexer = try Lexer.new("abc");
+    try std.testing.expectEqual(common.FileId.invalid, default_lexer.file);
+    const features_lexer = try Lexer.newWithFeatures("abc", common.features.default_set);
+    try std.testing.expectEqual(common.FileId.invalid, features_lexer.file);
+    const table_lexer = try Lexer.newWithTable("abc", common.features.default_lexer_table);
+    try std.testing.expectEqual(common.FileId.invalid, table_lexer.file);
+
+    var state: TestLintHook = .{};
+    defer state.deinit();
+    try lexWithTestHook("x\u{FFFD}", file, &state);
+    try std.testing.expectEqual(@as(usize, 1), state.calls.items.len);
+    try std.testing.expectEqual(file, state.calls.items[0].file);
 }

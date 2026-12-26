@@ -61,24 +61,39 @@ pub const LocalSymbol = struct {
     is_mut: bool,
     /// 声明为 `let` 且未带初始化表达式；允许在控制流各分支中执行一次普通赋值完成初始化。
     is_uninitialized_let: bool = false,
+    /// 任意未带初始化表达式的局部绑定（`let`/`var`）；用于读取前初始化检查。
+    is_uninitialized_binding: bool = false,
+    /// 是否为局部 `const` 绑定；用于编译期常量表达式检查。
+    is_const_binding: bool = false,
     /// 非函数局部绑定的显式类型注解（省略时为 `null`，由 `typeck` 推导）。
     annotated_ty: ?TypeId = null,
     /// 局部 `func` 对应的头部签名索引（非函数为 `null`，指向 `FileResolveData.local_callables`）。
     callable_sig_idx: ?u32 = null,
     /// 是否属于形参、条件模式或资源声明引入（用于检测紧跟语句块内同级重定义）。
     is_block_head_binding: bool = false,
-    /// 声明所在的调用帧序号（用于跨帧闭包捕获判定）。
-    frame_index: u32 = 0,
+    /// 声明所在的最内层词法作用域序号（用于局部符号同作用域重定义/重载冲突判定）。
+    scope_idx: u32 = std.math.maxInt(u32),
     /// 所属可调用体的包级 `DefId`（若声明于包级方法/构造器/函数内）。
     callable_def: ?DefId = null,
 };
 
+/// 形参默认值表达式的源码区间及其所属调用帧（用于默认参数值作用域判定）。
+pub const DefaultValueRange = struct {
+    /// 默认值所在调用帧在 `FileResolveData.frames` 中的下标。
+    frame: u32,
+    /// 默认值表达式在源文件中的左闭右开字节区间。
+    range: common.TextRange,
+};
+
 /// 词法解析阶段记录的调用帧元信息（供闭包捕获与嵌套上下文查询）。
 pub const FrameInfo = struct {
-    kind: u8 = 0,
-    def: ?DefId = null,
     parent: ?u32 = null,
-    enclosing_member: ?u32 = null,
+    /// 该调用帧对应的声明源码区间（文件根帧为整文件区间）。
+    range: common.TextRange = .zero,
+    /// 可调用体声明所在的最内层词法作用域下标；文件根帧为 `null`。
+    decl_scope: ?u32 = null,
+    /// 可调用体形参表与函数体顶层声明共享的词法作用域下标；文件根帧为 `null`。
+    own_scope: ?u32 = null,
 };
 
 /// 当前文件版本中包级声明的易漂移源码位置信息（分配于 `FileQueryState.sema_arena`，随单文件编辑自动刷新）。
@@ -189,6 +204,8 @@ pub const FileResolveData = struct {
     local_callables: []const CallableHeaderSig = &.{},
     /// 本文件词法解析记录的调用帧表（按帧序号索引）。
     frames: []const FrameInfo = &.{},
+    /// 本文件全部形参默认值表达式区间及其所属调用帧。
+    default_value_ranges: []const DefaultValueRange = &.{},
     /// 本文件内各包级 `DefId` 在当前文件版本中的精确 `HirKey` 与源码区间映射。
     def_source_infos: std.AutoHashMapUnmanaged(DefId, DefSourceInfo) = .empty,
 
@@ -196,6 +213,10 @@ pub const FileResolveData = struct {
     explicit_imports: std.AutoHashMapUnmanaged(InternedId, []const ExportEntry) = .empty,
     /// 当前文件显式导入的包名或包别名映射。
     explicit_pkg_imports: std.AutoHashMapUnmanaged(InternedId, PackageId) = .empty,
+    /// 同一包别名被多个不同包导入时的冲突表。
+    ambiguous_pkgs: std.AutoHashMapUnmanaged(InternedId, void) = .empty,
+    /// 同一名字从多个包显式或通配符导入时的冲突表。
+    ambiguous_names: std.AutoHashMapUnmanaged(InternedId, void) = .empty,
     /// 当前文件通配符导入来源包列表（含隐式 `std.core.*`）。
     glob_import_pkgs: []const PackageId = &.{},
     visible_extends: VisibleExtendIndex = .{},

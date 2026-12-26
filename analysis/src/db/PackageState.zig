@@ -101,7 +101,9 @@ pub const DefFlags = packed struct(u16) {
     is_c: bool = false,
     is_variadic: bool = false,
     has_body: bool = false,
-    _pad: u2 = 0,
+    /// 是否为可执行入口 `main` 声明（不参与普通标识符重定义）。
+    is_entry_main: bool = false,
+    _pad: u1 = 0,
 
     /// 从 HIR 修饰符切片构造标志位集合（委托给 `ModifierSet.flags`）。
     pub fn fromModifiers(modifiers: []const common.Modifier, has_body: bool, is_variadic: bool) DefFlags {
@@ -185,6 +187,14 @@ pub const AnnotationMeta = struct {
     annotation_targets: u16 = 0,
     /// `@Attribute` 登记的属性名；切片由 `PackageState.arena` 分配。
     attrs: []const InternedId = &.{},
+    /// 自定义 `@APILevel[since: "x.y.z"]` 注解声明的最低 API 版本文本。
+    api_level_since: ?InternedId = null,
+    /// 自定义 `@APILevel[syscap: "X"]` 注解声明的系统能力标识。
+    api_level_syscap: ?InternedId = null,
+    /// 是否带有 `@!Hide` 注解。
+    has_hide: bool = false,
+    /// `@!Hide[isChecked: true/false]` 的实参值，默认 `false`。
+    hide_checked: bool = false,
 };
 
 /// 包级声明对象记录（顶层声明、类型成员、构造器、枚举构造器、`extend` 块）。
@@ -260,6 +270,8 @@ pub const CallableParamSig = struct {
     ty: TypeId,
     is_named: bool,
     has_default: bool,
+    /// 形参名在源码中是否以反引号原始标识符书写。
+    is_raw: bool = false,
 };
 
 /// 可调用声明的不依赖函数体的头部签名（包级签名分配于 `PackageState.arena`，局部函数签名分配于 `FileQueryState.sema_arena`）。
@@ -420,7 +432,7 @@ pub const PackageState = struct {
         return null;
     }
 
-    /// 释放 `PackageState` 独占的 `arena` 内存池（所有内部哈希表与切片均分配于 `arena`）。
+    /// 释放 `PackageState` 独占的 `arena` 内存池（所有内部哈希表、切片与包诊断均分配于 `arena`）。
     pub fn deinit(self: *PackageState) void {
         self.arena.deinit();
         self.* = undefined;

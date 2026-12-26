@@ -29,6 +29,12 @@ pub const Ticket = core.types.Ticket;
 pub const Engine = core.engine.Engine;
 pub const freeResult = core.engine.freeResult;
 
+/// 片段布局结果：产物文本与每个 token 的输出区间。
+pub const Layout = core.fragment.Layout;
+
+/// 把产物 token 序列拼接为片段文本与每个 token 的输出区间；返回的 `Layout` 由调用方执行 `deinit`。
+pub const layoutText = core.fragment.layoutText;
+
 test {
     _ = @import("macro-rt-core");
 }

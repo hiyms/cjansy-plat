@@ -13,9 +13,11 @@
 
 const std = @import("std");
 const common = @import("common");
+const lint_hook = @import("../lint_hook.zig");
 const TokenTag = common.TokenTag;
 const SyntaxKind = common.SyntaxKind;
 const parser_mod = @import("../parser.zig");
+const modifier_mod = @import("../modifier.zig");
 const Parser = parser_mod.Parser;
 const expr = parser_mod.expr;
 const type_parser = parser_mod.type_parser;
@@ -298,7 +300,16 @@ pub fn isBuiltinAnnotationAtIndex(p: *const Parser, at_idx: usize) bool {
     if (after < p.tokens.len and p.tokens[after].tag == .dot) return false;
     const name = p.tokenText(p.tokens[name_idx]);
     if (at_tag == .at_excl) return std.mem.eql(u8, name, "Annotation");
-    return common.annotation.isBuiltinAnnotationNameWithFeatures(name, p.features);
+    if (common.annotation.isBuiltinAnnotationNameWithFeatures(name, p.features)) return true;
+    if (!p.parse_custom_annotations) return false;
+    // 自定义注解：`@a.b.Name`（可带 `[...]` 参数）；带 `(...)` 的仍按宏调用处理。
+    var cur = p.nextSignificantIndex(name_idx + 1, true);
+    while (cur < p.tokens.len and p.tokens[cur].tag == .dot) {
+        const next = p.nextSignificantIndex(cur + 1, true);
+        if (next >= p.tokens.len or !p.tokens[next].tag.isIdentLike()) return false;
+        cur = p.nextSignificantIndex(next + 1, true);
+    }
+    return !(cur < p.tokens.len and p.tokens[cur].tag == .l_paren);
 }
 
 /// 只读判断当前位置是否位于内置注解起始处。
@@ -347,6 +358,14 @@ fn skipMacroOrAnnotationHeaderIndex(p: *const Parser, start_idx: usize) usize {
         idx = skipBracketedIndex(p, idx);
     }
     return idx;
+}
+
+/// 只读判定 `start_idx` 处的无括号宏调用是否链接到下一个 `@`/`@!` 宏调用（`@A @B(...)`）。
+fn isMacroCallChainAtIndex(p: *const Parser, start_idx: usize) bool {
+    const after = skipMacroOrAnnotationHeaderIndex(p, start_idx);
+    if (after >= p.tokens.len) return false;
+    const tag = p.tokens[after].tag;
+    return tag == .at or tag == .at_excl;
 }
 
 /// 只读判断当前是否位于 `import` 导入声明（允许前置内置注解如 `@When[...]` 与访问修饰符）。
@@ -589,27 +608,23 @@ fn isConstModifierAtIndex(p: *const Parser, const_idx: usize, scope: DeclScope) 
     return false;
 }
 
-/// 按长度快速筛选标识符修饰符类别，避免对常规标识符执行多次字符串比较。
-const IdentModifierKind = enum {
-    none,
-    common,
-    specific,
-    late,
-};
-
 /// 分类标识符文本是否为 `common`、`specific` 或 `late`。
-inline fn classifyIdentModifier(text: []const u8) IdentModifierKind {
-    return switch (text.len) {
-        4 => if (std.mem.eql(u8, text, "late")) .late else .none,
-        6 => if (std.mem.eql(u8, text, "common")) .common else .none,
-        8 => if (std.mem.eql(u8, text, "specific")) .specific else .none,
-        else => .none,
-    };
+inline fn classifyIdentModifier(text: []const u8) modifier_mod.IdentModifier {
+    return modifier_mod.classifyIdent(text);
 }
 
-/// 统一只读判定物理下标 `idx` 处的词法单元在 `scope` 下是否属于声明修饰符。
-fn isModifierAtIndex(p: *const Parser, idx: usize, scope: DeclScope) bool {
-    if (idx >= p.tokens.len) return false;
+/// 单个已确认属于声明修饰符的词法单元分类结果。
+const ClassifiedModifier = struct {
+    /// 词法单元对应的修饰符。
+    modifier: common.Modifier,
+    /// 标识符形态上下文修饰符需要改写发射的 `SyntaxKind`；其余形态为 `null`。
+    rewrite_kind: ?SyntaxKind = null,
+};
+
+/// 只读判定并分类物理下标 `idx` 处的词法单元在 `scope` 下作为声明修饰符的结果；
+/// 不属于声明修饰符时返回 `null`。
+fn classifyModifierAtIndex(p: *const Parser, idx: usize, scope: DeclScope) ?ClassifiedModifier {
+    if (idx >= p.tokens.len) return null;
     const tok = p.tokens[idx];
 
     // 局部语句块中仅允许 `unsafe` 与修饰函数的 `const` 作为声明修饰符
@@ -617,11 +632,14 @@ fn isModifierAtIndex(p: *const Parser, idx: usize, scope: DeclScope) bool {
         return switch (tok.tag) {
             .kw_unsafe => blk: {
                 const next = p.nextSignificantIndex(idx + 1, true);
-                break :blk next < p.tokens.len and
-                    (p.tokens[next].tag == .kw_func or p.tokens[next].tag == .kw_const);
+                break :blk if (next < p.tokens.len and
+                    (p.tokens[next].tag == .kw_func or p.tokens[next].tag == .kw_const))
+                    .{ .modifier = .unsafe }
+                else
+                    null;
             },
-            .kw_const => isConstModifierAtIndex(p, idx, scope),
-            else => false,
+            .kw_const => if (isConstModifierAtIndex(p, idx, scope)) .{ .modifier = .const_ } else null,
+            else => null,
         };
     }
 
@@ -639,61 +657,133 @@ fn isModifierAtIndex(p: *const Parser, idx: usize, scope: DeclScope) bool {
         => blk: {
             if (in_type_body) {
                 const next = p.nextSignificantIndex(idx + 1, true);
-                if (next < p.tokens.len and p.tokens[next].tag == .l_paren) break :blk false;
+                if (next < p.tokens.len and p.tokens[next].tag == .l_paren) break :blk null;
             }
-            break :blk true;
+            break :blk .{ .modifier = modifier_mod.fromTokenTag(tok.tag).? };
         },
         .kw_static,
         .kw_mut,
         .kw_unsafe,
         .kw_operator,
-        => true,
-        .kw_const => isConstModifierAtIndex(p, idx, scope),
+        => .{ .modifier = modifier_mod.fromTokenTag(tok.tag).? },
+        .kw_const => if (isConstModifierAtIndex(p, idx, scope)) .{ .modifier = .const_ } else null,
         .identifier, .kw_common, .kw_specific => blk: {
-            switch (classifyIdentModifier(p.tokenText(tok))) {
-                .common, .specific => {
+            break :blk switch (classifyIdentModifier(p.tokenText(tok))) {
+                .common => {
                     if (in_type_body) {
                         const next = p.nextSignificantIndex(idx + 1, true);
-                        if (next < p.tokens.len and p.tokens[next].tag == .l_paren) break :blk false;
+                        if (next < p.tokens.len and p.tokens[next].tag == .l_paren) break :blk null;
                     }
-                    break :blk true;
+                    break :blk .{
+                        .modifier = .common,
+                        .rewrite_kind = if (tok.tag == .identifier) .kw_common else null,
+                    };
+                },
+                .specific => {
+                    if (in_type_body) {
+                        const next = p.nextSignificantIndex(idx + 1, true);
+                        if (next < p.tokens.len and p.tokens[next].tag == .l_paren) break :blk null;
+                    }
+                    break :blk .{
+                        .modifier = .specific,
+                        .rewrite_kind = if (tok.tag == .identifier) .kw_specific else null,
+                    };
                 },
                 .late => {
                     const next = p.nextSignificantIndex(idx + 1, true);
-                    break :blk next < p.tokens.len and p.tokens[next].tag == .kw_macro;
+                    break :blk if (next < p.tokens.len and p.tokens[next].tag == .kw_macro)
+                        .{ .modifier = .late }
+                    else
+                        null;
                 },
-                .none => break :blk false,
-            }
+                .none => null,
+            };
         },
-        else => false,
+        else => null,
     };
 }
 
-/// 消费声明修饰符序列。
+/// 统一只读判定物理下标 `idx` 处的词法单元在 `scope` 下是否属于声明修饰符。
+inline fn isModifierAtIndex(p: *const Parser, idx: usize, scope: DeclScope) bool {
+    return classifyModifierAtIndex(p, idx, scope) != null;
+}
+
+/// 将前端声明作用域映射为 lint 钩子的修饰符作用域。
+fn toModifierScope(scope: DeclScope) lint_hook.ModifierScope {
+    return switch (scope) {
+        .top_level => .top_level,
+        .class_body => .class_body,
+        .interface_body => .interface_body,
+        else => .other,
+    };
+}
+
+/// 消费声明修饰符序列，并在启用 lint 时收集完整修饰符与 token 区间调用冗余修饰符检查。
 ///
 /// `common`、`specific` 一般已由词法阶段带 `kw_common`、`kw_specific` 标签到达，`bump` 直接
 /// 按该 `SyntaxKind` 发射；对外部传入的标识符形态（与 `late` 同形）仍统一改写为对应标签，
-/// 使降低阶段只在一处识别这些上下文修饰符。
-fn parseDeclModifiers(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
+/// 使降低阶段只在一处识别这些上下文修饰符。`decl_kind` 为后续声明的 `common.SyntaxKind`。
+/// `parse_scope` 只用于修饰符消费容错（局部函数/变量按类体成员形态保留节点），
+/// `lint_scope` 保留原始声明作用域供 lint 语义与成员抽象性判定；
+/// 所属类抽象性取 `p.owner_abstract`，仅真实 `class_body` 中的函数、变量与属性声明生效。
+/// 返回本次修饰符序列中是否包含 `abstract`。
+fn parseDeclModifiers(
+    p: *Parser,
+    parse_scope: DeclScope,
+    lint_scope: DeclScope,
+    decl_kind: SyntaxKind,
+) std.mem.Allocator.Error!bool {
+    const collect = p.lint_hook != null;
+    var modifiers: std.ArrayListUnmanaged(common.Modifier) = .empty;
+    defer if (collect) modifiers.deinit(p.allocator);
+    var mod_ranges: std.ArrayListUnmanaged(common.TextRange) = .empty;
+    defer if (collect) mod_ranges.deinit(p.allocator);
+    var saw_abstract = false;
+
     while (true) {
         const idx = p.sig_idx;
-        if (!isModifierAtIndex(p, idx, scope)) break;
+        const classified = classifyModifierAtIndex(p, idx, parse_scope) orelse break;
         const tok = p.tokens[idx];
-        if (tok.tag == .identifier) {
-            switch (classifyIdentModifier(p.tokenText(tok))) {
-                .common => {
-                    try p.bumpAs(.kw_common);
-                    continue;
-                },
-                .specific => {
-                    try p.bumpAs(.kw_specific);
-                    continue;
-                },
-                else => {},
-            }
+        const mod = classified.modifier;
+        if (mod == .abstract) saw_abstract = true;
+        if (collect) {
+            try modifiers.append(p.allocator, mod);
+            const range = p.safeRange(tok.span);
+            try mod_ranges.append(p.allocator, .{
+                .start = p.globalPos(range.start),
+                .end = p.globalPos(range.end),
+            });
+        }
+        // 标识符形态的 common/specific 在单次分类中已确定改写目标，避免重复字符串判定。
+        if (classified.rewrite_kind) |kind| {
+            try p.bumpAs(kind);
+            continue;
         }
         try p.bump();
     }
+
+    if (collect and modifiers.items.len > 0) {
+        // 接口体成员固定关联外层 `interface` 关键字区间；其余声明取修饰符序列之后当前
+        // 词法单元的区间（声明关键字，主构造器等以名称起始时为名称），与
+        // `lint_hook.LintHook.check_redundant_modifier` 的 `decl_range` 约定一致。
+        const related_decl_range = if (lint_scope == .interface_body)
+            p.interface_decl_range orelse p.currentErrorRange()
+        else
+            p.currentErrorRange();
+        // 仅类体中的成员函数、变量与属性声明按外层类抽象性判定冗余修饰符；其余声明与局部声明取 false。
+        const owner_abstract = lint_scope == .class_body and p.owner_abstract and
+            (decl_kind == .func_decl or decl_kind == .var_decl or decl_kind == .prop_decl);
+        p.lint_hook.?.redundantModifier(
+            p.file,
+            decl_kind,
+            toModifierScope(lint_scope),
+            owner_abstract,
+            modifiers.items,
+            mod_ranges.items,
+            related_decl_range,
+        ) catch |err| return parser_mod.lintErrorToAllocatorError(err);
+    }
+    return saw_abstract;
 }
 
 /// 只读前瞻自 `start_idx` 跳过前置内置注解与作用域内修饰符后，判定声明体应构造的 `SyntaxKind`。
@@ -923,7 +1013,10 @@ pub fn peekLocalDeclKind(p: *const Parser) ?SyntaxKind {
         if (isBuiltinAnnotationAtIndex(p, p.sig_idx)) {
             const after_anno = skipLeadingBuiltinAnnotationsIndex(p, p.sig_idx);
             if (after_anno < p.tokens.len and p.tokens[after_anno].tag == .l_curl) return null;
-        } else if (!isMacroWithoutParensAtIndex(p, p.sig_idx)) {
+        } else if (!isMacroWithoutParensAtIndex(p, p.sig_idx) or isMacroCallChainAtIndex(p, p.sig_idx)) {
+            // 语句位置带括号或链到下一个 `@` 宏调用的非内置宏调用按表达式解析；
+            // 无括号且直接修饰声明的宏调用按声明解析（对应编译器 `ParseExprOrDecl`
+            // 在 `enableCustomAnno` 下直接走 `ParseDecl`，链式调用则按表达式续接后缀）。
             return null;
         }
     }
@@ -973,32 +1066,38 @@ fn isModifierForKind(p: *const Parser, idx: usize, kind: SyntaxKind) bool {
     return isModifierTokenAt(p, idx);
 }
 
-/// 返回解析声明体时使用的作用域：局部函数与局部变量带修饰符时按成员位置解析，以保留完整节点。
+/// 返回节点解析阶段用于消费修饰符的容错作用域：局部函数与局部变量带修饰符时按成员位置解析，
+/// 以保留完整声明节点；该作用域不参与 lint 语义作用域与成员抽象性判定。
 fn declParseScope(scope: DeclScope, kind: SyntaxKind) DeclScope {
     if (scope == .local_block and (kind == .func_decl or kind == .var_decl)) return .class_body;
     return scope;
 }
 
-/// 按已确定的声明类别解析声明节点本身。
+/// 按已确定的声明类别解析声明节点本身；成员所属类抽象性取自 `p.owner_abstract`。
+///
+/// `lint_scope` 保留真实声明作用域（未知片段作用域按声明类别退到最宽松的具体作用域），
+/// `parse_scope` 仅用于节点解析时的修饰符容错，二者分开避免局部声明被当作类体成员。
 fn parseDeclNode(p: *Parser, scope: DeclScope, kind: SyntaxKind) std.mem.Allocator.Error!void {
     // 片段解析的未知作用域按声明类别退到最宽松的具体作用域：顶层声明按 `top_level`
-    //（包裹的宏调用因此能接受类声明），其余成员性质声明按类体。
-    const body_scope: DeclScope = if (scope == .unknown) switch (kind) {
+    //（包裹的宏调用因此能接受类声明），其余成员性质声明按类体 `class_body`；因此
+    // `ModifierScope.class_body` 也包含未知片段中的成员性质声明，而不只真实类体成员。
+    const lint_scope: DeclScope = if (scope == .unknown) switch (kind) {
         .class_decl, .struct_decl, .enum_decl, .interface_decl, .type_alias_decl, .extend_decl, .macro_decl, .foreign_decl, .main_decl, .macro_expand_decl => .top_level,
         else => .class_body,
     } else scope;
+    const parse_scope = declParseScope(lint_scope, kind);
     switch (kind) {
-        .macro_expand_decl => try parseMacroExpandDecl(p, body_scope),
+        .macro_expand_decl => try parseMacroExpandDecl(p, parse_scope),
         .class_decl => try parseClassDecl(p),
         .interface_decl => try parseInterfaceDecl(p),
         .struct_decl => try parseStructDecl(p),
         .enum_decl => try parseEnumDecl(p),
         .extend_decl => try parseExtendDecl(p),
-        .func_decl => try parseFuncDecl(p, body_scope),
+        .func_decl => try parseFuncDecl(p, parse_scope, lint_scope),
         .main_decl => try parseMainDecl(p),
         .macro_decl => try parseMacroDecl(p),
-        .var_decl => try parseVarDecl(p, body_scope),
-        .prop_decl => try parsePropDecl(p),
+        .var_decl => try parseVarDecl(p, parse_scope, lint_scope),
+        .prop_decl => try parsePropDecl(p, parse_scope, lint_scope),
         .type_alias_decl => try parseTypeAliasDecl(p),
         .init_decl => try parseInitDecl(p),
         .finalizer_decl => try parseFinalizerDecl(p),
@@ -1021,11 +1120,11 @@ pub fn parseDeclWithKind(p: *Parser, scope: DeclScope, kind: SyntaxKind) std.mem
     if (!declAllowedInScope(kind, scope)) {
         try p.emitError(.invalid_declaration_position);
         try p.startNode(.error_node);
-        try parseDeclNode(p, declParseScope(scope, kind), kind);
+        try parseDeclNode(p, scope, kind);
         try p.finishNode();
         return;
     }
-    try parseDeclNode(p, declParseScope(scope, kind), kind);
+    try parseDeclNode(p, scope, kind);
 }
 
 /// 根据作用域解析单条声明（或声明位置宏调用）。
@@ -1049,13 +1148,16 @@ fn parseClassDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.class_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .top_level);
+    const owner_abstract = try parseDeclModifiers(p, .top_level, .top_level, .class_decl);
     _ = try p.expect(.kw_class);
     _ = try p.expectIdent();
     if (p.at(.less)) try parseTypeParameterList(p);
     try parseOptionalSuperTypes(p);
     if (p.at(.kw_where)) try parseWhereClause(p);
     if (p.at(.l_curl)) {
+        const saved_owner_abstract = p.owner_abstract;
+        p.owner_abstract = owner_abstract;
+        defer p.owner_abstract = saved_owner_abstract;
         try parseMemberBody(p, .class_body, .class_body);
     } else {
         try p.emitError(.expected_block);
@@ -1068,13 +1170,17 @@ fn parseInterfaceDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.interface_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .top_level);
+    _ = try parseDeclModifiers(p, .top_level, .top_level, .interface_decl);
+    const interface_keyword_range = p.currentErrorRange();
     _ = try p.expect(.kw_interface);
     _ = try p.expectIdent();
     if (p.at(.less)) try parseTypeParameterList(p);
     try parseOptionalSuperTypes(p);
     if (p.at(.kw_where)) try parseWhereClause(p);
     if (p.at(.l_curl)) {
+        const saved_interface_range = p.interface_decl_range;
+        p.interface_decl_range = interface_keyword_range;
+        defer p.interface_decl_range = saved_interface_range;
         try parseMemberBody(p, .interface_body, .interface_body);
     } else {
         try p.emitError(.expected_block);
@@ -1087,7 +1193,7 @@ fn parseStructDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.struct_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .top_level);
+    _ = try parseDeclModifiers(p, .top_level, .top_level, .struct_decl);
     _ = try p.expect(.kw_struct);
     _ = try p.expectIdent();
     if (p.at(.less)) try parseTypeParameterList(p);
@@ -1106,7 +1212,7 @@ fn parseEnumDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.enum_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .top_level);
+    _ = try parseDeclModifiers(p, .top_level, .top_level, .enum_decl);
     _ = try p.expect(.kw_enum);
     _ = try p.expectIdent();
     if (p.at(.less)) try parseTypeParameterList(p);
@@ -1262,6 +1368,15 @@ fn parseEnumConstructorOrMacro(p: *Parser, has_leading_bar: bool) std.mem.Alloca
     try parseEnumConstructor(p, has_leading_bar);
 }
 
+/// 解析宏产物里的枚举构造器或带前置宏修饰的枚举构造器。
+///
+/// 对应编译器 `ParseNodes` 在 `ScopeKind::ENUM_CONSTRUCTOR` 下解析单个枚举成员：允许
+/// `[|] Ident [(Type, ...)]`，也允许前置 `@M` 宏修饰链。供 `macro-rt` 的枚举构造器位置
+/// 产物重解析复用。
+pub fn parseEnumVariant(p: *Parser) std.mem.Allocator.Error!void {
+    try parseEnumConstructorOrMacro(p, false);
+}
+
 /// 解析单个枚举构造器 `[|] Ident [( Type, ... )]`。
 fn parseEnumConstructor(p: *Parser, has_leading_bar: bool) std.mem.Allocator.Error!void {
     try p.startNode(.enum_constructor);
@@ -1303,7 +1418,7 @@ fn parseEnumConstructor(p: *Parser, has_leading_bar: bool) std.mem.Allocator.Err
 /// 元组、可选、函数、`VArray` 与 `This` 均不是合法形态。
 fn canStartExtendType(p: *const Parser) bool {
     const tag = p.peek();
-    return tag.isIdentLike() or tag.isPrimitiveType();
+    return tag.isIdentLike() or tag.isPrimitiveType() or tag == .quest;
 }
 
 /// 解析 `extend` 扩展声明（支持前置泛型参数表、基础类型或复合类型及接口实现列表）。
@@ -1311,7 +1426,7 @@ fn parseExtendDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.extend_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .top_level);
+    _ = try parseDeclModifiers(p, .top_level, .top_level, .extend_decl);
     _ = try p.expect(.kw_extend);
     if (p.at(.less)) try parseTypeParameterList(p);
     if (!canStartExtendType(p)) try p.emitError(.expected_type);
@@ -1327,6 +1442,7 @@ fn parseExtendDecl(p: *Parser) std.mem.Allocator.Error!void {
 }
 
 /// 解析 `class_body`、`interface_body`、`struct_body`、`extend_body` 或 `foreign_block`。
+/// 成员所属类抽象性由 `p.owner_abstract` 提供。
 fn parseMemberBody(p: *Parser, node_kind: SyntaxKind, scope: DeclScope) std.mem.Allocator.Error!void {
     try p.startNode(node_kind);
     try p.emitLeadingTrivia(false);
@@ -1345,11 +1461,13 @@ fn parseMemberBody(p: *Parser, node_kind: SyntaxKind, scope: DeclScope) std.mem.
 }
 
 /// 解析 `func` 与 `operator func` 声明（含可选泛型参数表、返回类型、`where` 约束与函数体）。
-fn parseFuncDecl(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
+///
+/// `parse_scope` 用于修饰符容错消费，`lint_scope` 保留真实声明作用域供 lint 判定。
+fn parseFuncDecl(p: *Parser, parse_scope: DeclScope, lint_scope: DeclScope) std.mem.Allocator.Error!void {
     try p.startNode(.func_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, scope);
+    _ = try parseDeclModifiers(p, parse_scope, lint_scope, .func_decl);
     _ = try p.expect(.kw_func);
 
     // `operator func` 必须紧跟运算符符号或运算符名称；拿不到符号时与编译器
@@ -1426,7 +1544,7 @@ fn parseMainDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.main_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .top_level);
+    _ = try parseDeclModifiers(p, .top_level, .top_level, .main_decl);
     _ = try p.expect(.kw_main);
     try parseFuncParamList(p, false);
     if (try p.eat(.colon)) {
@@ -1441,11 +1559,27 @@ fn parseMainDecl(p: *Parser) std.mem.Allocator.Error!void {
 }
 
 /// 解析宏定义 `public [late] macro Name(params) [: RetType] (= expr | { ... })`。
+///
+/// 宏定义必须带 `public` 修饰符；缺失时在 `macro` 关键字位置发射
+/// `expected_public_before_macro_decl`（对应编译器 `ParseMacro.cpp:ParseMacroDecl`）。
 fn parseMacroDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.macro_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .top_level);
+    const modifiers_start = p.sig_idx;
+    _ = try parseDeclModifiers(p, .top_level, .top_level, .macro_decl);
+    var has_public = false;
+    if (modifiers_start <= p.sig_idx and p.sig_idx <= p.tokens.len) {
+        for (p.tokens[modifiers_start..p.sig_idx]) |tok| {
+            if (tok.tag == .kw_public) {
+                has_public = true;
+                break;
+            }
+        }
+    }
+    if (!has_public) {
+        try p.emitErrorAt(.expected_public_before_macro_decl, p.currentErrorRange());
+    }
     _ = try p.expect(.kw_macro);
     _ = try p.expectIdent();
     try parseFuncParamList(p, false);
@@ -1463,11 +1597,13 @@ fn parseMacroDecl(p: *Parser) std.mem.Allocator.Error!void {
 }
 
 /// 解析变量与常量声明 `[modifiers] (let | var | const) Pattern [: Type] [= Expr]`。
-fn parseVarDecl(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
+///
+/// `parse_scope` 用于修饰符容错消费，`lint_scope` 保留真实声明作用域供 lint 判定。
+fn parseVarDecl(p: *Parser, parse_scope: DeclScope, lint_scope: DeclScope) std.mem.Allocator.Error!void {
     try p.startNode(.var_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, scope);
+    _ = try parseDeclModifiers(p, parse_scope, lint_scope, .var_decl);
 
     switch (p.peek()) {
         .kw_let, .kw_var, .kw_const => try p.bump(),
@@ -1475,21 +1611,30 @@ fn parseVarDecl(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
     }
 
     try pattern.parseMaybeIrrefutablePattern(p, false);
+    var has_type = false;
+    var has_init = false;
     if (try p.eat(.colon)) {
+        has_type = true;
         try type_parser.parseType(p);
     }
     if (try p.eat(.assign)) {
+        has_init = true;
         try expr.parseExpr(p);
+    }
+    if (p.in_macro_call_input and !has_type and !has_init and lint_scope != .top_level) {
+        try p.emitErrorAt(.expected_one_of_type_or_initializer, p.currentErrorRange());
     }
     try p.finishNode();
 }
 
 /// 解析属性声明 `[modifiers] prop Ident : Type [{ get() {...} set(v) {...} }]`。
-fn parsePropDecl(p: *Parser) std.mem.Allocator.Error!void {
+///
+/// `parse_scope` 用于修饰符容错消费，`lint_scope` 保留真实声明作用域供 lint 判定。
+fn parsePropDecl(p: *Parser, parse_scope: DeclScope, lint_scope: DeclScope) std.mem.Allocator.Error!void {
     try p.startNode(.prop_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .class_body);
+    _ = try parseDeclModifiers(p, parse_scope, lint_scope, .prop_decl);
     _ = try p.expect(.kw_prop);
     _ = try p.expectIdent();
     if (try p.expect(.colon)) {
@@ -1568,7 +1713,7 @@ fn parseTypeAliasDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.type_alias_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .top_level);
+    _ = try parseDeclModifiers(p, .top_level, .top_level, .type_alias_decl);
     _ = try p.expect(.kw_type);
     _ = try p.expectIdent();
     if (p.at(.less)) try parseTypeParameterList(p);
@@ -1579,11 +1724,14 @@ fn parseTypeAliasDecl(p: *Parser) std.mem.Allocator.Error!void {
 }
 
 /// 解析构造函数与静态初始化器 `[modifiers] init(...) { ... }`。
+///
+/// 修饰符检查固定按 `class_body` 作用域上报（与 cjc 允许 `struct` 使用 init/主构造器/终结器
+/// 修饰符的规则一致）；该作用域类别因此不只代表真实类体成员。
 fn parseInitDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.init_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .class_body);
+    _ = try parseDeclModifiers(p, .class_body, .class_body, .init_decl);
     _ = try p.expect(.kw_init);
     try parseFuncParamList(p, false);
     if (p.at(.l_curl)) {
@@ -1599,7 +1747,7 @@ fn parseFinalizerDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.finalizer_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .class_body);
+    _ = try parseDeclModifiers(p, .class_body, .class_body, .finalizer_decl);
     _ = try p.expect(.bit_not);
     _ = try p.expect(.kw_init);
     try parseFuncParamList(p, false);
@@ -1616,7 +1764,7 @@ fn parsePrimaryCtorDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.primary_ctor_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .class_body);
+    _ = try parseDeclModifiers(p, .class_body, .class_body, .primary_ctor_decl);
     _ = try p.expectIdent();
     try parseFuncParamList(p, true);
     if (p.at(.l_curl)) {
@@ -1632,7 +1780,7 @@ fn parseForeignDecl(p: *Parser) std.mem.Allocator.Error!void {
     try p.startNode(.foreign_decl);
     try p.emitLeadingTrivia(true);
     try parseLeadingBuiltinAnnotations(p, true);
-    try parseDeclModifiers(p, .top_level);
+    _ = try parseDeclModifiers(p, .top_level, .top_level, .foreign_decl);
     if (try p.expect(.kw_foreign)) {
         if (p.at(.l_curl)) {
             try parseMemberBody(p, .foreign_block, .foreign_block);
@@ -1842,6 +1990,23 @@ pub fn isMacroWithoutParensAtIndex(p: *const Parser, start_idx: usize) bool {
     return p.tokens[after_header].tag != .l_paren;
 }
 
+/// 解析无括号宏调用的声明输入（对应编译器 `ParseMacro.cpp:ParseMacroCallDeclInput`）。
+///
+/// `ParseMacroCallDeclInput` 使用 `UNKNOWN_SCOPE` 解析被修饰声明；`macro` 声明不在合法输入列表中，
+/// 遇到时记录 `illegal_macro_expand_input_args_without_paren`，随后仍交由 `parseDecl` 解析以便
+/// 一并得到宏声明自身的错误（如缺少 `public`）。
+pub fn parseMacroCallDeclInput(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
+    if (peekDeclKind(p, scope)) |kind| {
+        if (kind == .macro_decl) {
+            try p.emitErrorAt(.illegal_macro_expand_input_args_without_paren, p.currentErrorRange());
+        }
+    }
+    const saved = p.in_macro_call_input;
+    p.in_macro_call_input = true;
+    defer p.in_macro_call_input = saved;
+    try parseDecl(p, scope);
+}
+
 /// 解析声明位置的宏调用或自定义注解（`@M[attr](input)`、`@!M[attr] decl`）。
 fn parseMacroExpandDecl(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!void {
     if (!try p.enterDepth()) return;
@@ -1855,7 +2020,7 @@ fn parseMacroExpandDecl(p: *Parser, scope: DeclScope) std.mem.Allocator.Error!vo
     if (p.at(.l_paren)) {
         try parseMacroInputParens(p);
     } else if (!p.isAtEof() and !p.at(.r_curl)) {
-        try parseDecl(p, scope);
+        try parseMacroCallDeclInput(p, scope);
     }
 
     try p.finishNode();
@@ -1945,6 +2110,7 @@ fn parseMacroAttributes(p: *Parser) std.mem.Allocator.Error!void {
             try p.bumpAllowDoc();
             if (depth == 0) break;
         } else {
+            if (tok.tag == .illegal) try p.emitError(.illegal_token);
             if (p.combinedOpAt(sig_idx)) |comb| {
                 try p.bumpCombinedAllowDoc(comb, true);
             } else {
@@ -1991,6 +2157,7 @@ pub fn parseMacroInputParens(p: *Parser) std.mem.Allocator.Error!void {
             try p.bumpAllowDoc();
             if (depth == 0) break;
         } else {
+            if (tok.tag == .illegal) try p.emitError(.illegal_token);
             if (p.combinedOpAt(sig_idx)) |comb| {
                 try p.bumpCombinedAllowDoc(comb, true);
             } else {

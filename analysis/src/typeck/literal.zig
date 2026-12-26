@@ -21,9 +21,14 @@ pub const LiteralRangeStatus = enum(u8) {
     float_underflow_to_zero,
 };
 
-/// 去掉整数字面量源码文本中的类型后缀与下划线分隔符，解析其无符号幅值与进制。
-/// 支持二进制 `0b`、八进制 `0o`、十六进制 `0x` 与十进制。
-pub fn parseIntegerMagnitude(text: []const u8) ?u128 {
+/// 整数字面量幅值解析结果：饱和值与是否发生 u128 溢出。
+pub const IntegerMagnitude = struct {
+    value: u128,
+    overflow: bool,
+};
+
+/// 解析整数字面量幅值并保留溢出标记；非法字符返回 `null`。
+pub fn parseIntegerMagnitudeChecked(text: []const u8) ?IntegerMagnitude {
     if (text.len == 0) return null;
     var end: usize = text.len;
     // 剥离尾部类型后缀（如 i8、i16、i32、i64、u8、u16、u32、u64）
@@ -72,12 +77,20 @@ pub fn parseIntegerMagnitude(text: []const u8) ?u128 {
         if (digit >= base) return null;
         has_digit = true;
         const mul = @mulWithOverflow(value, base);
-        if (mul[1] != 0) return std.math.maxInt(u128);
+        if (mul[1] != 0) return .{ .value = std.math.maxInt(u128), .overflow = true };
         const add = @addWithOverflow(mul[0], digit);
-        if (add[1] != 0) return std.math.maxInt(u128);
+        if (add[1] != 0) return .{ .value = std.math.maxInt(u128), .overflow = true };
         value = add[0];
     }
-    return if (has_digit) value else null;
+    if (!has_digit) return null;
+    return .{ .value = value, .overflow = false };
+}
+
+/// 去掉整数字面量源码文本中的类型后缀与下划线分隔符，解析其无符号幅值与进制。
+/// 支持二进制 `0b`、八进制 `0o`、十六进制 `0x` 与十进制；u128 溢出时返回饱和上界。
+pub fn parseIntegerMagnitude(text: []const u8) ?u128 {
+    const checked = parseIntegerMagnitudeChecked(text) orelse return null;
+    return checked.value;
 }
 
 /// 根据 `TargetConfig` 校验整数或浮点字面量源码文本是否位于具体 `PrimKind` 或 `Ideal` 宽范围 `[INT64_MIN, UINT64_MAX]` 内。

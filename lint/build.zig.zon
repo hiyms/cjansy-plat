@@ -1,0 +1,23 @@
+.{
+    .name = .lint,
+    .version = "0.0.0",
+    .fingerprint = 0xbba49404012dd8e5,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .common = .{
+            .path = "../common",
+        },
+        .frontend = .{
+            .path = "../frontend",
+        },
+        .analysis = .{
+            .path = "../analysis",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+    },
+}

@@ -6,7 +6,8 @@
 //!
 //! 规则按仓颉编译器 `src/Parse/ParserModifierRules.cpp` 与 `src/Parse/ParseModifiers.cpp`
 //! 组织为四张独立表（`allowed`、`conflicts`、`redundant`、`duplicates`）以及两条 `const`
-//! 耦合规则，在 `declCheck` 阶段统一产出带稳定 `Id` 的诊断。
+//! 耦合规则；`declCheck` 产出 `allowed`、`conflicts`、`duplicates` 与 `const` 耦合规则诊断，
+//! `redundant` 表与 `modifierName` 保留供 lint 规则 `opencj::style_redundant_modifier` 复用。
 
 const std = @import("std");
 const common = @import("common");
@@ -71,13 +72,69 @@ const AllowedEntry = union(enum) {
     set: ModifierMask,
 };
 
+/// 有序修饰符优先级集合。
+///
+/// 与 `ModifierMask` 不同，迭代顺序由 `items` 显式给出，不依赖 `Modifier` 枚举声明顺序。
+/// 对应编译器 `ReportModifierWarning` 在 `conflicts` 数组中按书写顺序选取首个命中的更高修饰符
+/// （例如 `open class` 同时带 `sealed` 与 `abstract` 时 cjc 固定先报 `sealed`）。
+pub const ModifierPriority = struct {
+    /// 按优先级从高到低排列的修饰符列表，借用自编译期常量表。
+    items: []const Modifier = &.{},
+
+    /// 判定集合是否包含指定修饰符。
+    pub fn contains(self: ModifierPriority, mod: Modifier) bool {
+        for (self.items) |item| {
+            if (item == mod) return true;
+        }
+        return false;
+    }
+
+    /// 返回按 `items` 顺序迭代的只读迭代器。
+    pub fn iterator(self: ModifierPriority) Iterator {
+        return .{ .items = self.items };
+    }
+
+    /// `ModifierPriority` 的只读迭代器，`next` 按优先级顺序产出修饰符。
+    pub const Iterator = struct {
+        items: []const Modifier,
+        index: usize = 0,
+
+        /// 返回下一个优先修饰符，耗尽时返回 `null`。
+        pub fn next(self: *Iterator) ?Modifier {
+            if (self.index >= self.items.len) return null;
+            const item = self.items[self.index];
+            self.index += 1;
+            return item;
+        }
+    };
+};
+
 /// 冗余修饰符规则。
 pub const RedundantRule = struct {
-    /// 始终冗余（由作用域隐含，如 `interface` 成员上的 `public`/`open`/`abstract`）。
+    /// 始终冗余（由作用域或声明种类隐含，如 `interface` 成员上的 `public`/`open`
+    /// 与顶层 `open interface`）。
     always: bool = false,
-    /// 当声明上同时存在集合中任一修饰符时，本修饰符冗余。
-    implied_by: ModifierMask = .empty,
+    /// 当声明上同时存在其中任一修饰符时，本修饰符冗余；按显式优先级顺序选取关联项，
+    /// 优先级高于 `always`。
+    implied_by: ModifierPriority = .{},
+    /// `always` 命中且未命中 `implied_by` 时的完整关联说明；为 `null` 时使用默认接口成员文案
+    /// `interface member implies '<mod>'`。
+    always_hint: ?[]const u8 = null,
 };
+
+/// `sealed` 隐含 `public` 与 `open`（cjc `PUBLIC_SEALED` 只包含 `sealed`）。
+const sealed_implied_by = [_]Modifier{.sealed};
+/// `open class`：cjc `TOPLEVEL_CLASS_WARNING_MODIFIERS` 固定先检查 `sealed` 再检查 `abstract`，
+/// 显式顺序不随 `Modifier` 枚举顺序变化。
+const class_open_implied_by = [_]Modifier{ .sealed, .abstract };
+/// `abstract` 单独隐含 `open`。
+const abstract_implied_by = [_]Modifier{.abstract};
+/// `sealed` 对 `public`/`open` 的隐含优先级集合。
+const sealed_only = ModifierPriority{ .items = &sealed_implied_by };
+/// `abstract` 对类/抽象类成员 `open` 的隐含优先级集合。
+const abstract_only = ModifierPriority{ .items = &abstract_implied_by };
+/// `open class` 的隐含优先级集合（sealed 优先于 abstract）。
+const class_open_priority = ModifierPriority{ .items = &class_open_implied_by };
 
 /// 由修饰符切片构造位集合。
 inline fn maskOf(list: []const Modifier) ModifierMask {
@@ -133,9 +190,11 @@ fn allowedEntry(kind: DefKind, scope: DeclScope) AllowedEntry {
             .top_level => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .unsafe, .const_, .common, .specific }) },
             .class_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .open, .override, .redef, .unsafe, .operator, .const_, .common, .specific }) },
             .abstract_class_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .open, .abstract, .override, .redef, .unsafe, .operator, .const_, .common, .specific }) },
-            .interface_body => .{ .set = maskOf(&.{ .public, .static, .open, .abstract, .mut, .unsafe, .operator, .const_, .common, .specific }) },
-            .struct_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .mut, .unsafe, .operator, .const_, .common, .specific }) },
-            .enum_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .unsafe, .operator, .const_, .common, .specific }) },
+            // cjc `INTERFACE_BODY_FUNCDECL_MODIFIERS` 不包含 `abstract`：interface 成员默认抽象，
+            // 显式写 `abstract` 按不允许的修饰符报告，而不是冗余告警。
+            .interface_body => .{ .set = maskOf(&.{ .public, .static, .open, .override, .redef, .mut, .unsafe, .operator, .const_, .common, .specific }) },
+            .struct_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .override, .redef, .mut, .unsafe, .operator, .const_, .common, .specific }) },
+            .enum_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .override, .redef, .unsafe, .operator, .const_, .common, .specific }) },
             .extend_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .mut, .unsafe, .operator, .const_, .common, .specific }) },
             .foreign_body => .{ .set = maskOf(&.{.unsafe}) },
             .local_block => .{ .set = maskOf(&.{ .unsafe, .const_ }) },
@@ -150,8 +209,9 @@ fn allowedEntry(kind: DefKind, scope: DeclScope) AllowedEntry {
         .prop => switch (scope) {
             .class_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .open, .override, .redef, .mut, .common, .specific }) },
             .abstract_class_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .open, .abstract, .override, .redef, .mut, .common, .specific }) },
-            .interface_body => .{ .set = maskOf(&.{ .public, .static, .open, .abstract, .mut, .common, .specific }) },
-            .struct_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .mut, .common, .specific }) },
+            // cjc `INTERFACE_BODY_PROP_MODIFIERS` 同样不包含 `abstract`。
+            .interface_body => .{ .set = maskOf(&.{ .public, .static, .open, .override, .redef, .mut, .common, .specific }) },
+            .struct_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .override, .redef, .mut, .common, .specific }) },
             .enum_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .common, .specific }) },
             .extend_body => .{ .set = maskOf(&.{ .public, .private, .protected, .internal, .static, .mut, .common, .specific }) },
             else => .empty,
@@ -310,11 +370,12 @@ pub fn conflicts(kind: DefKind, scope: DeclScope, mod: Modifier) ModifierMask {
             switch (mod) {
                 .static => {
                     mask = mask.unionWith(top_visibility);
-                    mask.insert(.const_);
                 },
-                .public, .private, .protected, .internal, .const_ => {
+                .public, .private, .protected, .internal => {
                     mask.insert(.static);
                 },
+                // cjc AGGREGATE_BODY_INIT_MODIFIERS 允许 `const static init`，`const` 与 `static` 不互斥。
+                .const_ => {},
                 else => {},
             }
         },
@@ -330,34 +391,41 @@ pub fn conflicts(kind: DefKind, scope: DeclScope, mod: Modifier) ModifierMask {
 pub fn redundant(kind: DefKind, scope: DeclScope, mod: Modifier) ?RedundantRule {
     return switch (kind) {
         .class => switch (mod) {
-            .open => .{ .implied_by = maskOf(&.{ .abstract, .sealed }) },
-            .public => .{ .implied_by = maskOf(&.{.sealed}) },
+            .open => .{ .implied_by = class_open_priority },
+            .public => .{ .implied_by = sealed_only },
             else => null,
         },
         .interface => switch (mod) {
-            .open => .{ .always = true },
-            .public => .{ .implied_by = maskOf(&.{.sealed}) },
+            .public => .{ .implied_by = sealed_only },
+            .open => .{
+                .always = true,
+                .implied_by = sealed_only,
+                // cjc `DiagRedundantModifiers(*mod)` 统一使用接口成员主提示参数，顶层 open interface
+                // 的关联文案同样是 `interface member implies 'open'`（ParserDiag.cpp:1547-1566）。
+                .always_hint = "interface member implies 'open'",
+            },
             else => null,
         },
         .func => switch (scope) {
             .interface_body => switch (mod) {
+                // cjc `INTERFACE_MEMBER_WARNING_MODIFIERS` 仅对 `public` 与 `open` 告警；
+                // `abstract` 不在允许表内，由 `allowed` 报非法修饰符。
                 .public, .open => .{ .always = true },
-                .abstract => .{ .always = true },
                 else => null,
             },
             .class_body, .abstract_class_body => switch (mod) {
-                .open => .{ .implied_by = maskOf(&.{.abstract}) },
+                .open => .{ .implied_by = abstract_only },
                 else => null,
             },
             else => null,
         },
         .prop => switch (scope) {
             .interface_body => switch (mod) {
-                .public, .open, .abstract => .{ .always = true },
+                .public, .open => .{ .always = true },
                 else => null,
             },
             .class_body, .abstract_class_body => switch (mod) {
-                .open => .{ .implied_by = maskOf(&.{.abstract}) },
+                .open => .{ .implied_by = abstract_only },
                 else => null,
             },
             else => null,
@@ -389,8 +457,10 @@ pub fn modifierName(mod: Modifier) []const u8 {
     };
 }
 
-/// 检查单条声明的修饰符序列，并按需附加两条 `const` 耦合规则。
+/// 检查单条声明的修饰符序列，覆盖允许表、冲突表与重复修饰符，并按需附加两条 `const` 耦合规则。
 ///
+/// 冗余修饰符告警由 lint 规则 `opencj::style_redundant_modifier` 承担，本函数保留 `allowed`、
+/// `conflicts`、`redundant` 与 `modifierName` 供 lint 复用。
 /// 指针内存约定：`out` 与 `alloc` 由调用方传入，诊断文本分配在 `alloc` 中。
 pub fn checkModifiers(
     alloc: std.mem.Allocator,
@@ -455,7 +525,6 @@ pub fn checkModifiers(
 
     var seen: ModifierMask = .empty;
     var traversed: ModifierMask = .empty;
-    var valid: ModifierMask = .empty;
 
     for (modifiers) |mod| {
         // 1. 重复修饰符逐次报告
@@ -496,7 +565,6 @@ pub fn checkModifiers(
 
         // 3. 冲突表检查
         const conflict_mask = conflicts(kind, scope, mod);
-        var has_collision = false;
         var it = conflict_mask.iterator();
         while (it.next()) |cm| {
             if (!traversed.contains(cm)) continue;
@@ -510,50 +578,37 @@ pub fn checkModifiers(
                 "修饰符 '{s}' 与 '{s}' 冲突",
                 .{ modifierName(cm), modifierName(mod) },
             );
-            has_collision = true;
-            valid.remove(cm);
         }
 
         traversed.insert(mod);
-        if (!has_collision) {
-            valid.insert(mod);
-        }
     }
+}
 
-    // 4. 冗余告警表检查
-    var vit = valid.iterator();
-    while (vit.next()) |mod| {
-        const rule = redundant(kind, scope, mod) orelse continue;
-        if (rule.always) {
-            if (!is_macro_expansion) {
-                try emitter.emitFmt(
-                    out,
-                    alloc,
-                    file,
-                    range,
-                    .parser,
-                    .parse_redundant_modifier,
-                    "冗余修饰符 '{s}'",
-                    .{modifierName(mod)},
-                );
-            }
-            continue;
-        }
-        var rit = rule.implied_by.iterator();
-        while (rit.next()) |higher| {
-            if (valid.contains(higher)) {
-                try emitter.emitFmt(
-                    out,
-                    alloc,
-                    file,
-                    range,
-                    .parser,
-                    .parse_redundant_modifier,
-                    "修饰符 '{s}' 已被 '{s}' 隐含",
-                    .{ modifierName(mod), modifierName(higher) },
-                );
-                break;
-            }
-        }
-    }
+test "redundant 表覆盖顶层 open interface 并给出 cjc 关联文案" {
+    const open_rule = redundant(.interface, .top_level, .open).?;
+    try std.testing.expect(open_rule.always);
+    try std.testing.expect(open_rule.implied_by.contains(.sealed));
+    try std.testing.expectEqualStrings("interface member implies 'open'", open_rule.always_hint.?);
+    try std.testing.expect(redundant(.interface, .top_level, .public).?.implied_by.contains(.sealed));
+}
+
+test "redundant 隐含来源按显式优先级迭代而非枚举顺序" {
+    const open_rule = redundant(.class, .top_level, .open).?;
+    var it = open_rule.implied_by.iterator();
+    try std.testing.expectEqual(@as(?Modifier, .sealed), it.next());
+    try std.testing.expectEqual(@as(?Modifier, .abstract), it.next());
+    try std.testing.expectEqual(@as(?Modifier, null), it.next());
+    try std.testing.expect(open_rule.implied_by.contains(.sealed));
+    try std.testing.expect(open_rule.implied_by.contains(.abstract));
+}
+
+test "interface 成员不允许 abstract，仅 public/open 按成员隐含告警" {
+    try std.testing.expectEqual(Verdict.illegal, allowed(.func, .interface_body, .abstract));
+    try std.testing.expectEqual(Verdict.illegal, allowed(.prop, .interface_body, .abstract));
+    try std.testing.expect(redundant(.func, .interface_body, .abstract) == null);
+    try std.testing.expect(redundant(.prop, .interface_body, .abstract) == null);
+    try std.testing.expect(redundant(.func, .interface_body, .public).?.always);
+    try std.testing.expect(redundant(.func, .interface_body, .open).?.always);
+    try std.testing.expect(redundant(.prop, .interface_body, .public).?.always);
+    try std.testing.expect(redundant(.prop, .interface_body, .open).?.always);
 }

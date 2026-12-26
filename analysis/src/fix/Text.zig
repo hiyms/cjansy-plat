@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const common = @import("common");
+const UnicodeId = @import("UnicodeId.zig");
 
 /// 参与码点编辑距离计算的名称码点上限。
 ///
@@ -17,45 +18,30 @@ pub const max_codepoints: usize = 256;
 
 /// 判断水平空白字节（空格、制表符、换页符）；换行不在此列。
 inline fn isHorizontalSpace(ch: u8) bool {
-    return ch == ' ' or ch == '\t' or ch == '\x0c';
+    return common.text_util.isHorizontalSpace(ch);
 }
 
-/// 标识符起始字符判定，字符集与 `frontend.lexer` 的 `isIdentifierStart` 一致。
+/// 标识符起始字符判定，对齐仓颉规范与 cjc Lexer 的 `IsCJXIDStart`。
 ///
-/// 非 ASCII 部分只对 u0080 到 u00FF 逐项判定，其余非代理项码点按 `Letter` 规则接受。
+/// 接受 Unicode 15.0 `XID_Start` 中的码点以及下划线 `_`；`U+00B7`（`·`）只属于
+/// `XID_Continue`，不能作为起始字符；代理项与未列入 `XID_Start` 的码点均不接受。
 pub fn isIdentifierStart(cp: u21) bool {
-    if (cp < 0x80) return std.ascii.isAlphabetic(@intCast(cp)) or cp == '_';
-    if (cp < 0x100) return switch (cp) {
-        0xaa, 0xb5, 0xb7, 0xba => true,
-        0xc0...0xd6, 0xd8...0xf6, 0xf8...0xff => true,
-        else => false,
-    };
-    return !common.utf8.isSurrogate(cp);
+    return cp == '_' or UnicodeId.isXidStart(cp);
 }
 
-/// 标识符后续字符判定，字符集与 `frontend.lexer` 的 `isIdentifierContinue` 一致。
+/// 标识符后续字符判定，对齐仓颉规范与 cjc Lexer 的 `IsXIDContinue`。
+///
+/// 接受 Unicode 15.0 `XID_Continue` 中的码点；它包含起始字符集合、ASCII 数字、
+/// 下划线 `_` 与 `U+00B7`（`·`），但不包含任意非代理码点。
 pub fn isIdentifierContinue(cp: u21) bool {
-    if (cp < 0x80) return std.ascii.isAlphanumeric(@intCast(cp)) or cp == '_';
-    return isIdentifierStart(cp);
+    return UnicodeId.isXidContinue(cp);
 }
 
 /// 返回包含 `offset` 的行首偏移，即 `offset` 之前最近的换行符之后。
-pub fn lineStartOf(content: []const u8, offset: u32) u32 {
-    const end: usize = @min(@as(usize, offset), content.len);
-    var i = end;
-    while (i > 0) {
-        if (content[i - 1] == '\n') return @intCast(i);
-        i -= 1;
-    }
-    return 0;
-}
+pub const lineStartOf = common.text_util.lineStartOf;
 
 /// 返回包含 `offset` 的行尾偏移，越过行尾换行符；没有换行符时返回内容长度。
-pub fn lineEndAfter(content: []const u8, offset: u32) u32 {
-    const start: usize = @min(@as(usize, offset), content.len);
-    if (std.mem.indexOfScalarPos(u8, content, start, '\n')) |idx| return @intCast(idx + 1);
-    return @intCast(content.len);
-}
+pub const lineEndAfter = common.text_util.lineEndAfter;
 
 /// 返回 `offset` 所在行的前导空白切片；返回切片借用自 `content`。
 pub fn lineIndentAt(content: []const u8, offset: u32) []const u8 {
@@ -65,14 +51,8 @@ pub fn lineIndentAt(content: []const u8, offset: u32) []const u8 {
     return content[start..end];
 }
 
-/// 判断区间是否非空且全为水平空白；区间越界返回 `false`。
-pub fn isBlankSpan(content: []const u8, range: common.TextRange) bool {
-    if (range.start > range.end or range.end > content.len) return false;
-    for (content[range.start..range.end]) |ch| {
-        if (!isHorizontalSpace(ch)) return false;
-    }
-    return true;
-}
+/// 判断区间是否全为水平空白；空区间返回 `true`，区间越界返回 `false`。
+pub const isBlankSpan = common.text_util.isBlankSpan;
 
 /// 判断区间是否恰好是一个合法标识符；区间越界、为空或含非法字符返回 `false`。
 pub fn isIdentifierSpan(content: []const u8, range: common.TextRange) bool {
@@ -89,7 +69,10 @@ pub fn isIdentifierSpan(content: []const u8, range: common.TextRange) bool {
     return true;
 }
 
-/// 返回 `offset` 之前最近的非水平空白字节；`offset` 之前没有内容时返回 `null`。
+/// 返回 `offset` 之前同一行内最近的非水平空白字节；换行、回车等行终止符视为边界不被跳过。
+///
+/// 补导入/就近更正依靠它判断标识符前是否紧邻成员访问 `.` 或宏前缀 `@`，
+/// 若跳过换行会把上一行末尾的字符误当成当前标识符前缀，因此只跳过空格、制表与换页符。
 pub fn prevNonSpace(content: []const u8, offset: u32) ?u8 {
     var cur: usize = @min(@as(usize, offset), content.len);
     while (cur > 0) {
@@ -186,13 +169,34 @@ test "标识符区间判定" {
     try std.testing.expect(!isIdentifierSpan("let a-b = 1", .{ .start = 4, .end = 7 }));
 }
 
-test "前一个非空白字节" {
+test "标识符字符判定对齐 Unicode 15 XID 属性" {
+    try std.testing.expect(isIdentifierStart('a'));
+    try std.testing.expect(isIdentifierStart('_'));
+    try std.testing.expect(isIdentifierStart(0x4e2d));
+    // U+00B7 只在 XID_Continue 中，不能作为起始字符。
+    try std.testing.expect(!isIdentifierStart(0x00b7));
+    try std.testing.expect(isIdentifierContinue(0x00b7));
+    // 非 XID 码点（含代理项与空白）不得被宽泛接受。
+    try std.testing.expect(!isIdentifierStart(0x2000));
+    try std.testing.expect(!isIdentifierStart(0x2014));
+    try std.testing.expect(!isIdentifierStart(0xd800));
+    try std.testing.expect(!isIdentifierContinue(0x2000));
+    try std.testing.expect(!isIdentifierContinue(0xdfff));
+    try std.testing.expect(isIdentifierContinue('9'));
+    try std.testing.expect(!isIdentifierStart('9'));
+}
+
+test "前一个非空白字节只跳过同一行水平空白" {
     const text = "a .\n  b";
     try std.testing.expectEqual(@as(?u8, null), prevNonSpace(text, 0));
     try std.testing.expectEqual(@as(?u8, 'a'), prevNonSpace(text, 1));
     try std.testing.expectEqual(@as(?u8, '.'), prevNonSpace(text, 3));
+    // 行末换行符是边界：不再跨行取上一行末尾的 `.`。
     try std.testing.expectEqual(@as(?u8, '\n'), prevNonSpace(text, 4));
     try std.testing.expectEqual(@as(?u8, '\n'), prevNonSpace(text, 5));
+    try std.testing.expectEqual(@as(?u8, 'b'), prevNonSpace(text, 7));
+    // 同一行的空格与制表仍被跳过。
+    try std.testing.expectEqual(@as(?u8, '.'), prevNonSpace("a .\t ", 5));
 }
 
 test "码点编辑距离" {

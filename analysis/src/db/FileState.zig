@@ -34,6 +34,9 @@ pub const PlatformError =
         ExpansionNotPrepared,
         /// `typeCheckItem` 连续三轮都因 `sema_arena` 重置而拿不到稳定结果。
         TypeCheckNotConverging,
+        /// 连续重入同一文件的 `parse` 或 `allDiagnostics`（例如外部 lint 回调内再次查询同一文件）。
+        /// 重入会破坏调用方正在借用的文件状态或 `diag_arena`，因此被显式拒绝。
+        ReentrantQuery,
     };
 
 /// 单次宏调用名的解析结果。
@@ -47,6 +50,12 @@ pub const MacroCallResolution = struct {
     hir: common.HirId,
     /// 宏名（末段名字）在源文件中的字节区间，诊断与段级定位以此为准。
     name_range: common.TextRange,
+    /// 解析命中时宏定义声明原名的末段；别名导入调用下与调用点可见拼写不同，
+    /// 供 `refreshMacroDefId` 按声明原名校验宏定义世代。未命中宏定义时为空串。
+    ///
+    /// 借用自 `StringInterner`（其文本随 `Database.deinit` 统一释放），不归本结构或
+    /// `expansion_arena` 所有，调用方不得释放。
+    symbol_name: []const u8 = "",
     /// 解析结果；`same_package` 表示单段调用名命中了本包声明的宏名。
     result: union(enum) {
         /// 解析到唯一的宏定义。
@@ -843,9 +852,12 @@ fn appendCleanedDocComment(
     try out.appendSlice(alloc, raw);
 }
 
-/// 单文件版本化查询缓存与三级隔离单文件内存池。
+/// 单文件版本化查询缓存与五个隔离单文件内存池。
 ///
-/// 文件内容发生实际变更时，先清理关联推导缓存条目，再对三个内存池执行 `reset(.retain_capacity)`。
+/// 五个内存池为 `ast_hir_arena`、`sema_arena`、`view_arena`、`expansion_arena` 与
+/// `diag_arena`。文件内容发生实际变更时调用 `invalidateAll`，重置其中三个（`ast_hir_arena`、
+/// `sema_arena`、`view_arena`），保留 `expansion_arena` 与 `diag_arena`；
+/// `invalidateSemaAndView` 只重置 `sema_arena` 与 `view_arena`。
 pub const FileQueryState = struct {
     file: common.FileId,
     /// 当前缓存对应的 `common.File.version`。
@@ -871,7 +883,19 @@ pub const FileQueryState = struct {
     diag_arena: std.heap.ArenaAllocator,
 
     syntax_tree: ?common.SyntaxTree = null,
+    /// 普通词法、语法与 `lower` 之前的解析诊断（不含 lint）；分配于 `ast_hir_arena`。
     parse_diagnostics: []const common.Diagnostic = &.{},
+    /// 解析阶段 lint 钩子诊断；仅当 `parse_lint_bridge_ctx` 与当前 `Database.lint_bridge` 的
+    /// `ctx` 一致时有效。分配于 `ast_hir_arena`，与 `parse_diagnostics` 分离，
+    /// 桥接挂载/卸载或上下文变化后在下次 `Database.parse` 重新计算或清空。
+    lint_parse_diagnostics: []const common.Diagnostic = &.{},
+    /// 产出 `lint_parse_diagnostics` 时挂载的 `lint_bridge.Bridge.ctx`；
+    /// `null` 表示成功缓存解析结果时未挂载桥接。
+    parse_lint_bridge_ctx: ?*anyopaque = null,
+    /// `Database.parse` 正在执行中的重入守卫；嵌套调用返回 `error.ReentrantQuery`。
+    parse_in_progress: bool = false,
+    /// `Database.allDiagnostics` 正在执行中的重入守卫；嵌套调用返回 `error.ReentrantQuery`。
+    diag_query_in_progress: bool = false,
     lowered: ?frontend.LoweredFile = null,
     /// `declCheck` 阶段产出的声明级诊断；分配于 `ast_hir_arena`，随文件版本失效。
     decl_diagnostics: ?[]const common.Diagnostic = null,
@@ -909,7 +933,7 @@ pub const FileQueryState = struct {
         };
     }
 
-    /// 释放五个内存池。
+    /// 释放全部单文件内存池。
     pub fn deinit(self: *FileQueryState) void {
         self.diag_arena.deinit();
         self.expansion_arena.deinit();
@@ -919,15 +943,18 @@ pub const FileQueryState = struct {
         self.* = undefined;
     }
 
-    /// 清空当前文件全部阶段产物并保留底层容量。
-    /// 清空当前文件的源码派生层与语义层，保留展开记录与 `expansion_arena`。
+    /// 清空当前文件的源码派生层与语义层，保留展开记录与 `expansion_arena`、`diag_arena`。
     ///
-    /// 内容变更时只清 `expanded_version`，让 `ensureExpansions` 重新比对产物文本；比对结果一致时
-    /// 直接复用旧合成源与记录，不一致时由 `ensureExpansions` 销毁旧源并重置内存池。
+    /// 五个内存池中重置 `ast_hir_arena`、`sema_arena`、`view_arena`；`expansion_arena` 与
+    /// `diag_arena` 保持不变。内容变更时只清 `expanded_version`，让 `ensureExpansions` 重新
+    /// 比对产物文本；比对结果一致时直接复用旧合成源与记录，不一致时由 `ensureExpansions`
+    /// 销毁旧源并重置展开内存池。
     pub fn invalidateAll(self: *FileQueryState) void {
         self.cached_version = null;
         self.syntax_tree = null;
         self.parse_diagnostics = &.{};
+        self.lint_parse_diagnostics = &.{};
+        self.parse_lint_bridge_ctx = null;
         self.lowered = null;
         self.decl_diagnostics = null;
         self.green_to_hir = .empty;

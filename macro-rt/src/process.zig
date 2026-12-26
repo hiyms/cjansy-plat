@@ -49,6 +49,8 @@ pub const Child = struct {
     buffer: std.ArrayListUnmanaged(u8) = .empty,
     /// 是否已经回收：回收后不再重复 `waitpid`。
     reaped: bool = false,
+    /// 回收时子进程是否以退出码 0 正常结束（未受信号终止）。
+    exited_cleanly: bool = false,
 
     /// 释放缓冲与描述符。未回收的子进程由调用方先行 `reap`。
     pub fn deinit(self: *Child) void {
@@ -86,6 +88,7 @@ pub const Child = struct {
                 .SUCCESS => {
                     if (rc != 0) {
                         self.reaped = true;
+                        self.exited_cleanly = exitedWithZero(status);
                         return;
                     }
                 },
@@ -403,6 +406,12 @@ fn setNonBlocking(fd: std.posix.fd_t) Error!void {
 /// 向进程发送 `SIGKILL`。
 pub fn kill(pid: std.posix.pid_t) void {
     _ = linux.kill(pid, .KILL);
+}
+
+/// 判断 `waitpid` 状态是否表示子进程正常退出且退出码为 0。
+fn exitedWithZero(status: i32) bool {
+    const low = status & 0x7f;
+    return low == 0 and ((status >> 8) & 0xff) == 0;
 }
 
 /// 发送 `SIGKILL` 后同步 `waitpid` 回收子进程。

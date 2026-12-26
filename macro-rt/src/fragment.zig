@@ -30,6 +30,20 @@ pub const Kind = enum {
     prop_member,
     /// 主构造器片段。
     primary_ctor,
+    /// 枚举构造器片段（枚举体成员位置）。
+    enum_variant,
+    /// 类体成员声明片段。
+    class_body_decl,
+    /// 结构体体成员声明片段。
+    struct_body_decl,
+    /// 接口体成员声明片段。
+    interface_body_decl,
+    /// 枚举体成员声明片段。
+    enum_body_decl,
+    /// 扩展体成员声明片段。
+    extend_body_decl,
+    /// 函数块局部声明片段。
+    local_body_decl,
     /// 模式片段。
     pattern,
     /// 类型片段。
@@ -217,6 +231,76 @@ pub fn parse(
     file_id: u32,
     err_text: ?*[]const u8,
 ) Error!Result {
+    return parseWithErrors(gpa, arena, kind, text, tokens, features, file_id, err_text, null);
+}
+
+/// 与 `parse` 相同，但把语法错误列表同时追加到 `errors_out`（用于调用方诊断而非仅抛异常）。
+pub fn parseWithErrors(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    kind: Kind,
+    text: []const u8,
+    tokens: []const wire.WireToken,
+    features: common.features.FeatureSet,
+    file_id: u32,
+    err_text: ?*[]const u8,
+    errors_out: ?*std.ArrayListUnmanaged(common.ParseError),
+) Error!Result {
+    return parseImpl(gpa, arena, kind, text, tokens, features, file_id, err_text, errors_out, false, false);
+}
+
+/// 与 `parse` 相同，但按自定义注解解析非内置 `@名称`（供 `std.ast` 声明片段解析入口使用）。
+pub fn parseWithCustomAnnotations(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    kind: Kind,
+    text: []const u8,
+    tokens: []const wire.WireToken,
+    features: common.features.FeatureSet,
+    file_id: u32,
+    err_text: ?*[]const u8,
+) Error!Result {
+    return parseImpl(gpa, arena, kind, text, tokens, features, file_id, err_text, null, false, true);
+}
+
+/// 解析宏产物片段：声明类片段按 cjc `ParseNodes` 循环解析多个声明，直到 token 流结束。
+///
+/// 返回值根节点是包裹全部声明节点的 `source_file`，调用方可遍历全部节点收集子宏调用；
+/// 表达式/模式等单节点片段与 `parseWithErrors` 等价。
+pub fn parseProductWithErrors(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    kind: Kind,
+    text: []const u8,
+    tokens: []const wire.WireToken,
+    features: common.features.FeatureSet,
+    file_id: u32,
+    err_text: ?*[]const u8,
+    errors_out: ?*std.ArrayListUnmanaged(common.ParseError),
+) Error!Result {
+    return parseImpl(gpa, arena, kind, text, tokens, features, file_id, err_text, errors_out, true, false);
+}
+
+fn isMultiNodeKind(kind: Kind) bool {
+    return switch (kind) {
+        .decl, .prop_member, .primary_ctor, .enum_variant, .class_body_decl, .struct_body_decl, .interface_body_decl, .enum_body_decl, .extend_body_decl, .local_body_decl => true,
+        else => false,
+    };
+}
+
+fn parseImpl(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    kind: Kind,
+    text: []const u8,
+    tokens: []const wire.WireToken,
+    features: common.features.FeatureSet,
+    file_id: u32,
+    err_text: ?*[]const u8,
+    errors_out: ?*std.ArrayListUnmanaged(common.ParseError),
+    multi: bool,
+    custom_annotations: bool,
+) Error!Result {
     var layout = try layoutText(gpa, tokens);
     defer layout.deinit(gpa);
     if (!std.mem.eql(u8, layout.text, text)) return error.TextMismatch;
@@ -232,22 +316,29 @@ pub fn parse(
 
     var parser = frontend.parser.Parser.newWithFeatures(gpa, text, lex_tokens.items, features);
     defer parser.deinit();
-    switch (kind) {
-        .expr => try frontend.parser.expr.parseExpr(&parser),
-        // 参考实现的 `CJ_AST_ParseDecl` 使用 `ScopeKind::UNKNOWN_SCOPE`：不限定声明类别与作用域。
-        .decl => try frontend.parser.decl.parseDecl(&parser, .unknown),
-        // 前端把属性访问器的解析实现为私有函数，没有等价的片段入口；类体声明是最接近的作用域。
-        .prop_member => try frontend.parser.decl.parseDecl(&parser, .class_body),
-        .primary_ctor => try frontend.parser.decl.parseDecl(&parser, .class_body),
-        .pattern => try frontend.parser.pattern.parsePattern(&parser, true),
-        .type => try frontend.parser.type_parser.parseType(&parser),
-        .top_level => try parser.parse(),
-        .annotation_args => try frontend.parser.decl.parseAnnotation(&parser),
+    parser.parse_custom_annotations = custom_annotations;
+    if (multi and isMultiNodeKind(kind)) {
+        while (!parser.isAtEof()) {
+            const before = parser.cursor;
+            _ = try parser.eatSemicolons();
+            if (parser.isAtEof()) break;
+            const expr_allowed = kind == .local_body_decl or kind == .decl;
+            if (expr_allowed and frontend.parser.decl.peekLocalDeclKind(&parser) == null) {
+                // 对应 cjc `ParseNodes`：作用域解析节点时先判 `CheckIfSeeingDecl`，非声明起始按表达式解析。
+                try frontend.parser.expr.parseExpr(&parser);
+            } else {
+                try parseOneNode(&parser, kind);
+            }
+            if (parser.cursor == before) try parser.bumpErrorToken(.expected_item);
+        }
+    } else {
+        try parseOneNode(&parser, kind);
     }
     skipTrailingSeparators(&parser, lex_tokens.items);
 
     if (parser.errors.items.len != 0) {
         if (err_text) |out| out.* = try describeErrors(arena, text, parser.errors.items);
+        if (errors_out) |out| out.appendSlice(arena, parser.errors.items) catch return error.OutOfMemory;
         return error.ParseFailed;
     }
 
@@ -262,13 +353,17 @@ pub fn parse(
     var root: ?*const common.GreenNode = null;
     var root_start: u32 = 0;
     var cursor: u32 = 0;
-    for (green.root.children()) |child| {
-        if (!ast_ctx.isTrivia(child.kind)) {
-            root = child;
-            root_start = cursor;
-            break;
+    if (multi and isMultiNodeKind(kind)) {
+        root = green.root;
+    } else {
+        for (green.root.children()) |child| {
+            if (!ast_ctx.isTrivia(child.kind)) {
+                root = child;
+                root_start = cursor;
+                break;
+            }
+            cursor += child.text_len;
         }
-        cursor += child.text_len;
     }
     const root_node = root orelse return error.EmptyFragment;
 
@@ -293,11 +388,34 @@ pub fn parse(
     return .{
         .root = root_node,
         .root_start = root_start,
-        .root_kind = rootKindOf(kind),
+        .root_kind = if (multi and isMultiNodeKind(kind)) .file else rootKindOf(kind),
         .processed_tokens = parser.cursor,
         .source_map = source_map,
         .events = try arena.dupe(common.Event, parser.events.items),
     };
+}
+
+/// 按片段类别解析单个节点（对应编译器 `CJ_AST_Parse*` 与 `ParseDecl(scopeKind)`）。
+fn parseOneNode(parser: *frontend.parser.Parser, kind: Kind) Error!void {
+    switch (kind) {
+        .expr => try frontend.parser.expr.parseExpr(parser),
+        // 参考实现的 `CJ_AST_ParseDecl` 使用 `ScopeKind::UNKNOWN_SCOPE`：不限定声明类别与作用域。
+        .decl => try frontend.parser.decl.parseDecl(parser, .unknown),
+        // 前端把属性访问器的解析实现为私有函数，没有等价的片段入口；类体声明是最接近的作用域。
+        .prop_member => try frontend.parser.decl.parseDecl(parser, .class_body),
+        .primary_ctor => try frontend.parser.decl.parseDecl(parser, .class_body),
+        .enum_variant => try frontend.parser.decl.parseEnumVariant(parser),
+        .class_body_decl => try frontend.parser.decl.parseDecl(parser, .class_body),
+        .struct_body_decl => try frontend.parser.decl.parseDecl(parser, .struct_body),
+        .interface_body_decl => try frontend.parser.decl.parseDecl(parser, .interface_body),
+        .enum_body_decl => try frontend.parser.decl.parseDecl(parser, .enum_body),
+        .extend_body_decl => try frontend.parser.decl.parseDecl(parser, .extend_body),
+        .local_body_decl => try frontend.parser.decl.parseDecl(parser, .local_block),
+        .pattern => try frontend.parser.pattern.parsePattern(parser, true),
+        .type => try frontend.parser.type_parser.parseType(parser),
+        .top_level => try parser.parse(),
+        .annotation_args => try frontend.parser.decl.parseAnnotation(parser),
+    }
 }
 
 /// 片段类别对应的 `ASTFormat.Node` 根类别。
@@ -307,7 +425,7 @@ pub fn parse(
 pub fn rootKindOf(kind: Kind) ast.RootKind {
     return switch (kind) {
         .expr => .expr,
-        .decl, .prop_member, .primary_ctor => .decl,
+        .decl, .prop_member, .primary_ctor, .enum_variant, .class_body_decl, .struct_body_decl, .interface_body_decl, .enum_body_decl, .extend_body_decl, .local_body_decl => .decl,
         .pattern => .pattern,
         .type => .type,
         .top_level => .file,
@@ -634,4 +752,70 @@ test "默认 lexer 表下字符串插值中的 perform 调用解析失败" {
         parse(gpa, arena, .expr, layout.text, &tokens, common.features.default_set, 0, &err_text),
     );
     try std.testing.expect(err_text.len > 0);
+}
+
+test "产物多节点解析与作用域声明入口" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 两个局部声明按 `ParseNodes` 逐个解析，根节点为包裹全部节点的 `source_file`。
+    const tokens = [_]wire.WireToken{
+        .{ .tag = .kw_var, .value = "var" },
+        .{ .tag = .identifier, .value = "a" },
+        .{ .tag = .assign, .value = "=" },
+        .{ .tag = .integer_literal, .value = "1" },
+        .{ .tag = .nl, .value = "\n" },
+        .{ .tag = .kw_var, .value = "var" },
+        .{ .tag = .identifier, .value = "b" },
+        .{ .tag = .assign, .value = "=" },
+        .{ .tag = .integer_literal, .value = "2" },
+    };
+    const layout = try layoutText(arena, &tokens);
+    var err_text: []const u8 = "";
+    var errors: std.ArrayListUnmanaged(common.ParseError) = .empty;
+    const parsed = try parseProductWithErrors(
+        arena,
+        arena,
+        .local_body_decl,
+        layout.text,
+        &tokens,
+        common.features.default_set,
+        1,
+        &err_text,
+        &errors,
+    );
+    try std.testing.expectEqual(@as(usize, 0), errors.items.len);
+    try std.testing.expectEqual(common.SyntaxKind.source_file, parsed.root.kind);
+    try std.testing.expectEqual(@as(usize, 2), parsed.root.children().len);
+
+    // 类体作用域声明入口识别主构造器 `A(i: Int64) {}`。
+    const ctor_tokens = [_]wire.WireToken{
+        .{ .tag = .identifier, .value = "A" },
+        .{ .tag = .l_paren, .value = "(" },
+        .{ .tag = .identifier, .value = "i" },
+        .{ .tag = .colon, .value = ":" },
+        .{ .tag = .identifier, .value = "Int64" },
+        .{ .tag = .r_paren, .value = ")" },
+        .{ .tag = .l_curl, .value = "{" },
+        .{ .tag = .r_curl, .value = "}" },
+    };
+    const ctor_layout = try layoutText(arena, &ctor_tokens);
+    errors.clearRetainingCapacity();
+    const ctor_parsed = try parseProductWithErrors(
+        arena,
+        arena,
+        .class_body_decl,
+        ctor_layout.text,
+        &ctor_tokens,
+        common.features.default_set,
+        1,
+        &err_text,
+        &errors,
+    );
+    try std.testing.expectEqual(@as(usize, 0), errors.items.len);
+    try std.testing.expectEqual(common.SyntaxKind.source_file, ctor_parsed.root.kind);
+    try std.testing.expectEqual(@as(usize, 1), ctor_parsed.root.children().len);
+    try std.testing.expectEqual(common.SyntaxKind.primary_ctor_decl, ctor_parsed.root.children()[0].kind);
 }

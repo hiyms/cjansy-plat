@@ -152,6 +152,8 @@ pub fn checkSuperEdge(
     derived: *const DefEntry,
     super_entry: *const DefEntry,
     is_object: bool,
+    super_is_thread_context: bool,
+    thread_context_whitelisted: bool,
 ) std.mem.Allocator.Error!void {
     const super_attrs = ofEntry(super_entry);
 
@@ -171,6 +173,15 @@ pub fn checkSuperEdge(
     }
 
     if (super_entry.kind == .interface_) {
+        // `ThreadContext` 顶层接口可能来自预编译索引（未填充 `nominal.builtin_policy`），按名字与包路径判定。
+        if (super_is_thread_context) {
+            if (ofEntry(derived).inheritability != .closed) {
+                try emitter.emit(diags, alloc, file, decl_range, .typeck, .sema_inherit_thread_context_not_open);
+            } else if (!thread_context_whitelisted) {
+                try emitter.emit(diags, alloc, file, decl_range, .typeck, .sema_inherit_thread_context_invalid);
+            }
+            return;
+        }
         // `sealed interface` 不允许在包外继承或实现
         if (super_attrs.inheritability == .sealed and super_entry.id.pkg != derived_pkg) {
             try emitter.emit(diags, alloc, file, decl_range, .typeck, .sema_cannot_inherit_sealed);
@@ -191,10 +202,11 @@ pub fn checkSuperEdge(
                 }
             },
             .thread_context => {
-                if (derived.kind != .class_ and derived.kind != .interface_) {
-                    try emitter.emit(diags, alloc, file, decl_range, .typeck, .sema_inherit_thread_context_invalid);
-                } else if (derived.kind == .class_ and ofEntry(derived).inheritability != .closed) {
+                // 与 cjc CheckThreadContextInheritance 一致：带 open 的声明先报 not_open，否则非白名单报 invalid。
+                if (ofEntry(derived).inheritability != .closed) {
                     try emitter.emit(diags, alloc, file, decl_range, .typeck, .sema_inherit_thread_context_not_open);
+                } else if (!thread_context_whitelisted) {
+                    try emitter.emit(diags, alloc, file, decl_range, .typeck, .sema_inherit_thread_context_invalid);
                 }
             },
             .any_iface, .none => {},

@@ -24,6 +24,7 @@ const DefId = ids.DefId;
 const PlatformError = file_state_mod.PlatformError;
 const PrimKind = ids.PrimKind;
 const TypeId = ids.TypeId;
+const TypeListId = ids.TypeListId;
 const TypeInterner = type_interner_mod.TypeInterner;
 
 /// 运算符决议形态（读取或下标赋值）。
@@ -87,6 +88,51 @@ pub fn isBuiltinOperatorOnPrim(pk: PrimKind, op_name: []const u8) bool {
     return false;
 }
 
+/// 判定基础类型是否属于数值类型表（整数与浮点，对应 cjc GENERAL_ARITHMIC_TYPE_MAP）。
+fn isArithmeticNumericPrim(pk: PrimKind) bool {
+    return pk.isInteger() or pk.isFloat();
+}
+
+/// 判定一元运算符是否命中内置签名表（`-` 覆盖算术数值，`!` 覆盖整数与 Bool，`++`/`--` 覆盖整数）。
+pub fn isBuiltinUnaryExpr(op_name: []const u8, pk: PrimKind) bool {
+    if (std.mem.eql(u8, op_name, "-")) return isArithmeticNumericPrim(pk);
+    if (std.mem.eql(u8, op_name, "!")) return pk.isInteger() or pk == .bool_;
+    if (std.mem.eql(u8, op_name, "++") or std.mem.eql(u8, op_name, "--")) return pk.isInteger();
+    return false;
+}
+
+/// 判定二元运算符是否命中内置签名表（左右操作数均为基础类型时按 cjc BINARY_EXPR_TYPE_MAP 与 SEMA_EXP_TYPES 判定）。
+pub fn isBuiltinBinaryExpr(op_name: []const u8, left: PrimKind, right: PrimKind) bool {
+    if (std.mem.eql(u8, op_name, "**")) {
+        if (left == .int64 and right == .uint64) return true;
+        if (left == .float64 and (right == .float64 or right == .int64)) return true;
+        return false;
+    }
+    if (std.mem.eql(u8, op_name, "<<") or std.mem.eql(u8, op_name, ">>")) {
+        return left.isInteger() and right.isInteger();
+    }
+    if (left != right) return false;
+    if (std.mem.eql(u8, op_name, "+") or std.mem.eql(u8, op_name, "-") or
+        std.mem.eql(u8, op_name, "*") or std.mem.eql(u8, op_name, "/"))
+    {
+        return isArithmeticNumericPrim(left);
+    }
+    if (std.mem.eql(u8, op_name, "%") or std.mem.eql(u8, op_name, "&") or
+        std.mem.eql(u8, op_name, "^") or std.mem.eql(u8, op_name, "|"))
+    {
+        return left.isInteger();
+    }
+    if (std.mem.eql(u8, op_name, "==") or std.mem.eql(u8, op_name, "!=")) {
+        return isArithmeticNumericPrim(left) or left == .rune or left == .bool_ or left == .unit;
+    }
+    if (std.mem.eql(u8, op_name, "<") or std.mem.eql(u8, op_name, "<=") or
+        std.mem.eql(u8, op_name, ">") or std.mem.eql(u8, op_name, ">="))
+    {
+        return isArithmeticNumericPrim(left) or left == .rune;
+    }
+    return false;
+}
+
 /// 声明期校验 `operator func` 的运算符名、形参个数、命名形参、下标 set 返回 `Unit`、不可变类型声明 set 与内置覆写。
 pub fn checkOperatorDecl(
     db: *Database,
@@ -117,26 +163,26 @@ pub fn checkOperatorDecl(
         return;
     }
 
-    // 检查内置运算符覆写（仅针对直接 extend 基础类型且签名匹配内置运算符的情况；接口实现 extend 允许声明对应运算符）
+    // 检查内置运算符覆写：仅当扩展目标基础类型与形参签名完全命中内置运算符表时拒绝（cjc CheckOperatorOverloadFunc）。
     if (owner_def) |od| {
         const owner_entry = db.getDef(od) catch null;
         if (owner_entry != null and owner_entry.?.kind == .extend_) {
             const ps = db.packageState(od.pkg) catch null;
             if (ps) |pkg_s| {
                 if (pkg_s.findExtend(od)) |ext| {
-                    if (ext.is_direct and ext.target_kind == .prim and isBuiltinOperatorOnPrim(ext.target_kind.prim, op_name)) {
-                        var matches_builtin_sig = true;
-                        if (def_id) |did| {
-                            if (db.callableHeaderSig(.{ .def = did })) |sig| {
-                                if (sig.params.len == 1) {
-                                    const pdata = db.types.get(sig.params[0].ty);
-                                    if (pdata != .prim or pdata.prim != ext.target_kind.prim) {
-                                        matches_builtin_sig = false;
-                                    }
-                                }
-                            } else |_| {}
+                    if (ext.is_direct and ext.target_kind == .prim) {
+                        const base_prim = ext.target_kind.prim;
+                        const sig = if (def_id) |did| (db.callableHeaderSig(.{ .def = did }) catch null) else null;
+                        var builtin_hit = false;
+                        if (sig) |sg| {
+                            if (sg.params.len == 0) {
+                                builtin_hit = isBuiltinUnaryExpr(op_name, base_prim);
+                            } else if (sg.params.len == 1) {
+                                const pt = db.types.get(sg.params[0].ty);
+                                if (pt == .prim) builtin_hit = isBuiltinBinaryExpr(op_name, base_prim, pt.prim);
+                            }
                         }
-                        if (matches_builtin_sig) {
+                        if (builtin_hit) {
                             try diag_emitter.emit(diags, arena, file, op_range, .typeck, .sema_builtin_operator_override);
                         }
                     }
@@ -223,18 +269,10 @@ pub fn checkOperatorDecl(
 /// 判定容器是否为不允许声明下标 set 形式的不可变类型（`enum` 或基础类型扩展）。
 fn isImmutableSubscriptOwner(db: *Database, owner_def: DefId) PlatformError!bool {
     const entry = db.getDef(owner_def) catch return false;
-    if (entry.kind == .enum_) return true;
     if (entry.kind == .extend_) {
         const ps = db.packageState(owner_def.pkg) catch return false;
         if (ps.findExtend(owner_def)) |ext| {
-            return switch (ext.target_kind) {
-                .prim => true,
-                .nominal => |td| blk: {
-                    const te = db.getDef(td) catch break :blk false;
-                    break :blk te.kind == .enum_;
-                },
-                .builtin => false,
-            };
+            return ext.target_kind == .prim;
         }
     }
     return false;
@@ -384,6 +422,55 @@ pub fn checkIndexSetForm(
     }
 }
 
+/// 决议下标赋值 `base[idx...] = value` 中赋值值的期望类型：优先取匹配 setter 的 `value` 形参类型（含接收者泛型替换），
+/// 对无显式 setter 的内建容器回退到 get 形态元素类型。无可用 setter 时返回 `null`。
+pub fn resolveIndexSetValueType(
+    checker: anytype,
+    base_ty: TypeId,
+    idx: *const common.IndexExpr,
+) PlatformError!?TypeId {
+    const db = checker.db;
+    switch (db.types.get(base_ty)) {
+        .varray => |va| return va.elem,
+        .raw_array => |elem| return elem,
+        .tuple => |list_id| {
+            const elems = db.types.getList(list_id);
+            if (idx.indices.len == 1 and idx.indices[0] == .int_lit) {
+                const mag = literal_mod.parseIntegerMagnitude(idx.indices[0].int_lit.text) orelse return null;
+                if (mag < elems.len) return elems[@intCast(mag)];
+            }
+            return null;
+        },
+        .nominal => |nom| {
+            if (db.types.known.array_struct) |arr_def| {
+                if (DefId.eql(nom.def, arr_def)) {
+                    const args = db.types.getList(nom.args);
+                    if (args.len == 1) return args[0];
+                }
+            }
+        },
+        else => {},
+    }
+    const op_id = try db.strings.intern("[]");
+    const cands = try checker.collectMemberCandidates(base_ty, op_id, true);
+    for (cands) |c| {
+        if (c.ref != .def) continue;
+        const sig = db.callableHeaderSig(.{ .def = c.ref.def }) catch continue;
+        if (sig.params.len != idx.indices.len + 1) continue;
+        var value_ty = sig.params[sig.params.len - 1].ty;
+        if (c.member_type_params.len > 0 and c.member_type_args != TypeListId.empty) {
+            value_ty = try subtype_mod.substituteNominalParams(db, value_ty, c.member_type_params, db.types.getList(c.member_type_args));
+        } else if (db.types.get(base_ty) == .nominal) {
+            const nom = db.types.get(base_ty).nominal;
+            if (db.nominalHeaderOf(nom.def)) |nh| {
+                value_ty = try subtype_mod.substituteNominalParams(db, value_ty, nh.type_params, db.types.getList(nom.args));
+            } else |_| {}
+        }
+        return value_ty;
+    }
+    return null;
+}
+
 /// 检查 `base_ty` 上是否存在与 `idx.indices.len` 匹配的可见下标 setter 运算符。
 fn verifyHasSubscriptSetter(
     checker: anytype,
@@ -405,7 +492,7 @@ fn verifyHasSubscriptSetter(
         }
     }
     if (!has_setter) {
-        try checker.emitDiag(idx.range, .err, "该类型未定义可写下标运算符 []");
+        try checker.emitDiagWithId(.sema_index_set_not_supported, idx.range, "该类型未定义可写下标运算符 []");
     }
 }
 
@@ -452,6 +539,34 @@ fn resolveIndexOperatorCall(
             break :blk TypeInterner.err_ty;
         },
     };
+}
+
+test "内置一元与二元运算符签名判定按 cjc 类型表" {
+    // 一元：算术数值允许 `-`，`!` 覆盖整数与 Bool，浮点与 Bool 不属于整数表
+    try std.testing.expect(isBuiltinUnaryExpr("-", .int8));
+    try std.testing.expect(isBuiltinUnaryExpr("-", .float64));
+    try std.testing.expect(!isBuiltinUnaryExpr("-", .bool_));
+    try std.testing.expect(isBuiltinUnaryExpr("!", .bool_));
+    try std.testing.expect(isBuiltinUnaryExpr("!", .int64));
+    try std.testing.expect(!isBuiltinUnaryExpr("!", .float64));
+    try std.testing.expect(isBuiltinUnaryExpr("++", .int32));
+    try std.testing.expect(!isBuiltinUnaryExpr("++", .float32));
+    // 二元：同型数值运算、移位允许异型整数、幂运算限于 Int64/Float64 组合
+    try std.testing.expect(isBuiltinBinaryExpr("+", .int64, .int64));
+    try std.testing.expect(!isBuiltinBinaryExpr("+", .int8, .int64));
+    try std.testing.expect(isBuiltinBinaryExpr("==", .int8, .int8));
+    try std.testing.expect(isBuiltinBinaryExpr("==", .rune, .rune));
+    try std.testing.expect(isBuiltinBinaryExpr("!=", .bool_, .bool_));
+    try std.testing.expect(isBuiltinBinaryExpr("==", .unit, .unit));
+    try std.testing.expect(!isBuiltinBinaryExpr("==", .int8, .int64));
+    try std.testing.expect(isBuiltinBinaryExpr("<<", .int8, .uint8));
+    try std.testing.expect(!isBuiltinBinaryExpr("<<", .int8, .float64));
+    try std.testing.expect(isBuiltinBinaryExpr("**", .int64, .uint64));
+    try std.testing.expect(isBuiltinBinaryExpr("**", .float64, .int64));
+    try std.testing.expect(isBuiltinBinaryExpr("**", .float64, .float64));
+    try std.testing.expect(!isBuiltinBinaryExpr("**", .int32, .uint32));
+    try std.testing.expect(!isBuiltinBinaryExpr("**", .int64, .int64));
+    try std.testing.expect(!isBuiltinBinaryExpr("%", .float64, .float64));
 }
 
 test "可重载运算符集合与内置基础类型运算符判定" {

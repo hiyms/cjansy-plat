@@ -8,6 +8,7 @@ const std = @import("std");
 const common = @import("common");
 const analysis = @import("analysis");
 const native = @import("analysis_macro");
+const tool_io = @import("common_io");
 
 const Io = std.Io;
 const Format = analysis.preload.Format;
@@ -1027,7 +1028,7 @@ fn generateBundle(
     const bytes = try writeBundle(&encoder, task.labels);
 
     if (!opts.verify_only) {
-        atomicWrite(io, task.output, bytes) catch |err| {
+        tool_io.writeAtomic(io, task.output, bytes) catch |err| {
             std.debug.print("写出失败: {s}\n", .{@errorName(err)});
             return error.OutputError;
         };
@@ -1392,6 +1393,27 @@ test "生成并加载声明索引" {
     try std.testing.expect(db.preloadViewFileId(stable_def) == null);
 }
 
+test "预编译索引保留 main 入口标记" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const run = arena.allocator();
+
+    const bytes = try encodeTestBundle(run, "/virtual/main.cj", "package demo\nmain() {}\n");
+
+    var chain = try Chain.init(run, &.{bytes});
+    defer chain.deinit();
+    var config: analysis.DatabaseConfig = .{};
+    config.preload_provider = chain.provider();
+    var db = try Database.init(run, config);
+    defer db.deinit();
+
+    const pkg = try internChainPackage(&db, &chain, 0);
+    const ps = try db.packageState(pkg);
+    const entry = topDefByName(&db, ps, "main") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(entry.flags.is_entry_main);
+}
+
 /// 检查包状态与逐文件诊断。
 fn checkDiagnostics(
     db: *Database,
@@ -1440,9 +1462,9 @@ fn checkMacroAbsence(
 ) !void {
     _ = run;
     for (slots) |slot| {
-        if (slot.ps.is_macro_pkg) return error.ConfigError;
+        if (slot.ps.is_macro_pkg and !allow_unexpanded) return error.ConfigError;
         for (slot.ps.defs) |entry| {
-            if (entry.kind == .macro_) return error.ConfigError;
+            if (entry.kind == .macro_ and !allow_unexpanded) return error.ConfigError;
             if (entry.builtin != null) return error.ConfigError;
         }
     }
@@ -1511,7 +1533,8 @@ fn buildIntermediate(encoder: *Encoder) !void {
                 });
             }
             switch (entry.kind) {
-                .macro_, .builtin_type => return error.ConfigError,
+                .macro_ => {},
+                .builtin_type => return error.ConfigError,
                 .prop => {
                     const ty = ps.prop_types.get(local) orelse return error.ConfigError;
                     try encoder.prop_outs.append(encoder.gpa, .{
@@ -2130,19 +2153,6 @@ fn writeLabels(encoder: *Encoder, labels: []const LabelSpec) ![]u8 {
         try writer.append(label.value);
     }
     return writer.bytes.toOwnedSlice(encoder.gpa);
-}
-
-/// 把索引文件原子写出。
-fn atomicWrite(io: Io, path: []const u8, bytes: []const u8) !void {
-    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path});
-    {
-        var file = try Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
-        defer file.close(io);
-        try file.writeStreamingAll(io, bytes);
-    }
-    const cwd = Io.Dir.cwd();
-    try cwd.rename(tmp_path, cwd, path, io);
 }
 
 /// 报告校验失败的具体字段。

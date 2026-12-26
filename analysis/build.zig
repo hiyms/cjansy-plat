@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const frontend_mod = frontend_dep.module("frontend");
 
     const cjo_dep = b.dependency("cjo", .{
         .target = target,
@@ -31,7 +32,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "common", .module = common_dep.module("common") },
-            .{ .name = "frontend", .module = frontend_dep.module("frontend") },
+            .{ .name = "frontend", .module = frontend_mod },
             .{ .name = "cjo", .module = cjo_mod },
         },
     });
@@ -64,7 +65,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "analysis", .module = mod },
                 .{ .name = "common", .module = common_dep.module("common") },
-                .{ .name = "frontend", .module = frontend_dep.module("frontend") },
+                .{ .name = "frontend", .module = frontend_mod },
                 .{ .name = "macro-rt", .module = macro_rt_dep.module("macro-rt") },
             },
         });
@@ -79,22 +80,6 @@ pub fn build(b: *std.Build) void {
         });
         check_step.dependOn(&macro_check.step);
 
-        // 包级检查工具：按目录登记源码，跑完整流水线并打印诊断。
-        const tool_mod = b.createModule(.{
-            .root_source_file = b.path("src/tools/project_check.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "analysis", .module = mod },
-                .{ .name = "analysis_macro", .module = macro_mod },
-                .{ .name = "common", .module = common_dep.module("common") },
-                .{ .name = "frontend", .module = frontend_dep.module("frontend") },
-            },
-        });
-        const tool = b.addExecutable(.{ .name = "project_check", .root_module = tool_mod });
-        tool.root_module.link_libc = true;
-        b.installArtifact(tool);
-
         // 预编译索引生成器：按 manifest 或单包参数写出索引文件。
         const preload_tool_mod = b.createModule(.{
             .root_source_file = b.path("src/tools/gen_preload.zig"),
@@ -104,7 +89,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "analysis", .module = mod },
                 .{ .name = "analysis_macro", .module = macro_mod },
                 .{ .name = "common", .module = common_dep.module("common") },
-                .{ .name = "frontend", .module = frontend_dep.module("frontend") },
+                .{ .name = "common_io", .module = common_dep.module("common_io") },
+                .{ .name = "frontend", .module = frontend_mod },
             },
         });
         const preload_tool = b.addExecutable(.{ .name = "gen_preload", .root_module = preload_tool_mod });

@@ -32,6 +32,16 @@ pub const ExpansionStatus = enum {
     unsupported,
 };
 
+/// 产物 token 在合成源/产物文本与调用点文件之间的区间对应。
+///
+/// 在 `RootProduct` 中 `product_range` 相对产物文本；写入替换表后相对合成源缓冲区。
+pub const TokenOrigin = struct {
+    /// 产物文本或合成源缓冲区中的 token 区间。
+    product_range: common.TextRange,
+    /// 调用点文件中的原始 token 区间。
+    origin_range: common.TextRange,
+};
+
 /// 一次根调用在合成缓冲区中的替换记录。
 pub const Substitution = struct {
     /// 调用点文件中的根调用区间。
@@ -40,6 +50,22 @@ pub const Substitution = struct {
     product_range: common.TextRange,
     /// 该次展开的状态。
     status: ExpansionStatus,
+    /// 产物内保留调用点原始位置的 token 映射，`product_range` 使用合成源缓冲区坐标。
+    ///
+    /// 不变量：元素按 `product_range.start` 非降序排列（`assembleSynthetic` 在写入替换表前
+    /// 排序）；`mapTokenOrigins` 依赖该顺序定位首末命中 token，乱序输入会被判为无法映射。
+    token_origins: []const TokenOrigin = &.{},
+};
+
+/// 产物文本内一个宏调用的缓存描述（合成源缓冲区坐标）。
+///
+/// 缓存命中核验残留宏调用诊断时直接消费这些描述，不重新 `lower` 产物文件。
+pub const ProductCall = struct {
+    /// 调用在产物缓冲区中的区间。
+    range: common.TextRange,
+    /// 单段无括号调用时保存宏名文本（借用记录所属内存池），否则为 `null`。
+    /// 仅在 `annotation_name != null` 时该调用可能被同包 `@Annotation` 类名消歧。
+    annotation_name: ?[]const u8 = null,
 };
 
 /// 调用点文件中的一个位置（`mapToOrigin` 的返回类型）。
@@ -72,6 +98,16 @@ pub const ExpansionRecord = struct {
     replaces: bool = true,
     /// 宏体 `diagReport`、失败原因与「未接入提供方」的诊断，位置已在调用点坐标系。
     diagnostics: []const common.Diagnostic,
+    /// `diagnostics` 前缀中来自调用点侧的条数；其后的条目为产物残留宏调用诊断。
+    base_diagnostic_count: u32 = 0,
+    /// 产物中是否存在单段无括号的宏调用：这类调用可能被同包 `@Annotation` 类名消歧，
+    /// 其残留诊断与 `replaces` 随 `anno_names` 改变，缓存匹配时必须核验。
+    annotation_sensitive: bool = false,
+    /// 构建记录时同包活跃 `@Annotation` 类名集合的指纹，用于缓存命中前快速判定 `anno_names` 是否变化。
+    annotation_names_fingerprint: u64 = 0,
+    /// 产物内全部宏调用（仅 `insideExpandedProduct` 范围内）的缓存描述；由产物 lowering 收集，
+    /// 供缓存匹配与残留诊断推导复用，避免匹配期重新 lowering 合成源。
+    product_calls: []const ProductCall = &.{},
 };
 
 /// 一个宏调用点。
@@ -301,6 +337,8 @@ pub const RequestContext = struct {
     tree: common.SyntaxTree,
     /// 该文件句柄。
     file: common.FileId,
+    /// 词法特性表，用于补词法分析字符串插值内的宏调用区间。
+    lexer_features: common.features.PartTable = common.features.default_lexer_table,
 };
 
 /// 把根调用点转换成提供方请求。
@@ -338,6 +376,8 @@ pub fn buildRequest(
 
     return .{
         .file_id = file.index,
+        .source_package = builtin.package,
+        .source_file = builtin.file,
         .root = .{
             .name = try macroFullName(alloc, root.call),
             .package = macro_package,
@@ -346,8 +386,8 @@ pub fn buildRequest(
             .has_bang = root.call.has_bang,
             .has_paren_input = root.call.has_parenthesis,
             .has_attr = root.call.attributes != null,
-            .attr_tokens = try expandBuiltinAttrs(alloc, try wireTokens(alloc, ctx, root.call.attributes), builtin),
-            .input_tokens = try wireTokens(alloc, ctx, root.call.input),
+            .attr_tokens = try expandBuiltinAttrs(alloc, try wireTokens(alloc, ctx, root.call.attributes, true, true), builtin),
+            .input_tokens = try wireTokens(alloc, ctx, root.call.input, false, root.call.has_parenthesis),
             .parents = parent_slice,
             .position = root.position,
             // 带括号的宏调用不按语法位置推导作用域：编译器在 `GetMacroScopeKind` 里对
@@ -356,6 +396,8 @@ pub fn buildRequest(
             .scope = if (root.call.has_parenthesis) .unknown else resolveCallScope(ctx.tree, root.range.start),
             .begin = try wirePosition(ctx, root.range.start),
             .end = try wirePosition(ctx, root.range.end),
+            .symbol_name = root.call.path[root.call.path.len - 1].text,
+            .adaptive_product = isAdaptiveProductCall(ctx.tree, root.range.start),
         },
         .bindings = bindings,
     };
@@ -373,6 +415,39 @@ fn wirePosition(ctx: RequestContext, offset: u32) BuildError!provider.Position {
 /// `class_body`/`struct_body`/`interface_body`/`extend_body`/`enum_body` 直接给出同名作用域，
 /// `prop_decl` 与属性访问器给出 `prop_member`，`primary_ctor_decl` 给出 `primary_ctor`，
 /// 可调用声明的语句块给出 `func_body`；路径上没有受支持节点时为 `top_level`。
+/// 判定偏移处的宏调用产物是否按声明/表达式自适应解析。
+///
+/// 编译器 `ParseExprOrDecl` 对块内语句位置的宏调用创建 `MacroExpandExpr` 并把
+/// `invocation.scope` 保留为 `ScopeKind`（`ParseNodes` 因此按首个 token 选择声明或表达式），
+/// 项目解析器把无括号语句宏记作 `macro_expand_decl`，同样落在语句块 `stmt_list` 下；
+/// 位于初始化器、实参等值位置或顶层/成员声明位置的宏调用保持严格类别。
+fn isAdaptiveProductCall(tree: common.SyntaxTree, offset: u32) bool {
+    if (offset > tree.textLen()) return false;
+    var node = tree.tree.root;
+    var node_start: u32 = 0;
+    while (true) {
+        const children = node.children();
+        var cur = node_start;
+        var next: ?*const common.GreenNode = null;
+        var next_start: u32 = 0;
+        for (children, 0..) |child, i| {
+            const child_end = cur + child.text_len;
+            const is_last = i + 1 == children.len;
+            if ((offset >= cur and offset < child_end) or (is_last and offset == child_end)) {
+                next = child;
+                next_start = cur;
+                break;
+            }
+            cur = child_end;
+        }
+        const child = next orelse return false;
+        if (child.kind == .macro_expand_expr) return node.kind == .expression_statement;
+        if (child.kind == .macro_expand_decl) return node.kind == .stmt_list;
+        node = child;
+        node_start = next_start;
+    }
+}
+
 pub fn resolveCallScope(tree: common.SyntaxTree, offset: u32) provider.CallScope {
     if (offset > tree.textLen()) return .unknown;
 
@@ -426,6 +501,8 @@ pub const RootProduct = struct {
     product_text: []const u8,
     /// 展开状态；非 `expanded` 的根不参与替换，合成文本保留原文。
     status: ExpansionStatus,
+    /// 产物内 token 的原始位置映射，`product_range` 相对 `product_text`。
+    token_origins: []const TokenOrigin = &.{},
 };
 
 /// 一个顶层项的合成文本。
@@ -456,7 +533,8 @@ pub const AssembleError = std.mem.Allocator.Error || error{
 /// `error.CallRangeOutOfBounds` 拒绝。
 ///
 /// 指针内存约定：返回的 `text` 与 `substitutions` 由 `alloc` 经 `toOwnedSlice` 分配，长度与
-/// 分配长度一致，调用方负责 `alloc.free`；`product_text` 仅作只读借用。
+/// 分配长度一致，调用方负责 `alloc.free`；非空的 `substitutions[i].token_origins` 各自由
+/// `alloc.alloc` 分配，调用方需逐个 `alloc.free`；`product_text` 仅作只读借用。
 pub fn assembleSynthetic(
     alloc: std.mem.Allocator,
     caller_text: []const u8,
@@ -477,7 +555,14 @@ pub fn assembleSynthetic(
     var text_buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer text_buf.deinit(alloc);
     var substitutions: std.ArrayListUnmanaged(Substitution) = .empty;
-    errdefer substitutions.deinit(alloc);
+    // 失败路径必须释放已加入替换表的内层 `token_origins`：`ArrayListUnmanaged.deinit` 只释放
+    // 外层数组，与函数约定「调用方逐个 `alloc.free`」保持一致。
+    errdefer {
+        for (substitutions.items) |sub| {
+            if (sub.token_origins.len != 0) alloc.free(sub.token_origins);
+        }
+        substitutions.deinit(alloc);
+    }
     var cursor: u32 = item_range.start;
     for (replaced.items) |product| {
         const call_range = product.root.range;
@@ -489,11 +574,37 @@ pub fn assembleSynthetic(
         try text_buf.appendSlice(alloc, caller_text[cursor..call_range.start]);
         const product_start: u32 = @intCast(text_buf.items.len);
         try text_buf.appendSlice(alloc, product.product_text);
-        try substitutions.append(alloc, .{
-            .call_range = call_range,
-            .product_range = .{ .start = product_start, .end = @intCast(text_buf.items.len) },
-            .status = .expanded,
-        });
+        if (product.token_origins.len != 0) {
+            const origins = try alloc.alloc(TokenOrigin, product.token_origins.len);
+            // `origins` 尚未加入替换表时失败（含 `append` 的 `OutOfMemory`）由这里回收，
+            // 加入成功后改由外层 `errdefer` 统一释放。
+            errdefer alloc.free(origins);
+            for (product.token_origins, 0..) |origin, index| {
+                origins[index] = .{
+                    .product_range = .{
+                        .start = origin.product_range.start + product_start,
+                        .end = origin.product_range.end + product_start,
+                    },
+                    .origin_range = origin.origin_range,
+                };
+            }
+            // 调用方与 provider 提供的 token 位置不保证有序；写入替换表前按产物起点排序，
+            // 建立 `Substitution.token_origins` 的升序不变量。
+            std.mem.sort(TokenOrigin, origins, {}, tokenOriginOrder);
+            try substitutions.append(alloc, .{
+                .call_range = call_range,
+                .product_range = .{ .start = product_start, .end = @intCast(text_buf.items.len) },
+                .status = .expanded,
+                .token_origins = origins,
+            });
+        } else {
+            try substitutions.append(alloc, .{
+                .call_range = call_range,
+                .product_range = .{ .start = product_start, .end = @intCast(text_buf.items.len) },
+                .status = .expanded,
+                .token_origins = &.{},
+            });
+        }
         cursor = call_range.end;
     }
     try text_buf.appendSlice(alloc, caller_text[cursor..item_range.end]);
@@ -525,16 +636,40 @@ pub fn insideExpandedProduct(substitutions: []const Substitution, range: common.
 
 /// 把合成源缓冲区中的区间映射回调用点文件。
 ///
-/// 命中某个产物的区间时返回该根的 `call_range`；其余区间按它前面各次替换造成的长度差平移
-/// （第 `i` 条替换的差等于第一条替换的差加上前 `i` 次替换的长度差之和）。
-/// `substitutions` 必须按 `product_range.start` 非降序；缓冲区与调用点文件的坐标基准由第一条替换
-/// 记录推出（`call_range.start - product_range.start`，即顶层项起点），空替换表时按基准 `0`
-/// 恒等映射。替换表本身倒置或乱序、区间反向、与产物区间部分重叠、完全包含产物区间或端点
-/// 落在产物内部（这些情形都无法用单个调用点区间表示）时返回 `null`。
+/// 落在某个产物区间内的区间优先按该替换的 `token_origins` 经 `mapTokenOrigins` 精确映射，
+/// 没有可用 token 映射时退回该根的 `call_range`；完全包住某条替换表项的区间按两端长度差平移。
+/// 其余区间按它前面各次替换造成的长度差平移（第 `i` 条替换的差等于第一条替换的差加上前 `i` 次
+/// 替换的长度差之和）。`substitutions` 必须按 `product_range.start` 非降序；缓冲区与调用点文件的
+/// 坐标基准由第一条替换记录推出（`call_range.start - product_range.start`，即顶层项起点），
+/// 空替换表时按基准 `0` 恒等映射。替换表本身倒置或乱序、区间反向、与产物区间部分重叠，
+/// 或端点落在产物内部且不在任何产物区间内时返回 `null`。
 pub fn mapToOrigin(
     synthetic_range: common.TextRange,
     substitutions: []const Substitution,
     caller_file: common.FileId,
+) ?OriginLocation {
+    return mapToOriginInternal(synthetic_range, substitutions, caller_file, null, false);
+}
+
+/// 严格映射：产物内区间必须由产物 token 精确映射，无法映射时返回 `null`。
+///
+/// `synthetic_text` 用于验证多个映射 token 之间的间隙仅包含空白；为 `null` 时不校验间隙。
+pub fn mapToOriginExact(
+    synthetic_range: common.TextRange,
+    substitutions: []const Substitution,
+    caller_file: common.FileId,
+    synthetic_text: ?[]const u8,
+) ?OriginLocation {
+    return mapToOriginInternal(synthetic_range, substitutions, caller_file, synthetic_text, true);
+}
+
+/// 实现普通与严格两种产物区间映射。
+fn mapToOriginInternal(
+    synthetic_range: common.TextRange,
+    substitutions: []const Substitution,
+    caller_file: common.FileId,
+    synthetic_text: ?[]const u8,
+    require_token_origins: bool,
 ) ?OriginLocation {
     if (synthetic_range.end < synthetic_range.start) return null;
     if (!substitutionsValid(substitutions)) return null;
@@ -547,12 +682,16 @@ pub fn mapToOrigin(
         if (sub.product_range.start == sub.product_range.end) continue;
         const disjoint = synthetic_range.end <= sub.product_range.start or synthetic_range.start >= sub.product_range.end;
         if (disjoint) continue;
-        // 整段落在产物内部：映射为根调用区间。
         if (synthetic_range.start >= sub.product_range.start and synthetic_range.end <= sub.product_range.end) {
+            if (mapTokenOrigins(synthetic_range, sub.token_origins, synthetic_text)) |mapped| {
+                return .{ .file = caller_file, .range = mapped };
+            }
+            if (require_token_origins) return null;
             return .{ .file = caller_file, .range = sub.call_range };
         }
-        // 部分重叠或包含产物区间：产物与原文混在同一区间内，无法用单个区间表示。
-        return null;
+        if (!(synthetic_range.start < sub.product_range.start and synthetic_range.end > sub.product_range.end)) {
+            return null;
+        }
     }
 
     const start = translateOffset(synthetic_range.start, substitutions, base) orelse return null;
@@ -564,10 +703,106 @@ pub fn mapToOrigin(
     } };
 }
 
-/// 校验替换表：区间不能倒置，`product_range.start` 必须非降序。
+/// 判断产物文本区间是否仅由空白组成。
+fn gapIsWhitespace(text: []const u8, start: u32, end: u32) bool {
+    if (start > end or end > text.len) return false;
+    for (text[start..end]) |byte| {
+        if (byte != ' ' and byte != '\t' and byte != '\r' and byte != '\n') return false;
+    }
+    return true;
+}
+
+/// 按产物 token 的原始区间映射产物内区间；区间没有命中任何 token 时返回 `null`。
 ///
-/// 生产路径的替换表由 `assembleSynthetic` 按区间升序构造，这里只拒绝外部或手写替换表
-/// 可能引入的倒置项，避免下游的 `u32` 减法与偏移换算溢出。
+/// 区间端点必须被首个与末个命中 token 覆盖，多个映射 token 之间出现非空白间隙（宏生成且无原始
+/// 位置的 token）时返回 `null`；零长度区间只映射到单个 token 边界，避免跨越调用点无关源码。
+fn mapTokenOrigins(
+    range: common.TextRange,
+    origins: []const TokenOrigin,
+    synthetic_text: ?[]const u8,
+) ?common.TextRange {
+    if (origins.len == 0) return null;
+    var previous_start: u32 = 0;
+    for (origins, 0..) |origin, index| {
+        if (origin.product_range.start > origin.product_range.end or
+            origin.origin_range.start > origin.origin_range.end) return null;
+        // 不变量：`token_origins` 按 `product_range.start` 非降序；乱序时首末命中 token
+        // 无法唯一确定，直接判为不可精确映射而非退化为错误区间。
+        if (index != 0 and origin.product_range.start < previous_start) return null;
+        previous_start = origin.product_range.start;
+    }
+    if (range.start == range.end) {
+        var chosen: ?TokenOrigin = null;
+        for (origins) |origin| {
+            if (!(origin.product_range.start <= range.start and range.start <= origin.product_range.end)) continue;
+            if (chosen == null) chosen = origin;
+            if (origin.product_range.end == range.start) {
+                chosen = origin;
+                break;
+            }
+        }
+        const token = chosen orelse return null;
+        const mapped = mapOffsetWithinToken(token, range.start) orelse return null;
+        return .{ .start = mapped, .end = mapped };
+    }
+    var first: ?usize = null;
+    var last: ?usize = null;
+    for (origins, 0..) |origin, index| {
+        if (range.end > origin.product_range.start and range.start < origin.product_range.end) {
+            if (first == null) first = index;
+            last = index;
+        }
+    }
+    const first_index = first orelse return null;
+    const last_index = last orelse return null;
+    if (range.start < origins[first_index].product_range.start) return null;
+    if (range.end > origins[last_index].product_range.end) return null;
+    var previous: ?TokenOrigin = null;
+    for (origins[first_index .. last_index + 1]) |origin| {
+        if (previous) |prev| {
+            if (origin.product_range.start > prev.product_range.end) {
+                if (synthetic_text) |text| {
+                    if (!gapIsWhitespace(text, prev.product_range.end, origin.product_range.start)) return null;
+                }
+            }
+        }
+        previous = origin;
+    }
+    const start_token = origins[first_index];
+    const end_token = origins[last_index];
+    const mapped_start = mapOffsetWithinToken(start_token, range.start) orelse return null;
+    const mapped_end = mapOffsetWithinToken(end_token, range.end) orelse return null;
+    if (mapped_start > mapped_end) return null;
+    return .{ .start = mapped_start, .end = mapped_end };
+}
+
+/// 把产物 token 内的偏移换算到原始 token 内。
+///
+/// token 文本长度一致时按偏移精确换算；长度不一致时仅允许映射 token 两端边界。
+fn mapOffsetWithinToken(token: TokenOrigin, offset: u32) ?u32 {
+    if (offset <= token.product_range.start) return token.origin_range.start;
+    if (offset >= token.product_range.end) return token.origin_range.end;
+    const product_len = token.product_range.end - token.product_range.start;
+    const origin_len = token.origin_range.end - token.origin_range.start;
+    if (product_len != origin_len) return null;
+    return token.origin_range.start + (offset - token.product_range.start);
+}
+
+/// 按 `product_range.start` 非降序、同起点时按终点升序比较两个产物 token 区间。
+///
+/// 供 `assembleSynthetic` 与 `convertProductTokenOrigins` 排序产物 token 映射，建立
+/// `Substitution.token_origins` 的升序不变量。入参为值结构，不涉及所有权。
+pub fn tokenOriginOrder(_: void, a: TokenOrigin, b: TokenOrigin) bool {
+    if (a.product_range.start != b.product_range.start) return a.product_range.start < b.product_range.start;
+    return a.product_range.end < b.product_range.end;
+}
+
+/// 校验替换表：区间不能倒置，`product_range.start` 必须非降序；不拒绝替换区间重叠。
+/// 同时校验每个 `token_origins` 的两端区间合法且 `product_range.start` 非降序，
+/// 避免外部或手写替换表把乱序 token 映射带入 `mapTokenOrigins`。
+///
+/// 生产路径的替换表由 `assembleSynthetic` 排序构造，这里拒绝外部输入可能引入的
+/// 倒置或乱序项，避免下游的 `u32` 减法与偏移换算溢出或退化映射。
 fn substitutionsValid(substitutions: []const Substitution) bool {
     var previous_product_start: u32 = 0;
     for (substitutions, 0..) |sub, index| {
@@ -575,6 +810,13 @@ fn substitutionsValid(substitutions: []const Substitution) bool {
         if (sub.product_range.start > sub.product_range.end) return false;
         if (index != 0 and sub.product_range.start < previous_product_start) return false;
         previous_product_start = sub.product_range.start;
+        var previous_origin_start: u32 = 0;
+        for (sub.token_origins, 0..) |origin, origin_index| {
+            if (origin.product_range.start > origin.product_range.end) return false;
+            if (origin.origin_range.start > origin.origin_range.end) return false;
+            if (origin_index != 0 and origin.product_range.start < previous_origin_start) return false;
+            previous_origin_start = origin.product_range.start;
+        }
     }
     return true;
 }
@@ -652,27 +894,49 @@ fn wireTokens(
     alloc: std.mem.Allocator,
     ctx: RequestContext,
     range: ?common.TextRange,
+    is_attr: bool,
+    strip_delimiters: bool,
 ) BuildError![]const provider.WireToken {
     const r = range orelse return &.{};
     const text = ctx.text;
     const tokens = ctx.tokens;
     if (r.start > r.end or r.end > text.len) return error.InvalidPosition;
-    if (tokens.len == 0) return &.{};
+    if (tokens.len == 0) return wireTokensFromSlice(alloc, ctx, r, is_attr, strip_delimiters);
 
     var lo = lowerBoundToken(tokens, r.start);
     var hi = lo;
     while (hi < tokens.len and tokens[hi].span.end <= r.end) : (hi += 1) {}
-    if (lo < hi and isOpenBracket(tokens[lo].tag)) lo += 1;
-    if (hi > lo and isCloseBracket(tokens[hi - 1].tag)) hi -= 1;
+    if (lo == hi) {
+        // 字符串插值里的宏调用位于外层字符串字面量词法单元内部，文件词法单元表里没有
+        // 对应 token；对调用区间切片重新词法分析后再走同一转换。
+        return wireTokensFromSlice(alloc, ctx, r, is_attr, strip_delimiters);
+    }
+    if (strip_delimiters) {
+        if (lo < hi and isOpenBracket(tokens[lo].tag)) lo += 1;
+        if (hi > lo and isCloseBracket(tokens[hi - 1].tag)) hi -= 1;
+    }
 
     // 字面量必须送正文：仓颉侧 `tokenToString` 会补回定界符，送原文会得到双重引号。
-    const out = try alloc.alloc(provider.WireToken, hi - lo);
-    for (tokens[lo..hi], 0..) |tok, i| {
+    // 同时对应编译器 `ParseMacroCallEscapeTokens`：属性里的 `\[`/`\]` 与输入里的 `\(`/`\)`
+    // 丢掉反斜杠保留括号；`\@`/`\@!` 保留反斜杠与 `@` 交给 `PreprocessTokens` 处理。
+    var out: std.ArrayListUnmanaged(provider.WireToken) = .empty;
+    var i = lo;
+    while (i < hi) : (i += 1) {
+        const tok = tokens[i];
         const value = common.token.value(text, tok);
+        if (tok.tag == .illegal and std.mem.eql(u8, value.text, "\\") and i + 1 < hi) {
+            const next = tokens[i + 1];
+            const adjacent = tok.span.end == next.span.start;
+            const bracket_escape = if (is_attr)
+                (next.tag == .l_square or next.tag == .r_square)
+            else
+                (next.tag == .l_paren or next.tag == .r_paren);
+            if (adjacent and bracket_escape) continue;
+        }
         // 全链路统一 1 基：行列器返回 0 基，这里加 1；`macro-rt` 只在 token 没有位置时
         // 才用片段自身坐标补位，不会重复加。
         const pos = try ctx.line_index.positionOf(ctx.index_alloc, text, tok.span.start);
-        out[i] = .{
+        try out.append(alloc, .{
             .tag = tok.tag,
             .value = value.text,
             .file_id = ctx.file.index,
@@ -680,9 +944,69 @@ fn wireTokens(
             .column = @intCast(pos.column + 1),
             .is_single_quote = value.is_single_quote,
             .delimiter_num = value.delimiter_num,
-        };
+        });
     }
-    return out;
+    return out.toOwnedSlice(alloc);
+}
+
+/// 对调用区间文本重新词法分析并转换为线上词法单元。
+///
+/// 用于文件词法单元表不覆盖的区间（典型是字符串插值 `${@M(...)}` 内部）。token 区间
+/// 平移回调用点文件的绝对偏移，行列换算与词法单元值提取因此与常规路径一致。
+/// 返回切片由 `alloc` 分配，调用方负责释放。
+fn wireTokensFromSlice(
+    alloc: std.mem.Allocator,
+    ctx: RequestContext,
+    r: common.TextRange,
+    is_attr: bool,
+    strip_delimiters: bool,
+) BuildError![]const provider.WireToken {
+    const text = ctx.text;
+    if (r.start >= r.end or r.end > text.len) return &.{};
+    const slice = text[r.start..r.end];
+    var lex = frontend.lexer.Lexer.newWithTable(slice, ctx.lexer_features) catch return error.InvalidPosition;
+    var local_tokens: std.ArrayListUnmanaged(common.Token) = .empty;
+    defer local_tokens.deinit(alloc);
+    while (true) {
+        const tok = lex.gen() catch return error.InvalidPosition;
+        if (tok.tag == .end) break;
+        local_tokens.append(alloc, .{
+            .tag = tok.tag,
+            .span = .{ .start = r.start + tok.span.start, .end = r.start + tok.span.end },
+        }) catch return error.OutOfMemory;
+    }
+    var lo: usize = 0;
+    var hi = local_tokens.items.len;
+    if (strip_delimiters) {
+        if (lo < hi and isOpenBracket(local_tokens.items[lo].tag)) lo += 1;
+        if (hi > lo and isCloseBracket(local_tokens.items[hi - 1].tag)) hi -= 1;
+    }
+    var out: std.ArrayListUnmanaged(provider.WireToken) = .empty;
+    var i = lo;
+    while (i < hi) : (i += 1) {
+        const tok = local_tokens.items[i];
+        const value = common.token.value(text, tok);
+        if (tok.tag == .illegal and std.mem.eql(u8, value.text, "\\") and i + 1 < hi) {
+            const next = local_tokens.items[i + 1];
+            const adjacent = tok.span.end == next.span.start;
+            const bracket_escape = if (is_attr)
+                (next.tag == .l_square or next.tag == .r_square)
+            else
+                (next.tag == .l_paren or next.tag == .r_paren);
+            if (adjacent and bracket_escape) continue;
+        }
+        const pos = try ctx.line_index.positionOf(ctx.index_alloc, text, tok.span.start);
+        try out.append(alloc, .{
+            .tag = tok.tag,
+            .value = value.text,
+            .file_id = ctx.file.index,
+            .line = @intCast(pos.line + 1),
+            .column = @intCast(pos.column + 1),
+            .is_single_quote = value.is_single_quote,
+            .delimiter_num = value.delimiter_num,
+        });
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 /// 把属性词法单元里的内置宏调用替换成字面量词法单元。
@@ -1286,6 +1610,47 @@ test "assembleSynthetic 拒绝反向、越界与重叠的根调用区间" {
     );
 }
 
+test "assembleSynthetic 第二个根越界时释放已分配 token_origins" {
+    const gpa = testing.allocator;
+    const src = "abcdefghij";
+    const caller_item = common.ItemId.fromIndex(0);
+    const item_range: common.TextRange = .{ .start = 0, .end = @intCast(src.len) };
+    var call: common.MacroCall = .{ .path = &.{} };
+    const first_origins = [_]TokenOrigin{.{
+        .product_range = .{ .start = 1, .end = 2 },
+        .origin_range = .{ .start = 1, .end = 2 },
+    }};
+    const products = [_]RootProduct{
+        .{
+            .root = .{
+                .caller_item = caller_item,
+                .hir = common.HirId.fromIndex(0),
+                .range = .{ .start = 0, .end = 4 },
+                .call = &call,
+                .position = .decl,
+            },
+            .product_text = "P",
+            .status = .expanded,
+            .token_origins = &first_origins,
+        },
+        .{
+            .root = .{
+                .caller_item = caller_item,
+                .hir = common.HirId.fromIndex(1),
+                .range = .{ .start = 20, .end = 22 },
+                .call = &call,
+                .position = .decl,
+            },
+            .product_text = "Q",
+            .status = .expanded,
+        },
+    };
+    try testing.expectError(
+        error.CallRangeOutOfBounds,
+        assembleSynthetic(gpa, src, caller_item, item_range, &products),
+    );
+}
+
 test "buildRequest 生成宏名、属性与输入词法单元、作用域与父链" {
     const gpa = testing.allocator;
     const src =
@@ -1574,4 +1939,150 @@ test "mapToOrigin 多替换按前缀长度差平移" {
     // 空区间落在产物边界上取值正常。
     const boundary = mapToOrigin(.{ .start = 30, .end = 30 }, &substitutions, test_file_id) orelse return error.TestExpectedOrigin;
     try testing.expectEqual(common.TextRange{ .start = 1020, .end = 1020 }, boundary.range);
+}
+
+test "mapToOrigin 按产物 token 原始区间映射内部位置" {
+    const origins = [_]TokenOrigin{
+        .{ .product_range = .{ .start = 20, .end = 22 }, .origin_range = .{ .start = 1020, .end = 1022 } },
+        .{ .product_range = .{ .start = 23, .end = 24 }, .origin_range = .{ .start = 1030, .end = 1031 } },
+    };
+    const substitutions = [_]Substitution{.{
+        .call_range = .{ .start = 1010, .end = 1050 },
+        .product_range = .{ .start = 10, .end = 30 },
+        .status = .expanded,
+        .token_origins = &origins,
+    }};
+
+    const exact = mapToOrigin(.{ .start = 20, .end = 22 }, &substitutions, test_file_id) orelse return error.TestExpectedOrigin;
+    try testing.expectEqual(common.TextRange{ .start = 1020, .end = 1022 }, exact.range);
+
+    const inner = mapToOrigin(.{ .start = 20, .end = 21 }, &substitutions, test_file_id) orelse return error.TestExpectedOrigin;
+    try testing.expectEqual(common.TextRange{ .start = 1020, .end = 1021 }, inner.range);
+
+    const across = mapToOrigin(.{ .start = 20, .end = 24 }, &substitutions, test_file_id) orelse return error.TestExpectedOrigin;
+    try testing.expectEqual(common.TextRange{ .start = 1020, .end = 1031 }, across.range);
+
+    // 产物内但未命中任何 token（生成文本）时退回根调用区间。
+    const fallback = mapToOrigin(.{ .start = 10, .end = 12 }, &substitutions, test_file_id) orelse return error.TestExpectedOrigin;
+    try testing.expectEqual(common.TextRange{ .start = 1010, .end = 1050 }, fallback.range);
+}
+
+test "mapToOriginExact 拒绝生成文本间隙、部分 token 偏移与跨 token 零长度边界" {
+    const origins = [_]TokenOrigin{
+        .{ .product_range = .{ .start = 20, .end = 22 }, .origin_range = .{ .start = 1020, .end = 1022 } },
+        .{ .product_range = .{ .start = 24, .end = 26 }, .origin_range = .{ .start = 1040, .end = 1042 } },
+    };
+    const substitutions = [_]Substitution{.{
+        .call_range = .{ .start = 1010, .end = 1050 },
+        .product_range = .{ .start = 10, .end = 30 },
+        .status = .expanded,
+        .token_origins = &origins,
+    }};
+    var text: [30]u8 = undefined;
+    @memset(&text, ' ');
+    text[23] = 'x';
+    try testing.expectEqual(
+        @as(?OriginLocation, null),
+        mapToOriginExact(.{ .start = 20, .end = 26 }, &substitutions, test_file_id, &text),
+    );
+    text[23] = ' ';
+    const spanned = mapToOriginExact(.{ .start = 20, .end = 26 }, &substitutions, test_file_id, &text) orelse return error.TestExpectedOrigin;
+    try testing.expectEqual(common.TextRange{ .start = 1020, .end = 1042 }, spanned.range);
+
+    const partial_origins = [_]TokenOrigin{
+        .{ .product_range = .{ .start = 20, .end = 24 }, .origin_range = .{ .start = 1020, .end = 1022 } },
+    };
+    const partial_substitutions = [_]Substitution{.{
+        .call_range = .{ .start = 1010, .end = 1050 },
+        .product_range = .{ .start = 10, .end = 30 },
+        .status = .expanded,
+        .token_origins = &partial_origins,
+    }};
+    try testing.expectEqual(
+        @as(?OriginLocation, null),
+        mapToOriginExact(.{ .start = 21, .end = 23 }, &partial_substitutions, test_file_id, &text),
+    );
+    const whole = mapToOriginExact(.{ .start = 20, .end = 24 }, &partial_substitutions, test_file_id, &text) orelse return error.TestExpectedOrigin;
+    try testing.expectEqual(common.TextRange{ .start = 1020, .end = 1022 }, whole.range);
+
+    const boundary_origins = [_]TokenOrigin{
+        .{ .product_range = .{ .start = 20, .end = 22 }, .origin_range = .{ .start = 1020, .end = 1022 } },
+        .{ .product_range = .{ .start = 22, .end = 24 }, .origin_range = .{ .start = 1050, .end = 1052 } },
+    };
+    const boundary_substitutions = [_]Substitution{.{
+        .call_range = .{ .start = 1010, .end = 1050 },
+        .product_range = .{ .start = 10, .end = 30 },
+        .status = .expanded,
+        .token_origins = &boundary_origins,
+    }};
+    const boundary = mapToOriginExact(.{ .start = 22, .end = 22 }, &boundary_substitutions, test_file_id, &text) orelse return error.TestExpectedOrigin;
+    try testing.expectEqual(common.TextRange{ .start = 1022, .end = 1022 }, boundary.range);
+}
+
+test "mapToOrigin 区间完全包住替换时平移两端" {
+    const substitutions = [_]Substitution{.{
+        .call_range = .{ .start = 1010, .end = 1050 },
+        .product_range = .{ .start = 100, .end = 110 },
+        .status = .expanded,
+    }};
+    const containing = mapToOrigin(.{ .start = 90, .end = 120 }, &substitutions, test_file_id) orelse return error.TestExpectedOrigin;
+    try testing.expectEqual(common.TextRange{ .start = 1000, .end = 1060 }, containing.range);
+    // 仅一端落在产物内部时仍不可表示。
+    try testing.expectEqual(@as(?OriginLocation, null), mapToOrigin(.{ .start = 105, .end = 120 }, &substitutions, test_file_id));
+}
+
+test "mapTokenOrigins 拒绝未按产物起点升序排列的 token_origins" {
+    const unordered = [_]TokenOrigin{
+        .{ .product_range = .{ .start = 24, .end = 26 }, .origin_range = .{ .start = 1040, .end = 1042 } },
+        .{ .product_range = .{ .start = 20, .end = 22 }, .origin_range = .{ .start = 1020, .end = 1022 } },
+    };
+    const substitutions = [_]Substitution{.{
+        .call_range = .{ .start = 1010, .end = 1050 },
+        .product_range = .{ .start = 10, .end = 30 },
+        .status = .expanded,
+        .token_origins = &unordered,
+    }};
+    try testing.expectEqual(@as(?common.TextRange, null), mapTokenOrigins(.{ .start = 20, .end = 22 }, &unordered, null));
+    try testing.expectEqual(
+        @as(?OriginLocation, null),
+        mapToOriginExact(.{ .start = 20, .end = 22 }, &substitutions, test_file_id, null),
+    );
+    try testing.expectEqual(@as(?OriginLocation, null), mapToOrigin(.{ .start = 20, .end = 22 }, &substitutions, test_file_id));
+}
+
+test "assembleSynthetic 将未排序的产物 token_origins 排序后写入替换表" {
+    const gpa = testing.allocator;
+    const src = "abcdefghij";
+    const caller_item = common.ItemId.fromIndex(0);
+    const item_range: common.TextRange = .{ .start = 0, .end = @intCast(src.len) };
+    var call: common.MacroCall = .{ .path = &.{} };
+    const product_origins = [_]TokenOrigin{
+        .{ .product_range = .{ .start = 2, .end = 3 }, .origin_range = .{ .start = 2, .end = 3 } },
+        .{ .product_range = .{ .start = 0, .end = 1 }, .origin_range = .{ .start = 0, .end = 1 } },
+    };
+    const products = [_]RootProduct{.{
+        .root = .{
+            .caller_item = caller_item,
+            .hir = common.HirId.fromIndex(0),
+            .range = .{ .start = 0, .end = 3 },
+            .call = &call,
+            .position = .decl,
+        },
+        .product_text = "XYZ",
+        .status = .expanded,
+        .token_origins = &product_origins,
+    }};
+    const assembly = try assembleSynthetic(gpa, src, caller_item, item_range, &products);
+    defer {
+        gpa.free(assembly.text);
+        for (assembly.substitutions) |sub| {
+            if (sub.token_origins.len != 0) gpa.free(sub.token_origins);
+        }
+        gpa.free(assembly.substitutions);
+    }
+    try testing.expectEqual(@as(usize, 1), assembly.substitutions.len);
+    const origins = assembly.substitutions[0].token_origins;
+    try testing.expectEqual(@as(usize, 2), origins.len);
+    try testing.expectEqual(@as(u32, 0), origins[0].product_range.start);
+    try testing.expectEqual(@as(u32, 2), origins[1].product_range.start);
 }

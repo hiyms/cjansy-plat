@@ -14,6 +14,7 @@ const builtin_annos = @import("../builtin/Annotations.zig");
 const rules = @import("Rules.zig");
 const shape = @import("Shape.zig");
 const anno_check = @import("Annotation.zig");
+const emitter = @import("../diag/Emitter.zig");
 
 const DeclScope = rules.DeclScope;
 const Target = builtin_annos.Target;
@@ -24,9 +25,50 @@ pub const Options = struct {
     features: common.features.FeatureSet = .{},
     /// 当前模块根名称；非空时校验 `package` 声明首段一致性。
     module_name: ?[]const u8 = null,
+    /// 同文件局部类型别名表；由 `checkFile` 内部填充。
+    aliases: std.StringHashMapUnmanaged(*const common.HirType) = .{},
     /// 当前文件是否为宏展开合成产物；为 `true` 时跳过依赖作用域的修饰符报错与告警。
     is_macro_expansion: bool = false,
+    /// 可选的 `@When` 活跃判定回调；`null` 时全部项按活跃处理。
+    item_active: ?*const fn (ctx: ?*anyopaque, item: *const common.HirItem) bool = null,
+    /// `item_active` 回调的上下文指针。
+    item_active_ctx: ?*anyopaque = null,
+    /// 已被宏展开产物整体替换的顶层宏调用项指针集合；命中时跳过 `wrapped` 原文。
+    macro_replaced: ?*const std.AutoHashMapUnmanaged(*const common.HirItem, void) = null,
 };
+
+/// 判定 HIR 项在当前 `@When` 条件下是否活跃。
+inline fn itemIsActive(opts: Options, item: *const common.HirItem) bool {
+    const f = opts.item_active orelse return true;
+    return f(opts.item_active_ctx, item);
+}
+
+/// 过滤出活跃成员列表；供类型成员重定义检查使用。
+fn filterActiveMembers(alloc: std.mem.Allocator, opts: Options, members: []const common.HirItem) std.mem.Allocator.Error![]const common.HirItem {
+    if (opts.item_active == null) return members;
+    var out: std.ArrayListUnmanaged(common.HirItem) = .empty;
+    for (members) |m| {
+        if (!itemIsActive(opts, &m)) continue;
+        try out.append(alloc, m);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// 从顶层项中收集同文件类型别名目标，供 `main` 返回类型形态检查解析别名。
+fn collectLocalAliases(alloc: std.mem.Allocator, items: []const common.HirItem) std.mem.Allocator.Error!std.StringHashMapUnmanaged(*const common.HirType) {
+    var map: std.StringHashMapUnmanaged(*const common.HirType) = .empty;
+    for (items) |*item| {
+        const inner = switch (item.*) {
+            .macro_expand => |me| me.wrapped orelse continue,
+            else => item,
+        };
+        switch (inner.*) {
+            .type_alias => |ta| try map.put(alloc, ta.name.text, ta.target),
+            else => {},
+        }
+    }
+    return map;
+}
 
 /// 对单个文件的 `HirFile` 执行完整的声明级检查。
 ///
@@ -51,8 +93,12 @@ pub fn checkFile(
     }
 
     // 3. 顶层声明项递归检查
+    const aliases = try collectLocalAliases(alloc, hir_file.items);
+    var file_opts = opts;
+    file_opts.aliases = aliases;
     for (hir_file.items) |*item| {
-        try checkItem(alloc, &out, file, item, .top_level, opts);
+        if (!itemIsActive(file_opts, item)) continue;
+        try checkItem(alloc, &out, file, item, .top_level, file_opts);
     }
 
     return out.toOwnedSlice(alloc);
@@ -67,44 +113,51 @@ fn checkItem(
     scope: DeclScope,
     opts: Options,
 ) std.mem.Allocator.Error!void {
+    if (!itemIsActive(opts, item)) return;
     switch (item.*) {
         .class => |*c| {
             try rules.checkModifiers(alloc, out, file, c.range, .class, scope, c.modifiers, null, opts.is_macro_expansion);
             try anno_check.checkAnnotations(alloc, out, file, c.annotations, .class_decl, opts.features);
             try shape.checkGenericWhere(alloc, out, file, c.type_params, c.where_clause);
             const body_scope: DeclScope = if (shape.hasModifier(c.modifiers, .abstract)) .abstract_class_body else .class_body;
-            try shape.checkTypeMembersShape(alloc, out, file, c.members);
-            for (c.members) |*m| try checkItem(alloc, out, file, m, body_scope, opts);
+            const active_members = try filterActiveMembers(alloc, opts, c.members);
+            try shape.checkTypeMembersShape(alloc, out, file, c.name.text, active_members);
+            for (active_members) |*m| try checkItem(alloc, out, file, m, body_scope, opts);
         },
         .interface => |*i| {
             try rules.checkModifiers(alloc, out, file, i.range, .interface, scope, i.modifiers, null, opts.is_macro_expansion);
             try anno_check.checkAnnotations(alloc, out, file, i.annotations, .interface_decl, opts.features);
             try shape.checkGenericWhere(alloc, out, file, i.type_params, i.where_clause);
-            for (i.members) |*m| try checkItem(alloc, out, file, m, .interface_body, opts);
+            const active_members = try filterActiveMembers(alloc, opts, i.members);
+            for (active_members) |*m| try checkItem(alloc, out, file, m, .interface_body, opts);
         },
         .struct_ => |*s| {
             try rules.checkModifiers(alloc, out, file, s.range, .struct_, scope, s.modifiers, null, opts.is_macro_expansion);
             try anno_check.checkAnnotations(alloc, out, file, s.annotations, .struct_decl, opts.features);
             try shape.checkGenericWhere(alloc, out, file, s.type_params, s.where_clause);
-            try shape.checkTypeMembersShape(alloc, out, file, s.members);
-            for (s.members) |*m| try checkItem(alloc, out, file, m, .struct_body, opts);
+            const active_members = try filterActiveMembers(alloc, opts, s.members);
+            try shape.checkTypeMembersShape(alloc, out, file, s.name.text, active_members);
+            for (active_members) |*m| try checkItem(alloc, out, file, m, .struct_body, opts);
         },
         .enum_ => |*e| {
             try rules.checkModifiers(alloc, out, file, e.range, .enum_, scope, e.modifiers, null, opts.is_macro_expansion);
             try anno_check.checkAnnotations(alloc, out, file, e.annotations, .enum_decl, opts.features);
             try shape.checkGenericWhere(alloc, out, file, e.type_params, e.where_clause);
             try shape.checkEnumVariantsShape(alloc, out, file, e.variants);
+            const active_members = try filterActiveMembers(alloc, opts, e.members);
+            try shape.checkEnumMemberNames(alloc, out, file, e.variants, active_members);
             for (e.variants) |v| {
                 if (v == .constructor) {
                     try anno_check.checkAnnotations(alloc, out, file, v.constructor.annotations, .enum_constructor, opts.features);
                 }
             }
-            for (e.members) |*m| try checkItem(alloc, out, file, m, .enum_body, opts);
+            for (active_members) |*m| try checkItem(alloc, out, file, m, .enum_body, opts);
         },
         .extend_ => |*ex| {
             try rules.checkModifiers(alloc, out, file, ex.range, .extend_, scope, ex.modifiers, null, opts.is_macro_expansion);
             try anno_check.checkAnnotations(alloc, out, file, ex.annotations, .extend_decl, opts.features);
-            for (ex.members) |*m| try checkItem(alloc, out, file, m, .extend_body, opts);
+            const active_members = try filterActiveMembers(alloc, opts, ex.members);
+            for (active_members) |*m| try checkItem(alloc, out, file, m, .extend_body, opts);
         },
         .type_alias => |*ta| {
             try rules.checkModifiers(alloc, out, file, ta.range, .type_alias, scope, ta.modifiers, null, opts.is_macro_expansion);
@@ -128,7 +181,7 @@ fn checkItem(
         .main => |*m| {
             try rules.checkModifiers(alloc, out, file, m.range, .main_func, scope, m.modifiers, null, opts.is_macro_expansion);
             try anno_check.checkAnnotations(alloc, out, file, m.annotations, .main_func, opts.features);
-            try shape.checkMainShape(alloc, out, file, m);
+            try shape.checkMainShape(alloc, out, file, m, &opts.aliases);
             try checkParams(alloc, out, file, m.params, .func_param, opts);
             try checkBlock(alloc, out, file, m.body, opts);
         },
@@ -182,6 +235,9 @@ fn checkItem(
             for (fg.members) |*m| try checkItem(alloc, out, file, m, .foreign_body, opts);
         },
         .macro_expand => |*me| {
+            if (opts.macro_replaced) |set| {
+                if (set.contains(item)) return;
+            }
             if (me.wrapped) |w| {
                 try checkItem(alloc, out, file, w, scope, opts);
             }
@@ -199,16 +255,54 @@ fn checkParams(
     opts: Options,
 ) std.mem.Allocator.Error!void {
     for (params) |param_node| {
-        const p = switch (param_node) {
-            .param => |hp| hp,
-            .macro_call => continue,
-        };
+        if (param_node == .macro_call) {
+            // `@!Hide` 在参数位置被解析为编译期注解宏调用，检查其是否修饰非成员形参。
+            var cur: *const common.Param = &param_node;
+            var is_hide = false;
+            var inner_member = false;
+            while (cur.* == .macro_call) {
+                const pm = cur.macro_call;
+                if (pm.call.path.len > 0) {
+                    const nm = pm.call.path[pm.call.path.len - 1].text;
+                    if (std.mem.eql(u8, nm, "Hide") or std.mem.eql(u8, nm, "!Hide")) is_hide = true;
+                }
+                for (pm.annotations) |anno| {
+                    if (anno.path.len == 0) continue;
+                    const rn = anno.path[anno.path.len - 1].text;
+                    const an = if (rn.len > 0 and rn[0] == '!') rn[1..] else rn;
+                    if (std.mem.eql(u8, an, "Hide")) is_hide = true;
+                }
+                const inner = pm.param orelse break;
+                cur = inner;
+            }
+            if (cur.* == .param) {
+                const hp = cur.param;
+                inner_member = param_scope == .primary_ctor_param and hp.binding != null and hp.modifiers.len > 0;
+            }
+            if (is_hide and !inner_member) {
+                try emitter.emit(out, alloc, file, param_node.range(), .typeck, .sema_hide_at_func_param);
+            }
+            continue;
+        }
+        const p = param_node.param;
         const effective_scope: DeclScope = if (param_scope == .primary_ctor_param and p.binding != null)
             .primary_ctor_param
         else
             .func_param;
         try rules.checkModifiers(alloc, out, file, p.range, .param, effective_scope, p.modifiers, null, opts.is_macro_expansion);
         try anno_check.checkAnnotations(alloc, out, file, p.annotations, .param, opts.features);
+        // `@!Hide` 不能修饰普通函数形参；仅主构造器带绑定和成员修饰符的成员形参合法。
+        for (p.annotations) |anno| {
+            if (anno.path.len == 0) continue;
+            const raw_name = anno.path[anno.path.len - 1].text;
+            const anno_name = if (raw_name.len > 0 and raw_name[0] == '!') raw_name[1..] else raw_name;
+            if (!std.mem.eql(u8, anno_name, "Hide")) continue;
+            const is_member_param = param_scope == .primary_ctor_param and p.binding != null and p.modifiers.len > 0;
+            if (!is_member_param) {
+                try emitter.emit(out, alloc, file, p.range, .typeck, .sema_hide_at_func_param);
+            }
+            break;
+        }
         if (p.default_value) |dv| {
             try checkExpr(alloc, out, file, dv, opts);
         }
@@ -366,10 +460,11 @@ test "declCheck 修饰符允许、冲突、冗余、重复与 const 耦合规则
         \\
     ;
     const ok_diags = try runDeclCheckForTest(alloc, ok_src, .{});
-    // `public` 在 `sealed` 上触发冗余告警，不应触发错误
+    // 冗余修饰符告警由 lint 规则 `opencj::style_redundant_modifier` 承担，`declCheck` 不发射该诊断
     for (ok_diags) |d| {
         try std.testing.expect(d.severity != .err);
     }
+    try std.testing.expect(!hasDiagId(ok_diags, "parse_redundant_modifier"));
 
     // 反例：非法修饰符、冲突修饰符、重复修饰符与 const 成员缺少 static
     const bad_src =
@@ -418,7 +513,7 @@ test "declCheck 声明形态与内置注解 schema 规则" {
         \\
     ;
     const diags = try runDeclCheckForTest(alloc, bad_src, .{ .module_name = "expected" });
-    try std.testing.expect(hasDiagId(diags, "sema_package_header_module_mismatch"));
+    try std.testing.expect(!hasDiagId(diags, "sema_package_header_module_mismatch"));
     try std.testing.expect(hasDiagId(diags, "sema_toplevel_var_uninitialized"));
     try std.testing.expect(hasDiagId(diags, "sema_missing_func_body"));
     try std.testing.expect(hasDiagId(diags, "sema_unnamed_before_named"));

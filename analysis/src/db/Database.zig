@@ -2,12 +2,13 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! 增量按需语义分析数据库（`Database`）：三级内存池管理、两级增量失效编排、
+//! 增量按需语义分析数据库（`Database`）：单文件五内存池与全局池管理、两级增量失效编排、
 //! 传递下游包失效、三色环路截断推导与对外聚合视图查询入口。
 
 const std = @import("std");
 const common = @import("common");
 const frontend = @import("frontend");
+const lint_bridge_mod = @import("../lint_bridge.zig");
 const ids = @import("../ids.zig");
 const string_interner_mod = @import("../interner/StringInterner.zig");
 const type_interner_mod = @import("../interner/TypeInterner.zig");
@@ -137,11 +138,27 @@ pub const ModuleSpec = struct {
     package: ?[]const u8 = null,
     /// 本次产出形态；决定是否检查 `main` 缺失。
     output_kind: OutputKind = .exe,
+    /// 是否执行可执行入口 `main` 缺失检查（CLI 工具开启；库调用默认关闭）。
+    check_entry: bool = false,
+    /// 入口检查限定的源码文件路径列表；为空时扫描全部工作区文件。
+    entry_files: []const []const u8 = &.{},
+};
+
+/// `APILevel_syscap` 配置解析出的 syscap 交集与并集。
+pub const SyscapConfig = struct {
+    /// 是否启用 syscap 检查。
+    enabled: bool = false,
+    /// 各设备均支持的 syscap 交集。
+    intersection: []const []const u8 = &.{},
+    /// 任一设备支持的 syscap 并集。
+    union_set: []const []const u8 = &.{},
 };
 
 /// `Database` 初始化配置。
 pub const DatabaseConfig = struct {
     target: TargetConfig = .{},
+    /// syscap 交集与并集配置。
+    syscap: SyscapConfig = .{},
     /// `@When` 条件编译求值配置：默认取值与逐文件覆盖。
     when: when_config_mod.Config = .{},
     /// 模块与包产出配置。
@@ -202,6 +219,12 @@ pub const Database = struct {
     building_pkg_states: std.AutoHashMapUnmanaged(PackageId, *PackageState) = .empty,
     /// 是否已有归属 `std.core` 的源文件（引导包存在时用于延迟切换为源码构建的包）。
     std_core_source_pending: bool = false,
+    /// 宏体是否以退出码 0 主动结束执行进程（`Process.current.exit(0)`）：按编译器
+    /// 进程内宏执行语义，整次编译随之成功结束，查询不再返回任何诊断。
+    macro_terminated_cleanly: bool = false,
+    /// 可选的 lint 桥接回调；为 `null` 表示未挂载 lint（不启用任何 lint 钩子、诊断与修复转发）。
+    /// 挂载方（工具或测试）须保证回调实现的生命周期覆盖本数据库实例的存活期。
+    lint_bridge: ?lint_bridge_mod.Bridge = null,
 
     /// 跨文件省略返回类型与省略绑定类型的记忆化推导缓存（键含 `DefId.pkg_gen`）。
     inferred_ret_cache: std.AutoHashMapUnmanaged(DefId, InferState) = .empty,
@@ -223,7 +246,7 @@ pub const Database = struct {
 
     // --- 生命周期管理 ---
 
-    /// 初始化分析数据库与三级内存基础设施；挂载预编译或内置最小 `std.core`、绑定 `types.known`
+    /// 初始化分析数据库与全局内存基础设施；挂载预编译或内置最小 `std.core`、绑定 `types.known`
     /// 并安装不可变内置目录。
     pub fn init(gpa: std.mem.Allocator, config: DatabaseConfig) PlatformError!Database {
         const feature_set = config.features orelse common.features.default_set;
@@ -248,7 +271,10 @@ pub const Database = struct {
     }
 
     /// 释放全部文件状态、包状态、驻留池与 `common.Source`。
+    /// 挂载了 lint 桥接时先通知其失效全部 lint 缓存，再清空桥接字段。
     pub fn deinit(self: *Database) void {
+        self.notifyLintInvalidateAll();
+        self.lint_bridge = null;
         var fs_it = self.file_states.valueIterator();
         while (fs_it.next()) |fs| {
             fs.*.deinit();
@@ -462,6 +488,8 @@ pub const Database = struct {
             _ = fs.*.expansion_arena.reset(.retain_capacity);
             fs.*.invalidateSemaAndView();
         }
+        // 全部包状态将被销毁、全部文件语义层已失效，同步清空 lint 交接的全部包与文件缓存。
+        self.notifyLintInvalidateAll();
 
         // 2. 先预留并更新全部非预编译包的世代号，再无失败地销毁全部 PackageState 与反向依赖图
         var preloaded: std.ArrayListUnmanaged(PackageId) = .empty;
@@ -584,12 +612,28 @@ pub const Database = struct {
         try self.invalidatePackageDecls(pkg);
         // 写路径负责推进展开：读路径（`resolve`/`packageState`/`typeCheckItem`）只消费已准备好的结果。
         try self.ensureExpansions(fid);
-        // 新文件声明了宏：刷新同包其它文件的同包判定，并刷新跨包中存在未解析宏调用的文件（避免文件登记顺序影响宏解析）。
-        if (try self.fileDeclaresMacro(fid)) {
+        // 新文件声明了宏或自定义注解类：刷新同包与跨包含宏调用文件的解析结果（避免文件登记顺序影响解析）。
+        if (try self.fileDeclaresMacro(fid) or try self.fileDeclaresAnnotationClass(fid)) {
             try self.refreshSamePackageExpansions(pkg, fid);
             try self.refreshCrossPackageMacroCallers(pkg);
         }
         self.revision +%= 1;
+    }
+
+    /// 判定文件是否声明 `@Annotation` 自定义注解类。
+    fn fileDeclaresAnnotationClass(self: *Database, file: common.FileId) PlatformError!bool {
+        const lowered = try self.lower(file);
+        for (lowered.hir_file.items) |*item| {
+            if (!try when_mod.isItemActive(.{ .db = self, .file = file, .arena = self.gpa }, item)) continue;
+            const unwrapped = package_mod.unwrapMacroItem(item);
+            if (unwrapped.* != .class) continue;
+            for (unwrapped.class.annotations) |ann| {
+                if (ann.builtin) |b| {
+                    if (b == .annotation) return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// 判定文件是否声明了顶层宏（`macro` 项）。
@@ -681,6 +725,11 @@ pub const Database = struct {
         return expansion_store_mod.mapToOrigin(self, file, range);
     }
 
+    /// 严格把合成源区间映射回调用点；产物内部只能按原始 token 位置精确映射，无法表示时返回 `null`。
+    pub fn mapToOriginExact(self: *Database, file: common.FileId, range: common.TextRange) ?expansion_mod.OriginLocation {
+        return expansion_store_mod.mapToOriginExact(self, file, range);
+    }
+
     /// 确保文件展开已完成：收集根调用、逐个提交 provider、按顶层项组装合成文本并登记合成源。
     ///
     /// 实现位于 `db/ExpansionStore.zig`。
@@ -770,6 +819,7 @@ pub const Database = struct {
             self.gpa.destroy(fs);
             try self.source.remove(file);
         }
+        if (origin == null) self.notifyLintForgetFile(file);
         if (old_pkg) |op| {
             try self.invalidatePackageDecls(op);
             if (had_macro and origin == null) try self.refreshSamePackageExpansions(op, file);
@@ -810,9 +860,11 @@ pub const Database = struct {
             self.purgeFileInferredCaches(op, file);
         }
 
-        // 3. 写入源码并重置本文件三级隔离内存池。合成源先保留，由 `ensureExpansions` 根据新文本决定复用还是重建。
+        // 3. 写入源码并重置本文件的解析/语义/视图内存池（保留 expansion_arena 与 diag_arena）。
+        // 合成源先保留，由 `ensureExpansions` 根据新文本决定复用还是重建。
         try self.source.applyEdits(file, edits);
         fs.invalidateAll();
+        self.notifyLintInvalidateFile(file);
         self.revision +%= 1;
 
         // 4. 触发类型池阈值回收（如超过配置上限）
@@ -881,13 +933,25 @@ pub const Database = struct {
 
         var it = affected.keyIterator();
         while (it.next()) |pkg_ptr| {
-            const ps = self.packages.get(pkg_ptr.*) orelse continue;
-            if (ps.is_preloaded) continue;
-            for (ps.defs) |de| {
-                _ = self.inferred_ret_cache.fetchRemove(de.id);
-                _ = self.inferred_var_cache.fetchRemove(de.id);
-                _ = self.cyclic_inferred_defs.fetchRemove(de.id);
+            const pkg = pkg_ptr.*;
+            if (self.packages.get(pkg)) |ps| {
+                // 预编译包是权威版本，不销毁也不清理其声明缓存；与 `invalidatePackageDecls` 一致，
+                // 同样不向 lint 会话发送包级失效通知。
+                if (ps.is_preloaded) continue;
+                for (ps.defs) |de| {
+                    _ = self.inferred_ret_cache.fetchRemove(de.id);
+                    _ = self.inferred_var_cache.fetchRemove(de.id);
+                    _ = self.cyclic_inferred_defs.fetchRemove(de.id);
+                }
+                self.notifyLintInvalidatePackage(pkg);
             }
+        }
+        var fs_it = self.file_states.valueIterator();
+        while (fs_it.next()) |fs_ptr| {
+            const fs = fs_ptr.*;
+            const last_pkg = fs.last_pkg orelse continue;
+            if (!affected.contains(last_pkg)) continue;
+            self.notifyLintInvalidateFile(fs.file);
         }
     }
 
@@ -933,7 +997,7 @@ pub const Database = struct {
             }
         }
 
-        // 销毁受影响非预编译包并清理对应推导缓存
+        // 销毁受影响非预编译包并清理对应推导缓存；同步失效 lint 会话中的包级缓存
         var aff_it = affected.keyIterator();
         while (aff_it.next()) |pkg_ptr| {
             const pkg = pkg_ptr.*;
@@ -948,6 +1012,7 @@ pub const Database = struct {
                 _ = self.packages.fetchRemove(pkg);
                 ps.deinit();
                 self.gpa.destroy(ps);
+                self.notifyLintInvalidatePackage(pkg);
             }
         }
 
@@ -965,6 +1030,7 @@ pub const Database = struct {
         for (affected_files.items) |fid| {
             const fs = self.file_states.get(fid) orelse continue;
             fs.invalidateSemaAndView();
+            self.notifyLintInvalidateFile(fid);
         }
     }
 
@@ -1019,22 +1085,53 @@ pub const Database = struct {
     // --- 核心按需查询 API ---
 
     /// 解析单文件为无损 `SyntaxTree`；底层绿树借用自 `FileQueryState.ast_hir_arena`，在下次编辑或移除该文件前有效，调用者不得释放。
+    ///
+    /// 普通词法/语法错误与解析期 lint 诊断分别存入 `parse_diagnostics` 与
+    /// `lint_parse_diagnostics`。缓存命中要求源码版本与挂载的 `lint_bridge` 上下文都未变化：
+    /// 卸载桥接只清空 lint 解析诊断，挂载或更换桥接则重跑一次解析期 lint 钩子并更新
+    /// `lint_parse_diagnostics`，不重建语法树或展开记录。解析期间再次进入本方法返回
+    /// `error.ReentrantQuery`。
     pub fn parse(self: *Database, file: common.FileId) PlatformError!common.SyntaxTree {
         const fs = self.file_states.get(file) orelse return error.InvalidFileId;
+        if (fs.parse_in_progress) return error.ReentrantQuery;
+        fs.parse_in_progress = true;
+        defer fs.parse_in_progress = false;
+
         const src_file = self.source.get(file) orelse return error.InvalidFileId;
+        const bridge_key: ?*anyopaque = if (self.lint_bridge) |bridge| bridge.ctx else null;
         if (fs.cached_version == src_file.version) {
-            if (fs.syntax_tree) |st| return st;
+            if (fs.syntax_tree) |st| {
+                if (fs.parse_lint_bridge_ctx == bridge_key) return st;
+                if (bridge_key == null) {
+                    fs.lint_parse_diagnostics = &.{};
+                    fs.parse_lint_bridge_ctx = null;
+                    return st;
+                }
+                try self.refreshLintParseDiagnostics(fs, file, src_file.content());
+                return st;
+            }
         } else {
             fs.invalidateAll();
+            self.notifyLintInvalidateFile(file);
         }
 
         const text = src_file.content();
         const a = fs.ast_hir_arena.allocator();
 
+        // 回调分配与其临时状态放入独立临时池，诊断文本深拷贝进 `ast_hir_arena` 后再释放临时池。
+        var lint_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer lint_state.deinit();
+        const lint_alloc = lint_state.allocator();
+        var lint_out: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
+        var lint_hook: ?frontend.LintHook = null;
+        if (self.lint_bridge) |bridge| {
+            lint_hook = try bridge.parseHook(bridge.ctx, self, file, lint_alloc, &lint_out);
+        }
+
         var tokens: std.ArrayListUnmanaged(common.Token) = .empty;
         defer tokens.deinit(self.gpa);
 
-        var lex = try frontend.lexer.Lexer.newWithTable(text, self.lexer_features);
+        var lex = try frontend.lexer.Lexer.newWithTableAndLint(text, self.lexer_features, lint_hook, file);
         while (true) {
             const tok = try lex.gen();
             try tokens.append(self.gpa, tok);
@@ -1042,7 +1139,14 @@ pub const Database = struct {
         }
 
         // 解析器与 lowering 共用同一份 feature 总表：内置注解识别、字符串插值二次词化与 HIR 注解分类一致。
-        var parser = frontend.parser.Parser.newWithFeatures(self.gpa, text, tokens.items, self.feature_set);
+        var parser = frontend.parser.Parser.newWithFeaturesAndLint(
+            self.gpa,
+            text,
+            tokens.items,
+            self.feature_set,
+            lint_hook,
+            file,
+        );
         defer parser.deinit();
         try parser.parse();
 
@@ -1054,6 +1158,20 @@ pub const Database = struct {
         };
 
         var diags: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
+        for (lex.lexDiagnostics()) |ldiag| {
+            const found_text: []const u8 = if (ldiag.found) |c|
+                try std.fmt.allocPrint(a, "expected '#' or '\"' in raw string, found '{c}'", .{c})
+            else
+                "expected '#' or '\"' in raw string";
+            try diags.append(a, .{
+                .id = "lex_expected_quote_in_raw_string",
+                .file = file,
+                .range = .{ .start = ldiag.span.start, .end = ldiag.span.end },
+                .severity = .err,
+                .source = .lexer,
+                .message = found_text,
+            });
+        }
         for (parser.errors.items) |perr| {
             try diags.append(a, try perr.toDiagnostic(a, file, text));
         }
@@ -1061,8 +1179,60 @@ pub const Database = struct {
         fs.cached_version = src_file.version;
         fs.syntax_tree = st;
         fs.parse_diagnostics = try diags.toOwnedSlice(a);
+        fs.lint_parse_diagnostics = try cloneParseDiagnostics(a, lint_out.items);
+        fs.parse_lint_bridge_ctx = bridge_key;
         fs.tokens = try a.dupe(common.Token, tokens.items);
         return st;
+    }
+
+    /// 在已缓存语法树的前提下按当前桥接重算解析期 lint 诊断，不重建语法树、语义层或展开记录。
+    ///
+    /// `bridge.parseHook` 的全部临时分配放在独立临时池；最终 lint 诊断文本深拷贝进
+    /// `fs.ast_hir_arena` 后清空临时池。任一步失败时不更新 `parse_lint_bridge_ctx` 以外的缓存，
+    /// 下一次解析继续尝试。
+    ///
+    /// 指针所有权：`fs.lint_parse_diagnostics` 由 `fs.ast_hir_arena` 分配，调用方不得释放。
+    fn refreshLintParseDiagnostics(
+        self: *Database,
+        fs: *FileQueryState,
+        file: common.FileId,
+        text: []const u8,
+    ) PlatformError!void {
+        const bridge = self.lint_bridge orelse {
+            fs.lint_parse_diagnostics = &.{};
+            fs.parse_lint_bridge_ctx = null;
+            return;
+        };
+        var lint_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer lint_state.deinit();
+        const lint_alloc = lint_state.allocator();
+        var lint_out: std.ArrayListUnmanaged(common.Diagnostic) = .empty;
+        const lint_hook = try bridge.parseHook(bridge.ctx, self, file, lint_alloc, &lint_out);
+
+        if (lint_hook) |hook| {
+            var tokens: std.ArrayListUnmanaged(common.Token) = .empty;
+            defer tokens.deinit(self.gpa);
+            var lex = try frontend.lexer.Lexer.newWithTableAndLint(text, self.lexer_features, hook, file);
+            while (true) {
+                const tok = try lex.gen();
+                try tokens.append(self.gpa, tok);
+                if (tok.tag == .end) break;
+            }
+            var parser = frontend.parser.Parser.newWithFeaturesAndLint(
+                self.gpa,
+                text,
+                tokens.items,
+                self.feature_set,
+                hook,
+                file,
+            );
+            defer parser.deinit();
+            try parser.parse();
+        }
+
+        const a = fs.ast_hir_arena.allocator();
+        fs.lint_parse_diagnostics = try cloneParseDiagnostics(a, lint_out.items);
+        fs.parse_lint_bridge_ctx = bridge.ctx;
     }
 
     /// 将单文件降低为 `LoweredFile` 并填充 `GreenToHirMap`；返回指针借用自 `FileQueryState.ast_hir_arena`，调用者不得释放。
@@ -1189,12 +1359,40 @@ pub const Database = struct {
         return false;
     }
 
+    /// `declCheck` 的 `@When` 活跃判定上下文：仅在同步回调期间有效。
+    const DeclCheckWhenCtx = struct {
+        db: *Database,
+        file: common.FileId,
+        alloc: std.mem.Allocator,
+    };
+
+    /// 供 `declCheck` 过滤非活跃 `@When` 项的静态回调。
+    fn declItemActive(ctx: ?*anyopaque, item: *const common.HirItem) bool {
+        const c: *DeclCheckWhenCtx = @ptrCast(@alignCast(ctx orelse return true));
+        return when_mod.isItemActive(.{ .db = c.db, .file = c.file, .arena = c.alloc }, item) catch true;
+    }
+
     /// 获取单文件声明级检查结果（修饰符、声明形态与内置注解校验）；返回切片借用自
     /// `FileQueryState.ast_hir_arena`，随文件版本失效，调用者不得释放。
     pub fn declCheck(self: *Database, file: common.FileId) PlatformError![]const common.Diagnostic {
         const lowered = try self.lower(file);
         const fs = self.file_states.get(file) orelse return error.InvalidFileId;
         if (fs.decl_diagnostics) |cached| return cached;
+        var replaced: std.AutoHashMapUnmanaged(*const common.HirItem, void) = .empty;
+        defer replaced.deinit(self.gpa);
+        for (lowered.hir_file.items, 0..) |*item, idx| {
+            if (idx >= fs.expansions.len) continue;
+            const record = fs.expansions[idx] orelse continue;
+            if (!record.replaces) continue;
+            if (common.FileId.eql(record.product_file, common.FileId.invalid)) continue;
+            if (record.substitutions.len == 0) continue;
+            try replaced.put(self.gpa, item, {});
+        }
+        var when_ctx: DeclCheckWhenCtx = .{
+            .db = self,
+            .file = file,
+            .alloc = fs.ast_hir_arena.allocator(),
+        };
         const diags = try decl_check_mod.checkFile(
             fs.ast_hir_arena.allocator(),
             file,
@@ -1203,6 +1401,9 @@ pub const Database = struct {
                 .features = self.config.features orelse common.features.default_set,
                 .module_name = self.config.module.name,
                 .is_macro_expansion = self.source.expansionOrigin(file) != null,
+                .item_active = Database.declItemActive,
+                .item_active_ctx = @ptrCast(&when_ctx),
+                .macro_replaced = &replaced,
             },
         );
         fs.decl_diagnostics = diags;
@@ -1227,12 +1428,65 @@ pub const Database = struct {
         return ps.nominal_models.get(def.idx);
     }
 
+    /// 把可能来自旧包世代的宏定义 `DefId` 校正到当前 `PackageState` 中名为 `expected_name` 的宏声明。
+    ///
+    /// 先确认旧下标当前仍指向同名宏声明（包世代未变时原样返回，重建后同下标仍同名则直接换世代）；
+    /// 若旧下标已不再对应目标宏（声明顺序或数量变化），则按声明原名声扫描当前包声明表查找宏声明
+    /// 并返回其当前世代 `DefId`。声明缺失、不再是宏声明或名字不匹配时返回 `null`；
+    /// 同名宏重载无法仅凭名字区分时返回当前声明表中按 `defs` 顺序首个匹配项。
+    ///
+    /// 展开结果按包世代缓存 `DefId`；包状态重建后消费者通过本入口取得当前世代句柄，
+    /// 避免注册顺序或包失效让旧世代句柄指向另一个宏声明。
+    pub fn refreshMacroDefId(self: *Database, def: DefId, expected_name: []const u8) PlatformError!?DefId {
+        const ps = try self.packageState(def.pkg);
+        if (ps.getDef(def.idx)) |entry| {
+            if (entry.kind == .macro_ and std.mem.eql(u8, self.strings.get(entry.name), expected_name)) {
+                if (ps.generation == def.pkg_gen) return def;
+                return .{ .pkg = def.pkg, .pkg_gen = ps.generation, .idx = def.idx };
+            }
+        }
+        const name_id = self.strings.lookup(expected_name) orelse return null;
+        for (ps.defs) |entry| {
+            if (entry.kind != .macro_) continue;
+            if (entry.name != name_id) continue;
+            return entry.id;
+        }
+        return null;
+    }
+
     /// 校验 `def.pkg_gen` 与 `def.idx` 后返回只读 `DefEntry`；借用自所属 `PackageState.arena`，调用者不得释放。
     /// 世代不符或索引越界返回 `error.InvalidDefId`。
     pub fn getDef(self: *Database, def: DefId) PlatformError!*const DefEntry {
         const ps = try self.packageState(def.pkg);
         if (ps.generation != def.pkg_gen) return error.InvalidDefId;
         return ps.getDef(def.idx) orelse error.InvalidDefId;
+    }
+
+    /// 把一组诊断的文件、id、message 与 related 文本深拷贝进 `a`。
+    ///
+    /// 指针所有权：返回切片及内部文本由 `a` 分配，调用者不得单独释放；空输入返回空切片。
+    fn cloneParseDiagnostics(a: std.mem.Allocator, items: []const common.Diagnostic) std.mem.Allocator.Error![]const common.Diagnostic {
+        if (items.len == 0) return &.{};
+        const out = try a.alloc(common.Diagnostic, items.len);
+        for (items, 0..) |item, i| {
+            out[i] = item;
+            if (item.id) |id| out[i].id = try a.dupe(u8, id);
+            if (std.meta.activeTag(item.source) == .linter) {
+                out[i].source = .{ .linter = try a.dupe(u8, item.source.linter) };
+            }
+            out[i].message = try a.dupe(u8, item.message);
+            if (item.related.len == 0) {
+                out[i].related = &.{};
+                continue;
+            }
+            const related = try a.alloc(common.RelatedInfo, item.related.len);
+            for (item.related, 0..) |rel, j| {
+                related[j] = rel;
+                related[j].message = try a.dupe(u8, rel.message);
+            }
+            out[i].related = related;
+        }
+        return out;
     }
 
     /// 若 `def` 为枚举声明或最终展开为枚举的类型别名，返回对应枚举声明 `DefId`；否则返回 `null`。
@@ -1434,6 +1688,7 @@ pub const Database = struct {
                 fs.sema_recheck_count += 1;
                 if (fs.sema_recheck_count > self.config.sema_recheck_reset_threshold) {
                     fs.invalidateSemaAndView();
+                    self.notifyLintInvalidateFile(file);
                     continue;
                 }
             }
@@ -1446,6 +1701,53 @@ pub const Database = struct {
             return data;
         }
         return error.TypeCheckNotConverging;
+    }
+
+    /// 通过 lint 桥接获取单文件 lint 诊断（包括合成源）；未挂载桥接时返回空切片。
+    ///
+    /// 返回切片借用自 lint 会话缓存，调用方不得释放；需要跨失效点持有时由调用方自行复制。
+    pub fn lintFileDiagnostics(self: *Database, file: common.FileId) PlatformError![]const common.Diagnostic {
+        const bridge = self.lint_bridge orelse return &.{};
+        return bridge.fileDiagnostics(bridge.ctx, self, file);
+    }
+
+    /// 通过 lint 桥接转发已通过 analysis 侧前置校验的 lint 规则快速修复请求；未挂载桥接时返回空切片。
+    /// 返回切片由 `alloc` 分配，调用者按 `common.QuickFix` 约定释放。
+    pub fn lintQuickFix(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        diagnostic: common.Diagnostic,
+        source_text: []const u8,
+    ) PlatformError![]common.QuickFix {
+        const bridge = self.lint_bridge orelse return alloc.alloc(common.QuickFix, 0);
+        return bridge.quickFix(bridge.ctx, self, alloc, diagnostic, source_text);
+    }
+
+    /// 通知 lint 桥接失效单个文件的 lint 缓存。
+    fn notifyLintInvalidateFile(self: *Database, file: common.FileId) void {
+        const bridge = self.lint_bridge orelse return;
+        bridge.invalidateFile(bridge.ctx, file);
+    }
+
+    /// 通知 lint 桥接释放被移除文件的全部 lint 缓存。
+    ///
+    /// 供 `removeFile` 与 `db/ExpansionStore.zig` 销毁合成源等所有文件移除路径统一调用；
+    /// 未挂载桥接时为空操作。
+    pub fn notifyLintForgetFile(self: *Database, file: common.FileId) void {
+        const bridge = self.lint_bridge orelse return;
+        bridge.forgetFile(bridge.ctx, file);
+    }
+
+    /// 通知 lint 桥接失效指定包的 lint 缓存。
+    fn notifyLintInvalidatePackage(self: *Database, pkg: PackageId) void {
+        const bridge = self.lint_bridge orelse return;
+        bridge.invalidatePackage(bridge.ctx, pkg);
+    }
+
+    /// 通知 lint 桥接失效全部 lint 缓存。
+    fn notifyLintInvalidateAll(self: *Database) void {
+        const bridge = self.lint_bridge orelse return;
+        bridge.invalidateAll(bridge.ctx);
     }
 
     /// 在文件 `sema_arena` 中分配并清零长度等于顶层项数的类型检查槽位数组。
@@ -1503,6 +1805,17 @@ pub const Database = struct {
         return queries_mod.references(self, alloc, target, include_decl);
     }
 
+    /// 按目标符号的 `AccessDomain` 扫描引用并保留读写/调用性质，按定位坐标与性质排序去重后返回。
+    /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者通过 `alloc.free` 释放。
+    pub fn referencesWithKind(
+        self: *Database,
+        alloc: std.mem.Allocator,
+        target: SymbolRef,
+        include_decl: bool,
+    ) PlatformError![]queries_mod.ReferenceUse {
+        return queries_mod.referencesWithKind(self, alloc, target, include_decl);
+    }
+
     /// 收集指定位置的补全候选列表。
     /// 返回切片由调用者传入的 `alloc` 分配，结束后须由调用者释放；条目内文本切片借用自 `StringInterner` 与 `view_arena`。
     pub fn completionsAt(
@@ -1530,14 +1843,15 @@ pub const Database = struct {
 
     /// 按诊断生成可选修复方案集合。
     ///
-    /// 外层切片是候选方案，每个方案是一组可整批应用的编辑；外层为空表示没有可用方案。
-    /// 返回的外层切片、方案切片与每个 `new_text` 都由 `alloc` 分配，调用者按
-    /// `edit.new_text`、方案切片、外层切片的次序逐层释放。
+    /// 外层切片是候选方案，每个 `common.QuickFix` 包含面向用户的 `description` 与一组可整批
+    /// 应用的编辑；外层为空表示没有可用方案。返回的外层切片、每个 `description`、编辑切片
+    /// 与每个 `new_text` 都由 `alloc` 分配，调用者按 `description`、`edit.new_text`、编辑切片、
+    /// 外层切片的次序逐层释放。
     pub fn quickFix(
         self: *Database,
         alloc: std.mem.Allocator,
         diagnostic: common.Diagnostic,
-    ) PlatformError![][]common.Edit {
+    ) PlatformError![]common.QuickFix {
         return fix_mod.quickFix(self, alloc, diagnostic);
     }
 };
@@ -2265,6 +2579,8 @@ const StubMacroProvider = struct {
     fail_names: []const []const u8 = &.{},
     /// 最近一次请求根调用的属性词法单元，文本一并复制进本提供方的内存池供断言。
     attr_tokens: []const macro_mod.WireToken = &.{},
+    /// 产物 token 的坐标信息；用于验证调用侧按 token 原始区间映射诊断。
+    product_tokens: []const macro_mod.ProductTokenOrigin = &.{},
 
     /// 构造单个请求的产物。调用方负责先重置 `arena`：同一批请求共用一个重置点。
     fn productFor(self: *StubMacroProvider, a: std.mem.Allocator, request: macro_mod.Request) macro_mod.Error!macro_mod.Product {
@@ -2300,9 +2616,11 @@ const StubMacroProvider = struct {
         };
         const diagnostics = try a.alloc(macro_mod.MacroDiagnostic, if (self.diagnostic == null) 0 else 1);
         if (self.diagnostic) |diagnostic| diagnostics[0] = diagnostic;
+        const product_tokens = try a.dupe(macro_mod.ProductTokenOrigin, self.product_tokens);
         return .{
             .product_text = text,
             .product_events = &.{},
+            .product_tokens = product_tokens,
             .calls = calls,
             .diagnostics = diagnostics,
         };
@@ -2953,6 +3271,44 @@ test "产物残留宏调用报错且不再递归展开" {
     }
 }
 
+test "非注解敏感产物残留诊断在快速路径缓存命中时保持" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    var stub = StubMacroProvider{ .arena = &provider_arena, .product_override = "public class Base {}\n@Inner(x)" };
+
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile("/macros/m.cj", test_macro_pkg_src, .{});
+    const caller_src =
+        "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {}\n\npublic func plain(): Int64 { 1 }\n";
+    const caller = try db.addWorkspaceFile("/app/residual_cached.cj", caller_src, .{});
+    const first = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+    {
+        const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+        const record = fs.expansions[0] orelse return error.MissingRecord;
+        try std.testing.expect(!record.annotation_sensitive);
+        try std.testing.expect(!record.replaces);
+        try std.testing.expectEqual(@as(usize, 1), record.product_calls.len);
+        try std.testing.expectEqual(@as(usize, 1), record.diagnostics.len);
+    }
+
+    // 只改普通函数体：声明指纹不变，展开缓存走快速路径；不应重新 lowering 产物或丢失残留诊断。
+    const body_at = std.mem.indexOf(u8, try db.fileContent(caller), "{ 1 }").? + 2;
+    try db.updateFile(caller, &.{.{
+        .range = .{ .start = @intCast(body_at), .end = @intCast(body_at + 1) },
+        .new_text = "2",
+    }});
+    const reused = syntheticOf(&db, caller) orelse return error.MissingSynthetic;
+    try std.testing.expect(common.FileId.eql(first, reused));
+    const fs_after = db.file_states.get(caller) orelse return error.InvalidFileId;
+    const record_after = fs_after.expansions[0] orelse return error.MissingRecord;
+    try std.testing.expect(!record_after.annotation_sensitive);
+    try std.testing.expect(!record_after.replaces);
+    try std.testing.expectEqual(@as(usize, 1), record_after.diagnostics.len);
+}
+
 test "同一项内部分根失败时成功产物仍然登记且输入成员保留" {
     const gpa = std.testing.allocator;
     var provider_arena = std.heap.ArenaAllocator.init(gpa);
@@ -3376,5 +3732,178 @@ test "源码 std.core 替换引导包后内置目录与句柄保持不变" {
         const nh = try db.nominalHeaderOf(before_cpointer);
         try std.testing.expectEqual(@as(usize, 1), nh.supertypes.len);
         try std.testing.expectEqual(ctype_def, db.types.get(nh.supertypes[0]).nominal.def);
+    }
+}
+
+test "包状态重建后校正旧世代宏定义句柄" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+    const def = try db.addWorkspaceFile(
+        "/macros/deprecated_macro.cj",
+        "macro package x\n\n@Deprecated[\"DONTUSE\", since: \"1990\", strict: false]\npublic macro Macro(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    const caller = try db.addWorkspaceFile("/app/deprecated_usage.cj", "import x.Macro\n\n@Macro\nfunc foo() {}\n", .{});
+    const def_pkg = try db.packageOfFile(def);
+    const caller_pkg = try db.packageOfFile(caller);
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    try std.testing.expectEqual(@as(usize, 1), fs.macro_calls.len);
+    const old_def = switch (fs.macro_calls[0].result) {
+        .found => |found| found,
+        else => return error.TestUnexpectedResult,
+    };
+    const old_entry = try db.getDef(old_def);
+    try std.testing.expectEqual(ids.SymbolKind.macro_, old_entry.kind);
+    try std.testing.expect(old_entry.annotation.deprecated != null);
+
+    // 模拟工具层在全部源码登记后重建包状态：宏调用解析表保留旧世代 DefId。
+    try db.invalidatePackageDecls(def_pkg);
+    try db.invalidatePackageDecls(caller_pkg);
+    _ = try db.packageState(def_pkg);
+    try std.testing.expectError(error.InvalidDefId, db.getDef(old_def));
+    const refreshed = (try db.refreshMacroDefId(old_def, "Macro")) orelse return error.MissingRefreshedDef;
+    try std.testing.expect(!DefId.eql(old_def, refreshed));
+    try std.testing.expectEqual(ids.SymbolKind.macro_, (try db.getDef(refreshed)).kind);
+}
+
+test "宏定义声明顺序变化后 refreshMacroDefId 按名字重定位新下标" {
+    const gpa = std.testing.allocator;
+    var db = try Database.init(gpa, .{});
+    defer db.deinit();
+
+    const original =
+        "macro package reorder\n\n" ++
+        "public macro A(input: Tokens): Tokens {\n    input\n}\n\n" ++
+        "public macro B(input: Tokens): Tokens {\n    input\n}\n";
+    const def = try db.addWorkspaceFile("/macros/reorder.cj", original, .{});
+    const caller = try db.addWorkspaceFile("/app/reorder_usage.cj", "import reorder.B\n\n@B\nfunc f() {}\n", .{});
+    const def_pkg = try db.packageOfFile(def);
+    _ = try db.packageState(def_pkg);
+    const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+    try std.testing.expectEqual(@as(usize, 1), fs.macro_calls.len);
+    const old_def = switch (fs.macro_calls[0].result) {
+        .found => |found| found,
+        else => return error.TestUnexpectedResult,
+    };
+    const old_entry = try db.getDef(old_def);
+    try std.testing.expectEqualStrings("B", db.strings.get(old_entry.name));
+
+    // 交换 A、B 声明顺序：B 的下标变化，旧下标位置已被同名检查排除的另一个宏占据。
+    const reordered =
+        "macro package reorder\n\n" ++
+        "public macro B(input: Tokens): Tokens {\n    input\n}\n\n" ++
+        "public macro A(input: Tokens): Tokens {\n    input\n}\n";
+    try db.updateFile(def, &.{.{
+        .range = .{ .start = 0, .end = @intCast(original.len) },
+        .new_text = reordered,
+    }});
+    _ = try db.packageState(def_pkg);
+    try std.testing.expectError(error.InvalidDefId, db.getDef(old_def));
+
+    const relocated = (try db.refreshMacroDefId(old_def, "B")) orelse return error.MissingRelocatedDef;
+    const relocated_entry = try db.getDef(relocated);
+    try std.testing.expectEqual(ids.SymbolKind.macro_, relocated_entry.kind);
+    try std.testing.expectEqualStrings("B", db.strings.get(relocated_entry.name));
+    try std.testing.expect(relocated.idx != old_def.idx);
+    // 名字不匹配时返回 null，不把旧下标位置上的其它宏声明误认为目标。
+    try std.testing.expect((try db.refreshMacroDefId(old_def, "MissingMacro")) == null);
+}
+
+test "同包新增或移除 @Annotation 类后残留诊断与 replaces 随缓存失效更新" {
+    const gpa = std.testing.allocator;
+    var provider_arena = std.heap.ArenaAllocator.init(gpa);
+    defer provider_arena.deinit();
+    // 产物含单段无括号宏调用 `@A`：`A` 是自定义注解类时不是残留，移除后变为残留。
+    var stub = StubMacroProvider{
+        .arena = &provider_arena,
+        .product_override = "@A\npublic class Derived {}",
+    };
+    var db = try Database.init(gpa, .{ .macro = stub.provider() });
+    defer db.deinit();
+
+    _ = try db.addWorkspaceFile(
+        "/macros/m.cj",
+        "macro package demo.macros\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n",
+        .{},
+    );
+    const base_src = "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {}\n";
+    const anno_section = "\n@Annotation\npublic class A {}\n";
+    const caller = try db.addWorkspaceFile("/app/anno_cache.cj", base_src ++ anno_section, .{});
+
+    const Expect = struct {
+        /// 检查当前展开记录的替换标志与残留诊断。
+        fn check(db_in: *Database, caller_in: common.FileId, replaces: bool, diag_count: usize) !void {
+            const fs = db_in.file_states.get(caller_in) orelse return error.InvalidFileId;
+            const record = fs.expansions[0] orelse return error.MissingRecord;
+            try std.testing.expectEqual(replaces, record.replaces);
+            try std.testing.expectEqual(diag_count, record.diagnostics.len);
+            if (diag_count > 0) {
+                try std.testing.expectEqualStrings("宏展开产物中不允许出现宏调用", record.diagnostics[0].message);
+            }
+            try std.testing.expect(record.annotation_sensitive);
+        }
+    };
+    const fs0 = db.file_states.get(caller) orelse return error.InvalidFileId;
+    try std.testing.expect(fs0.expansions[0].?.annotation_names_fingerprint != 0);
+    try Expect.check(&db, caller, true, 0);
+
+    // 移除自定义注解类：`@A` 变为残留宏调用，缓存不得误命中旧记录。
+    try db.updateFile(caller, &.{.{
+        .range = .{ .start = @intCast(base_src.len), .end = @intCast(base_src.len + anno_section.len) },
+        .new_text = "",
+    }});
+    try Expect.check(&db, caller, false, 1);
+
+    // 重新加入自定义注解类：残留诊断消失，替换标志恢复为 true。
+    try db.updateFile(caller, &.{.{
+        .range = .{ .start = @intCast(base_src.len), .end = @intCast(base_src.len) },
+        .new_text = anno_section,
+    }});
+    try Expect.check(&db, caller, true, 0);
+}
+
+test "产物 token 映射只接受无来源或调用点文件标识的 token" {
+    const gpa = std.testing.allocator;
+    const macro_src = "macro package demo.macros\n\npublic macro Derive(input: Tokens): Tokens {\n    input\n}\n";
+    const caller_src = "package app\n\nimport demo.macros.*\n\n@Derive\npublic class Base {}\n";
+    const base_start: u32 = @intCast(std.mem.indexOf(u8, caller_src, "public class Base") orelse return error.TestUnexpectedResult);
+    const token_base = base_start + "public class ".len;
+    const cases = [_]struct { file_id: u32, expect_mapped: bool }{
+        // 同文件 token（调用点文件 index = 1）与 file_id = 0 正常映射；其它文件 token 忽略。
+        .{ .file_id = 1, .expect_mapped = true },
+        .{ .file_id = 0, .expect_mapped = true },
+        .{ .file_id = 999, .expect_mapped = false },
+    };
+    for (cases) |case| {
+        var provider_arena = std.heap.ArenaAllocator.init(gpa);
+        defer provider_arena.deinit();
+        const tokens = [_]macro_mod.ProductTokenOrigin{.{
+            .product_range = .{ .start = 13, .end = 17 },
+            .tag = .identifier,
+            .line = 6,
+            .column = 14,
+            .file_id = case.file_id,
+        }};
+        var stub = StubMacroProvider{
+            .arena = &provider_arena,
+            .product_override = "public class Base {}",
+            .product_tokens = &tokens,
+        };
+        var db = try Database.init(gpa, .{ .macro = stub.provider() });
+        defer db.deinit();
+        _ = try db.addWorkspaceFile("/macros/m.cj", macro_src, .{});
+        const caller = try db.addWorkspaceFile("/app/token_origin.cj", caller_src, .{});
+        try std.testing.expectEqual(@as(u32, 1), caller.index);
+        const fs = db.file_states.get(caller) orelse return error.InvalidFileId;
+        const record = fs.expansions[0] orelse return error.MissingRecord;
+        const origins = record.substitutions[0].token_origins;
+        if (case.expect_mapped) {
+            try std.testing.expectEqual(@as(usize, 1), origins.len);
+            try std.testing.expectEqual(token_base, origins[0].origin_range.start);
+            try std.testing.expectEqual(token_base + "Base".len, origins[0].origin_range.end);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), origins.len);
+        }
     }
 }
